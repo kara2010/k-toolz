@@ -22,6 +22,8 @@
 //     Leaks: z.B. den Auto-Update-Ordner updates/ bewusst NICHT freigeben.
 //   - Selbstschutz: deploy.php / Geheimnis / .htaccess sind nie ueberschreibbar.
 //   - Kein include/eval/exec von Upload-Daten. Reines Datei-Schreiben.
+//   - Loeschen (X-Deploy-Action: delete) nur fuer alte Installer/Komponentenordner
+//     unter updates/ und abgeloeste sync-*.php; aktive Feed-Versionen sind gesperrt.
 //   - Chunked (.part -> atomares rename) mit flock, .part-Cleanup, Read-Timeout,
 //     Groessen-Limit, sha256-Rueckgabe.
 //
@@ -99,6 +101,53 @@ if ($ALLOW) {
   if (!$okPrefix) bail(403, 'path not allowed');
 }
 
+// --- 3b) Loeschen (Header X-Deploy-Action: delete, leerer Body) -------------
+// Bewusst eng: nur ALTE Installer und ALTE Komponentenordner im Update-Feed sowie
+// abgeloeste Endpunkt-/Geheimnis-Dateien (sync-/lib-<random>.php, Rotation). Nie Feed-Dateien, nie
+// eine Version, auf die native-update.json / k-toolz-components.json / components.json /
+// latest.yml gerade zeigen. Sind die Feeds nicht lesbar, wird gar nichts geloescht.
+$action = (string)($_SERVER['HTTP_X_DEPLOY_ACTION'] ?? '');
+if ($action !== '') {
+  if ($action !== 'delete') bail(400, 'bad action');
+  $isSetup = preg_match('#^updates/(?:K-Toolz-Setup|Lumora-Native-Setup|Lumora Setup)[ -](\d+\.\d+\.\d+)\.exe(?:\.blockmap)?$#', $rel, $ms) === 1;
+  $isComp  = preg_match('#^updates/components/(\d+\.\d+\.\d+)$#', $rel, $mc) === 1;
+  $isSync  = preg_match('#^(?:sync|lib)-[a-z0-9]{6,}\.php$#', $rel) === 1;   // abgeloeste Endpunkte/Geheimnisse; die eigenen sind oben als 'protected' gesperrt
+  if (!$isSetup && !$isComp && !$isSync) bail(403, 'delete not allowed');
+  $root = __DIR__;
+  if ($isSetup || $isComp) {
+    $ver = $isSetup ? $ms[1] : $mc[1];
+    $aktiv = [];
+    foreach (['native-update.json' => 'url', 'k-toolz-components.json' => 'version', 'components.json' => 'baseUrl'] as $f => $k) {
+      $j = json_decode((string)@file_get_contents($root . '/updates/' . $f), true);
+      if (is_array($j) && isset($j[$k]) && preg_match('/(\d+\.\d+\.\d+)/', (string)$j[$k], $m)) $aktiv[] = $m[1];
+    }
+    if (preg_match('/^version:\s*(\d+\.\d+\.\d+)/m', (string)@file_get_contents($root . '/updates/latest.yml'), $m)) $aktiv[] = $m[1];
+    if (count($aktiv) < 4) bail(503, 'feed unreadable');
+    if (in_array($ver, $aktiv, true)) bail(403, 'active version');
+  }
+  $ziel = $root . '/' . $rel;
+  if (!file_exists($ziel) && !is_link($ziel)) { echo json_encode(['ok' => true, 'path' => $rel, 'deleted' => 0]); exit; }
+  // realpath-Schranke wie beim Schreiben: der Elternordner muss im eigenen Baum liegen
+  $realRoot = realpath($root); $realParent = realpath(dirname($ziel));
+  if ($realRoot === false || $realParent === false || strncmp($realParent . '/', rtrim($realRoot, '/') . '/', strlen(rtrim($realRoot, '/') . '/')) !== 0) bail(400, 'bad path');
+  $n = 0;
+  if ($isComp) {
+    if (is_link($ziel) || !is_dir($ziel)) bail(400, 'not a directory');
+    $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($ziel, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+    foreach ($it as $e) {   // Symlinks werden als Eintrag entfernt, nie verfolgt
+      $p = $e->getPathname();
+      if ($e->isDir() && !$e->isLink()) { if (!@rmdir($p)) bail(500, 'rmdir failed'); }
+      else { if (!@unlink($p)) bail(500, 'unlink failed'); $n++; }
+    }
+    if (!@rmdir($ziel)) bail(500, 'rmdir failed');
+  } else {
+    if (is_dir($ziel) && !is_link($ziel)) bail(400, 'not a file');
+    if (!@unlink($ziel)) bail(500, 'unlink failed');
+    $n = 1;
+  }
+  echo json_encode(['ok' => true, 'path' => $rel, 'deleted' => $n]);
+  exit;
+}
 $base   = __DIR__;
 $target = $base . '/' . $rel;
 $dir    = dirname($target);
