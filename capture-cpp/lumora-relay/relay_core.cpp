@@ -24,17 +24,44 @@ static string randomId() {
     return s;
 }
 
-// H.264-PT aus dem Offer waehlen: bevorzugt packetization-mode=1 (FU-A), sonst erster H264-Eintrag
+// Groesste RTP-Nutzlast je Paket. libdatachannel rechnet mit 1280 - 12 (RTP) - 8 (UDP) -
+// 40 (IPv6) = 1220 (rtc.h RTC_DEFAULT_MAX_FRAGMENT_SIZE), vergisst aber die MID-Header-
+// Extension (rtppacketizer.cpp: 4 + 1 + mid, auf 4 gerundet = 8 Byte) und den SRTP-Auth-Tag
+// (AES128_CM_HMAC_SHA1_80: 10 Byte, dtlssrtptransport.cpp). Real: 12+8+1220+10+8+40 = 1298
+// > 1280 = IPv6-Mindest-MTU (RFC 8200 §5) -> auf solchen Pfaden gehen grosse Pakete verloren.
+// 1180: 1180+12+8+10+8+40 = 1258, Reserve 22 Byte (laengere MID, TURN-ChannelData 4 Byte).
+static constexpr size_t kMaxRtpPayload = 1180;
+// NACK-Verlauf (Pakete) fuer Video. Standard 512 (rtcpnackresponder.hpp) = bei 25 Mbit/s und
+// ~1180-Byte-Paketen nur ~190 ms (25e6/8/1180 = ~2650 Pakete/s) - kuerzer als die RTT plus
+// NACK-Verzoegerung typischer Internet-Zuschauer. 4096 = ~1,5 s bei 25 Mbit/s, ~0,8 s beim
+// UI-Maximum 50 Mbit/s (index.html, dann LAN). Speicher ~5 MB je Video-Session.
+static constexpr size_t kNackHistory = 4096;
+
+// H.264-PT aus dem Offer waehlen: NUR packetization-mode=1. libdatachannels H264RtpPacketizer
+// zerlegt grosse NAL-Units per FU-A; im Single-NAL-Modus (mode 0, Default ohne fmtp) sind
+// FU-A laut RFC 6184 §6.2 verboten. Gibt es keinen mode-1-Eintrag, ist H.264 fuer diesen
+// Zuschauer nicht moeglich (-1). Reihenfolge des Offers bleibt die Praeferenz (wie bisher).
 static int pickH264Pt(const rtc::Description::Media* m) {
-    int fallback = -1;
     for (int pt : m->payloadTypes()) {
         const auto* map = m->rtpMap(pt);
         if (!map || map->format != "H264") continue;
-        if (fallback < 0) fallback = pt;
         for (const auto& f : map->fmtps)
             if (f.find("packetization-mode=1") != string::npos) return pt;
     }
-    return fallback;
+    return -1;
+}
+// H.264-Keyframe-Schnelltest fuer die Sende-Queue: NAL-Typen bis zur ersten Slice pruefen
+// (AUD/SPS/PPS/SEI stehen davor und sind klein) - IDR (5) = Keyframe, Nicht-IDR-Slice (1) = nein.
+static bool h264IsIdrQuick(const uint8_t* d, size_t n) {
+    for (size_t i = 0; i + 3 < n; ++i) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+            int t = d[i + 3] & 0x1F;
+            if (t == 5) return true;
+            if (t == 1) return false;
+            i += 2;
+        }
+    }
+    return false;
 }
 // AV1-PT aus dem Offer waehlen (Chrome/Firefox/Edge bieten AV1 an, Safari nicht)
 static int pickAv1Pt(const rtc::Description::Media* m) {
@@ -82,6 +109,7 @@ struct RelayCore::Session {
     uint32_t keySent = 0;           // Keyframes seit Toroeffnung
     bool fallback = false;          // bereits von AV1 auf H.264 umgeschaltet
     uint32_t pliLogged = 0;         // letzter gemeldeter PLI-Stand (Diagnosezeile 1x je Anstieg)
+    std::atomic<bool> connected{ false };   // PeerConnection war mindestens einmal "connected"
 };
 
 // RTCP-Verbundpaket nach Keyframe-Anfragen durchsuchen: PSFB (PT 206) mit FMT 1 = PLI,
@@ -132,23 +160,51 @@ RelayCore::~RelayCore() {
 // Ingest-seitige Enqueue-Stubs + Sende-Thread (Entkopplung, s. Header). Queue-Limit 240
 // Eintraege (~2s Video + Ton bei 60fps): laeuft der Sende-Thread dauerhaft hinterher
 // (langsamer Zuschauer), fliegt das AELTESTE raus - der Ingest blockiert NIE.
-void RelayCore::pushVideoAU(const uint8_t* au, size_t len, uint64_t pts90k) {
+// Verlustbehandlung (Pruefbericht "Verluste im Relay werden blind weitergereicht"): faellt
+// ein Video-Eintrag heraus, sind alle folgenden Bilder desselben Codecs bis zum naechsten
+// Keyframe nicht dekodierbar (sie referenzieren das verlorene). Statt sie trotzdem zu senden
+// (Artefakte bis zum naechsten Keyframe), werden sie verworfen; das naechste Keyframe kommt
+// spaetestens nach 1 s (GOP im Capture: NVENC idrPeriod = fps, AMF erzwingt je Sekunde ein
+// IDR/Key-Frame, QSV GopPicSize = fps mit IdrInterval 0 - lumora-capture/main.cpp).
+static bool av1HasSeqHdr(const uint8_t* d, size_t n);
+static bool queueItemIsKey(int kind, const uint8_t* d, size_t n) {
+    return kind == 0 ? h264IsIdrQuick(d, n) : kind == 1 ? av1HasSeqHdr(d, n) : true;
+}
+void RelayCore::dropOldestLocked() {
+    QItem old = std::move(q_.front()); q_.pop_front(); ++qDropped_;
+    if (old.kind > 1) return;                         // Ton: einzelner Opus-Frame, unabhaengig
+    // Abhaengige Bilder desselben Codecs bis zum naechsten Keyframe in der Queue mit verwerfen
+    bool keyFound = false;
+    for (auto it = q_.begin(); it != q_.end();) {
+        if (it->kind != old.kind) { ++it; continue; }
+        if (it->key) { keyFound = true; break; }
+        it = q_.erase(it); ++qDropped_;
+    }
+    if (!keyFound) { waitKey_[old.kind] = true; waitKeySince_[old.kind] = nowMs(); }
+}
+void RelayCore::pushVideo(int kind, const uint8_t* d, size_t len, uint64_t pts90k) {
+    bool key = queueItemIsKey(kind, d, len);
     std::lock_guard<std::mutex> lk(qmx_);
-    if (q_.size() >= 240) { q_.pop_front(); ++qDropped_; }
-    q_.push_back({ 0, std::vector<uint8_t>(au, au + len), pts90k });
+    if (waitKey_[kind]) {
+        if (!key && nowMs() - waitKeySince_[kind] < kWaitKeyMaxMs) { ++qDropped_; return; }
+        waitKey_[kind] = false;
+    }
+    if (q_.size() >= 240) dropOldestLocked();
+    q_.push_back({ kind, std::vector<uint8_t>(d, d + len), pts90k, key });
     qcv_.notify_one();
 }
-void RelayCore::pushVideoAuAv1(const uint8_t* tu, size_t len, uint64_t pts90k) {
-    std::lock_guard<std::mutex> lk(qmx_);
-    if (q_.size() >= 240) { q_.pop_front(); ++qDropped_; }
-    q_.push_back({ 1, std::vector<uint8_t>(tu, tu + len), pts90k });
-    qcv_.notify_one();
-}
+void RelayCore::pushVideoAU(const uint8_t* au, size_t len, uint64_t pts90k) { pushVideo(0, au, len, pts90k); }
+void RelayCore::pushVideoAuAv1(const uint8_t* tu, size_t len, uint64_t pts90k) { pushVideo(1, tu, len, pts90k); }
 void RelayCore::pushAudioFrame(const uint8_t* pkt, size_t len, uint64_t pts90k) {
     std::lock_guard<std::mutex> lk(qmx_);
-    if (q_.size() >= 240) { q_.pop_front(); ++qDropped_; }
-    q_.push_back({ 2, std::vector<uint8_t>(pkt, pkt + len), pts90k });
+    if (q_.size() >= 240) dropOldestLocked();
+    q_.push_back({ 2, std::vector<uint8_t>(pkt, pkt + len), pts90k, true });
     qcv_.notify_one();
+}
+void RelayCore::videoLoss(bool av1) {
+    std::lock_guard<std::mutex> lk(qmx_);
+    int k = av1 ? 1 : 0;
+    waitKey_[k] = true; waitKeySince_[k] = nowMs();
 }
 void RelayCore::sendLoop() {
     for (;;) {
@@ -184,31 +240,60 @@ void RelayCore::codecDemand(bool& needH264, bool& needAv1) {
     // Ueber ALLE offenen Sessions inkl. lokaler Host-Vorschau: die Vorschau ist AV1-faehig
     // und traegt unter auto/av1 zum AV1-Bedarf bei - sie allein loest also KEINEN Doppel-Encode
     // aus (nur einen AV1-Encoder). Erst ein echter H.264-Zuschauer setzt needH264.
+    // Nie verbundene Sessions (z. B. aufgegebene Aufbauten) treiben den Bedarf nur waehrend
+    // kDemandGraceMs - sonst lief bis zum ICE-Timeout ggf. ein zweiter Encoder umsonst.
+    const int64_t now = nowMs();
     for (auto& s : sessions_) {
         if (!s->video) continue;
+        if (!s->connected.load() && now - s->createdMs > kDemandGraceMs) continue;
         if (s->vAv1) needAv1 = true; else needH264 = true;
     }
 }
 
 string RelayCore::createSession(const string& offerSdp, const string& userAgent,
-                                const string& query, string& outSessionId) {
+                                const string& query, string& outSessionId, string& outError) {
     RelayConfig cfg; string codecMode;
-    { std::lock_guard<std::mutex> lk(mx_); cfg = cfg_; codecMode = codecMode_; }
+    {
+        std::lock_guard<std::mutex> lk(mx_);
+        dropClosed();
+        // Obergrenze (Pruefbericht "Keine Obergrenze fuer Sessions"): Aufbauten im Gange zaehlen
+        // mit, sonst koennten parallele Requests die Grenze gemeinsam ueberschreiten.
+        if (sessions_.size() + pending_ >= kMaxSessions) {
+            printf("relay: Session abgelehnt - Obergrenze %zu erreicht\n", kMaxSessions);
+            outError = "limit"; return "";
+        }
+        ++pending_;
+        cfg = cfg_; codecMode = codecMode_;
+    }
+    // Reservierung in JEDEM Rueckkehrpfad freigeben
+    struct PendingGuard { RelayCore* c; ~PendingGuard() { std::lock_guard<std::mutex> lk(c->mx_); --c->pending_; } } pendingGuard{ this };
+    outError = "invalid";
     bool allowAv1 = (codecMode != "h264");
 
     rtc::Configuration rc;
     rc.portRangeBegin = rc.portRangeEnd = cfg.icePort;
     rc.enableIceUdpMux = true;                 // alle Sessions teilen sich den einen UDP-Port
     for (const auto& s : cfg.iceServers) {
-        rtc::IceServer is(s.url);
-        if (!s.user.empty()) { is.username = s.user; is.password = s.pass; }
-        rc.iceServers.push_back(std::move(is));
+        // ctrl_server.cpp prueft die URL schon; hier trotzdem im try, damit ein einzelner
+        // kaputter Eintrag nie mehr JEDE Session mit HTTP 500 lahmlegt (Pruefbericht).
+        try {
+            rtc::IceServer is(s.url);
+            if (!s.user.empty()) { is.username = s.user; is.password = s.pass; }
+            rc.iceServers.push_back(std::move(is));
+        } catch (...) { printf("relay: ICE-Server verworfen (ungueltige URL)\n"); }
     }
 
     auto sess = make_shared<Session>();
     sess->id = randomId(); sess->userAgent = userAgent; sess->query = query;
     sess->createdMs = nowMs();
     sess->pc = make_shared<rtc::PeerConnection>(rc);
+    {   // "war verbunden" merken: nie verbundene Sessions laufen ab (dropClosed) und zaehlen
+        // nicht unbegrenzt zum Codec-Bedarf (codecDemand). weak_ptr: kein Zyklus pc <-> Session.
+        std::weak_ptr<Session> w = sess;
+        sess->pc->onStateChange([w](rtc::PeerConnection::State st) {
+            if (st == rtc::PeerConnection::State::Connected) if (auto s = w.lock()) s->connected = true;
+        });
+    }
 
     // Tracks entstehen aus den m-Lines des Offers (Client bietet recvonly an -> wir senden)
     std::weak_ptr<Session> wsess = sess;
@@ -242,9 +327,9 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
                 // findet KEINE Paketwiederholung statt (jeder Verlust bleibt sichtbar).
                 desc.addSSRC((uint32_t)0x4C4D5257, "k-toolz-video");
                 track->setDescription(desc);
-                auto pk = make_shared<rtc::AV1RtpPacketizer>(rtc::AV1RtpPacketizer::Packetization::TemporalUnit, s->vCfg);
+                auto pk = make_shared<rtc::AV1RtpPacketizer>(rtc::AV1RtpPacketizer::Packetization::TemporalUnit, s->vCfg, kMaxRtpPayload);
                 pk->addToChain(make_shared<rtc::RtcpSrReporter>(s->vCfg));
-                pk->addToChain(make_shared<rtc::RtcpNackResponder>());
+                pk->addToChain(make_shared<rtc::RtcpNackResponder>(kNackHistory));
                 track->setMediaHandler(pk);
                 s->h264Pt = pickH264Pt(&desc);                  // Fallback-Ziel fuer den AV1-Waechter
                 std::weak_ptr<Session> w = s;                   // RTCP-Rueckkanal: Keyframe-Anfragen zaehlen
@@ -258,9 +343,9 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
             s->vCfg->midId = findMidId(&desc); s->vCfg->mid = desc.mid();
             desc.addSSRC((uint32_t)0x4C4D5256, "k-toolz-video");   // s.o. - ohne SSRC kein NACK
             track->setDescription(desc);
-            auto pk = make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, s->vCfg);
+            auto pk = make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, s->vCfg, kMaxRtpPayload);
             pk->addToChain(make_shared<rtc::RtcpSrReporter>(s->vCfg));
-            pk->addToChain(make_shared<rtc::RtcpNackResponder>());
+            pk->addToChain(make_shared<rtc::RtcpNackResponder>(kNackHistory));
             track->setMediaHandler(pk);
             std::weak_ptr<Session> w = s;                       // PLIs nur zaehlen (Diagnose), kein weiterer Fallback
             track->onMessage([w](rtc::binary b) { if (auto ss = w.lock()) ss->pli += countKeyframeRequests(b); }, nullptr);
@@ -296,8 +381,16 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
         // KEIN zusaetzliches setLocalDescription() - das wuerde die fertige Answer durch
         // ein neues Offer ersetzen (a=setup:actpass -> Browser lehnt ab).
         sess->pc->setRemoteDescription(rtc::Description(offerSdp, "offer"));
-    } catch (const std::exception&) { return ""; }
-
+    } catch (const std::exception&) { try { sess->pc->close(); } catch (...) {} return ""; }
+    // onTrack laeuft SYNCHRON in setRemoteDescription (impl/peerconnection.cpp:
+    // processLocalDescription -> triggerTrack -> triggerPendingTracks). Ohne Video-Track
+    // (Offer ohne Video, kein AV1 und kein H.264 mit packetization-mode=1) bekaeme der
+    // Zuschauer nie ein Bild - Fehler statt 201 (Pruefbericht "Session ohne Video").
+    if (!sess->video) {
+        printf("relay: Session abgelehnt - Offer ohne nutzbaren Video-Codec\n");
+        try { sess->pc->close(); } catch (...) {}
+        outError = "no-video"; return "";
+    }
 
     {
         std::unique_lock<std::mutex> lk(gs->m);
@@ -307,7 +400,7 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
     // nur noch in den gemeinsamen Gather-Zustand, nie in freigegebenen Stack.
     sess->pc->onGatheringStateChange(nullptr);
     auto local = sess->pc->localDescription();
-    if (!local) return "";
+    if (!local) { try { sess->pc->close(); } catch (...) {} return ""; }
     string sdp = string(*local);
 
     // Oeffentliche Hosts (Router-IP/IPv6) als zusaetzliche Host-Kandidaten eintragen -
@@ -321,10 +414,16 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
                      std::to_string(prio--) + " " + h + " " + std::to_string(cfg.icePort) +
                      " typ host\r\n";
         }
-        // vor "a=end-of-candidates" bzw. ans Ende der ersten Media-Section
+        // Vor "a=end-of-candidates", sonst ans Ende der ERSTEN Media-Section: libdatachannel
+        // schreibt Kandidaten nur dort (description.cpp generateSdp, BUNDLE). Frueher landeten
+        // sie ohne end-of-candidates (Gathering nicht fertig) am SDP-Ende = letzte m-Section.
         size_t pos = sdp.find("a=end-of-candidates");
-        if (pos != string::npos) sdp.insert(pos, extra);
-        else sdp += extra;
+        if (pos == string::npos) {
+            size_t m1 = sdp.find("\r\nm=");
+            size_t m2 = m1 == string::npos ? string::npos : sdp.find("\r\nm=", m1 + 2);
+            pos = m2 == string::npos ? sdp.size() : m2 + 2;
+        }
+        sdp.insert(pos, extra);
     }
 
     {
@@ -336,6 +435,7 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
     printf("relay: %s Session neu -> %s (Modus %s)\n", sess->id.substr(0, 6).c_str(),
            sess->vAv1 ? "AV1" : (sess->video ? "H264" : "ohne Video"), codecMode.c_str());
     outSessionId = sess->id;
+    outError.clear();
     return sdp;
 }
 
@@ -379,11 +479,17 @@ vector<RelaySessionInfo> RelayCore::listSessions() {
 }
 
 void RelayCore::dropClosed() {   // mx_ muss gehalten sein
+    const int64_t now = nowMs();
     for (auto it = sessions_.begin(); it != sessions_.end();) {
         auto st = (*it)->pc->state();
-        if (st == rtc::PeerConnection::State::Closed || st == rtc::PeerConnection::State::Failed)
+        if (st == rtc::PeerConnection::State::Closed || st == rtc::PeerConnection::State::Failed) {
             it = sessions_.erase(it);
-        else ++it;
+        } else if (!(*it)->connected.load() && now - (*it)->createdMs > kConnectDeadlineMs) {
+            // Nie verbunden (aufgegebener Aufbau, Angreifer-Offer): frei machen
+            printf("relay: %s Session verworfen - nach %lld s nie verbunden\n", (*it)->id.substr(0, 6).c_str(), (long long)(kConnectDeadlineMs / 1000));
+            try { (*it)->pc->close(); } catch (...) {}
+            it = sessions_.erase(it);
+        } else ++it;
     }
 }
 
@@ -451,8 +557,10 @@ static bool av1HasSeqHdr(const uint8_t* d, size_t n) {
         size_t j = i + 1 + (ext ? 1 : 0);
         if (!hasSize) return false;                      // low-overhead ohne Size: Rest = letztes OBU
         uint64_t sz = 0; int shift = 0;                  // leb128
-        while (j < n) { uint8_t b = d[j++]; sz |= (uint64_t)(b & 0x7F) << shift; if (!(b & 0x80)) break; shift += 7; if (shift > 56) return false; }
-        i = j + sz;
+        // leb128 (AV1-Spec 4.10.5): hoechstens 8 Byte, Wert <= 2^32-1; Laenge nie ueber das Ende
+        while (j < n) { uint8_t b = d[j++]; sz |= (uint64_t)(b & 0x7F) << shift; if (!(b & 0x80)) break; shift += 7; if (shift > 49) return false; }
+        if (sz > 0xFFFFFFFFull || sz > n - j) return false;
+        i = j + (size_t)sz;
     }
     return false;
 }
@@ -517,8 +625,9 @@ static size_t av1SplitBeforeTileData(const uint8_t* d, size_t n) {
         if (!hasSize) return 0;
         size_t j = i + 1 + (ext ? 1 : 0);
         uint64_t sz = 0; int shift = 0;
-        while (j < n) { uint8_t b = d[j++]; sz |= (uint64_t)(b & 0x7F) << shift; if (!(b & 0x80)) break; shift += 7; if (shift > 56) return 0; }
-        i = j + sz;
+        while (j < n) { uint8_t b = d[j++]; sz |= (uint64_t)(b & 0x7F) << shift; if (!(b & 0x80)) break; shift += 7; if (shift > 49) return 0; }
+        if (sz > 0xFFFFFFFFull || sz > n - j) return 0;
+        i = j + (size_t)sz;
     }
     return 0;
 }
@@ -535,9 +644,9 @@ void RelayCore::fallbackToH264(Session& s) {
     auto cfg = make_shared<rtc::RtpPacketizationConfig>(old->ssrc, old->cname, (uint8_t)s.h264Pt, rtc::H264RtpPacketizer::ClockRate);
     cfg->sequenceNumber = old->sequenceNumber; cfg->timestamp = old->timestamp; cfg->startTimestamp = old->startTimestamp;
     cfg->midId = old->midId; cfg->mid = old->mid;
-    auto pk = make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, cfg);
+    auto pk = make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, cfg, kMaxRtpPayload);
     pk->addToChain(make_shared<rtc::RtcpSrReporter>(cfg));
-    pk->addToChain(make_shared<rtc::RtcpNackResponder>());
+    pk->addToChain(make_shared<rtc::RtcpNackResponder>(kNackHistory));
     s.video->setMediaHandler(pk);
     s.vCfg = cfg;
     s.fallback = true; s.vAv1 = false; s.vFirst = true; s.gateLogged = false; s.keySent = 0;

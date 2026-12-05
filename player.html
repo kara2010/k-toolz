@@ -145,7 +145,7 @@
     <div id="gateRetry"><button id="gateRetryBtn" onclick="retryRequest()">Erneut anfragen</button></div>
   </div>
 </div>
-<div id="soundHint" onclick="enableSound()"><span class="ico">🔊</span><span>Tippen für Ton</span></div>
+<div id="soundHint" onclick="enableSound()"><span class="ico">🔊</span><span id="soundHintTxt">Tippen für Ton</span></div>
 <div id="dur"><span class="rec"></span><span id="durVal">0:00</span></div>
 <div id="bar">
   <div class="ctl" id="volCtl">
@@ -189,6 +189,27 @@
     return v
   })()
   var GATE_DE = (navigator.language || 'de').slice(0, 2) !== 'en'
+  // Sprache der GANZEN Seite = Browsersprache, gleiche Regel wie das Gate (alles ausser
+  // Englisch -> deutsch). T(de, en) waehlt den passenden Text.
+  function T(de, en) { return GATE_DE ? de : en }
+  document.documentElement.lang = GATE_DE ? 'de' : 'en'
+  ;(function () {   // statische Texte der Seite einmalig in die Browsersprache bringen
+    var set = function (id, txt) { var el = document.getElementById(id); if (el) el.textContent = txt }
+    var tip = function (id, txt) { var el = document.getElementById(id); if (el) el.title = txt }
+    set('msg', T('Verbinde…', 'Connecting…'))
+    set('soundHintTxt', T('Tippen für Ton', 'Tap for sound'))
+    set('fsLabel', T('Vollbild', 'Fullscreen'))
+    set('gateTitle', T('Zutritt anfragen', 'Request access'))
+    set('gateText', T('Der Host muss dich für diesen Stream freigeben.', 'The host must approve you for this stream.'))
+    set('gateBtn', T('Anfragen', 'Request'))
+    set('gateWaitTxt', T('Warte auf Freigabe…', 'Waiting for approval…'))
+    set('gateRetryBtn', T('Erneut anfragen', 'Request again'))
+    var gn = document.getElementById('gateName'); if (gn) gn.placeholder = T('Dein Name', 'Your name')
+    tip('soundBtn', T('Ton an/aus', 'Sound on/off'))
+    tip('volSlider', T('Lautstärke', 'Volume'))
+    tip('statsBtn', T('Infoanzeige ein/aus', 'Stats on/off'))
+    tip('fsBtn', T('Vollbild (F / Doppelklick)', 'Fullscreen (F / double-click)'))
+  })()
   function viewerName() { try { return (localStorage.getItem('ktoolz_name') || localStorage.getItem('lumora_name') || '').trim() } catch (e) { return '' } }
   function whepAuthQs() { return '&vid=' + encodeURIComponent(VID) + '&name=' + encodeURIComponent(viewerName()) }
   function hideGate() { document.getElementById('gate').style.display = 'none' }
@@ -211,6 +232,14 @@
       document.getElementById('gateRetryBtn').textContent = GATE_DE ? 'Erneut anfragen' : 'Request again'
       return
     }
+    if (mode === 'unauthorized') {   // kein gueltiger Nachweis: nicht selbst weiterfragen, aber per Klick erneut moeglich
+      ico.textContent = '🔒'
+      title.textContent = T('Kein Zugriff', 'No access')
+      text.textContent = T('Der Zugang konnte nicht bestätigt werden.', 'Access could not be confirmed.')
+      retry.style.display = 'flex'
+      document.getElementById('gateRetryBtn').textContent = T('Erneut anfragen', 'Request again')
+      return
+    }
     ico.textContent = '🔒'
     title.textContent = GATE_DE ? 'Zutritt anfragen' : 'Request access'
     if (viewerName()) {   // Name bekannt -> Anfrage laeuft, auf Freigabe warten
@@ -228,10 +257,11 @@
     var n = (document.getElementById('gateName').value || '').trim().slice(0, 24)
     if (!n) return
     try { localStorage.setItem('ktoolz_name', n); localStorage.removeItem('lumora_name') } catch (e) {}
+    _halt = ''   // Nutzeraktion hebt den Halt auf
     showGate('pending'); connect()   // erst JETZT (mit Namen) anfragen -> beim Host erscheint jetzt das Popup
   }
   window.submitName = submitName
-  function retryRequest() { showGate('pending'); connect() }   // nach dem 60-s-Cooldown ein frischer Versuch
+  function retryRequest() { _halt = ''; showGate('pending'); connect() }   // nach dem 60-s-Cooldown ein frischer Versuch (nur per Klick)
   window.retryRequest = retryRequest
   try { document.getElementById('gateName').addEventListener('keydown', function (e) { if (e.key === 'Enter') submitName() }) } catch (e) {}
   // Streamendes Mitglied im Schattenraum frisch aufloesen (App-Neustart vergibt
@@ -261,6 +291,15 @@
     while ((m = re.exec(sdp || ''))) { if (m[1].indexOf(':') !== -1 && m[1].indexOf('.local') === -1 && m[1].indexOf('fe80:') !== 0) return true }   // fe80: = link-local, kein Internet-IPv6
     return false
   }
+  // Halt-Zustand: nach banned / denied / unauthorized bzw. "pending ohne Namen" fragt der
+  // Player NICHT von selbst weiter - weder Watchdog noch Retry-Timer noch resume().
+  // Sonst erschien beim Streamer nach jedem Cooldown erneut das Freigabefenster ueber dem
+  // Spiel, ohne dass der Zuschauer etwas getan hat. Nur "Erneut anfragen" bzw. das
+  // Absenden des Namens hebt den Halt auf.
+  var _halt = ''
+  // Zeitpunkt, vor dem kein Neuaufbau starten soll (geplanter Retry bzw. IPv6-Pause) -
+  // der Watchdog respektiert ihn, statt die Pause mit einem Sofort-Retry zu umgehen.
+  var _retryAt = 0
   function v6WarnText() { return GATE_DE ? '⚠️ Der Streamer ist nur über IPv6 erreichbar – dein Internetanschluss hat offenbar kein IPv6' : '⚠️ The streamer is only reachable via IPv6 – your internet connection seems to have no IPv6' }
   var volSlider = document.getElementById('volSlider'), volCtl = document.getElementById('volCtl'), volIcon = document.getElementById('volIcon'), soundHint = document.getElementById('soundHint')
   var _connected = false
@@ -372,7 +411,8 @@
   function showBitrateToast(kbit) {
     if (!kbit) return
     var el = document.getElementById('brToast'); if (!el) return
-    el.textContent = 'Qualität angepasst · ' + (kbit / 1000).toFixed(1).replace('.', ',') + ' Mbit'
+    var mb = (kbit / 1000).toFixed(1)   // eine Nachkommastelle: 17500 kbit -> 17,5 (nicht 17)
+    el.textContent = T('Qualität angepasst · ' + mb.replace('.', ',') + ' Mbit', 'Quality adjusted · ' + mb + ' Mbit')
     el.classList.add('show')
     clearTimeout(_brToastTimer)
     _brToastTimer = setTimeout(function () { el.classList.remove('show') }, 2800)
@@ -397,14 +437,24 @@
 
   // --- Vollbild -------------------------------------------------------------
   function toggleFullscreen() {
-    if (document.fullscreenElement) { document.exitFullscreen() }
-    else { (document.documentElement.requestFullscreen ? document.documentElement.requestFullscreen() : v.webkitEnterFullscreen && v.webkitEnterFullscreen()) }
+    // Abgelehnte Vollbild-Anfrage (z. B. ohne Nutzergeste) still schlucken statt als
+    // unbehandelte Promise-Ablehnung in der Konsole zu landen.
+    var p
+    if (document.fullscreenElement) { p = document.exitFullscreen() }
+    else { p = (document.documentElement.requestFullscreen ? document.documentElement.requestFullscreen() : v.webkitEnterFullscreen && v.webkitEnterFullscreen()) }
+    if (p && p.catch) p.catch(function () {})
   }
   document.addEventListener('fullscreenchange', function () {
-    document.getElementById('fsLabel').textContent = document.fullscreenElement ? 'Beenden' : 'Vollbild'
+    document.getElementById('fsLabel').textContent = document.fullscreenElement ? T('Beenden', 'Exit') : T('Vollbild', 'Fullscreen')
   })
   v.addEventListener('dblclick', function () { if (zScale > 1) resetZoom(); else toggleFullscreen() })
   document.addEventListener('keydown', function (e) {
+    // Tastenkuerzel NIE beim Tippen: ein Name mit "F" im Namensfeld schaltete sonst Vollbild um.
+    // Schieberegler/Knoepfe sind keine Texteingabe - dort gelten die Kuerzel weiter.
+    var t = e.target
+    if (e.ctrlKey || e.altKey || e.metaKey) return
+    if (t && (t.isContentEditable || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' ||
+        (t.tagName === 'INPUT' && !/^(range|checkbox|radio|button|submit)$/i.test(t.type || 'text')))) return
     if (e.key === 'f' || e.key === 'F') toggleFullscreen()
     else if (e.key === '0' || e.key === 'Escape') { if (zScale > 1) resetZoom() }
   })
@@ -562,10 +612,13 @@
   // Alle 5 s ein kleiner Delta-Bericht (Paketverlust, Jitter, verworfene und
   // eingefrorene Frames). Der Streamer senkt bei anhaltend schlechtem Empfang
   // automatisch die Bitrate und hebt sie wieder an, wenn es stabil laeuft.
+  // _qosId wird je Verbindung neu vergeben (connect()): der Streamer erkennt so einen
+  // Reconnect als neuen Zuschauer, und sein Anlaufschutz der Regelung greift wieder.
   var _qosId = Math.random().toString(36).slice(2, 8)
   var _qosPrev = null
   setInterval(async function () {
     if (!window._pc || window._pc.connectionState !== 'connected') { _qosPrev = null; return }
+    var qosPc = window._pc, qosId = _qosId
     // Hintergrund-Tab: Browser drosseln Rendering -> framesDropped/freezeCount
     // steigen OHNE echtes Netzproblem. Nicht melden, sonst drosselt der
     // Streamer die Bitrate fuer ALLE Zuschauer (Audit-Befund).
@@ -576,11 +629,11 @@
         if (r.type === 'inbound-rtp' && r.kind === 'video') inb = r
         if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000)
       })
-      if (!inb) return
+      if (!inb || window._pc !== qosPc || _qosId !== qosId) return   // Verbindung inzwischen gewechselt
       var cur = { recv: inb.packetsReceived || 0, lost: inb.packetsLost || 0, drop: inb.framesDropped || 0, frz: inb.freezeCount || 0 }
       if (_qosPrev) {
         fetch(RELAY ? relayUrl('qos') : '/qos', { method: 'POST', body: JSON.stringify({
-          id: _qosId,
+          id: qosId,
           recv: cur.recv - _qosPrev.recv, lost: cur.lost - _qosPrev.lost,
           drop: cur.drop - _qosPrev.drop, frz: cur.frz - _qosPrev.frz,
           jit: inb.jitter != null ? Math.round(inb.jitter * 1000) : 0,
@@ -611,17 +664,34 @@
   // die Session-Referenz ueberschreiben oder unsichtbar weiterempfangen und
   // Bandbreite doppeln (Audit-Befund).
   var _gen = 0
+  // Alte PeerConnection schliessen und vergessen (sonst Leck bei "Erneut anfragen").
+  function closePc() {
+    var o = window._pc; window._pc = null
+    if (o) try { o.close() } catch (e) {}
+  }
+  // Geplanter Neuaufbau, gebunden an die Verbindungsgeneration: hat inzwischen eine
+  // neuere Kette uebernommen oder gilt ein Halt (Ablehnung), verfaellt der Timer still.
+  // Ein alter Timer kann so keine frische Verbindung mitten im Aufbau schliessen.
+  function schedRetry(ms, gen) {
+    _retryAt = Date.now() + ms
+    setTimeout(function () { if (gen === _gen && !_halt) retry() }, ms)
+  }
   function retry() {
-    if (retrying) return
+    if (retrying || _halt) return   // Halt: erst eine Nutzeraktion fragt erneut an
     retrying = true
+    var g = ++_gen   // laufende Ketten und deren Timer sofort entwerten
     unfreeze()   // Sicherheitsnetz: bei einem ECHTEN Reconnect nie ein eingefrorenes Bild stehen lassen
-    try { window._pc && window._pc.close() } catch (e) {}
+    closePc()
     leave()   // alte WHEP-Session am Server abmelden, bevor eine neue entsteht (kein Zombie-Zuschauer)
-    setTimeout(function () { retrying = false; connect() }, 800)
+    setTimeout(function () { retrying = false; if (g === _gen && !_halt) connect() }, 800)
   }
   async function connect() {
     var gen = ++_gen
-    status('Verbinde…')
+    _retryAt = 0
+    closePc()   // eine evtl. noch offene alte Verbindung nie liegen lassen
+    leave()
+    _qosId = Math.random().toString(36).slice(2, 8); _qosPrev = null   // je Verbindung eine neue QoS-Kennung
+    status(T('Verbinde…', 'Connecting…'))
     window._wdStarted = Date.now()   // Aufbau-Beginn fuer den Watchdog (haengt der Aufbau?)
     overlay.classList.remove('hidden')
     // ICE-Server frisch vom Streamer holen: enthaelt STUN und – falls eingetragen –
@@ -634,8 +704,8 @@
       try { await relayResolveId() } catch (e) {
         if (gen !== _gen) return
         if (String(e && e.message) === 'no-room' && RELAY.watch) { location.replace(RELAY.watch); return }
-        status('Stream nicht erreichbar – neuer Versuch…', 'err')
-        setTimeout(retry, 3000)
+        status(T('Stream nicht erreichbar – neuer Versuch…', 'Stream not reachable – retrying…'), 'err')
+        schedRetry(3000, gen)
         return
       }
       if (gen !== _gen) return
@@ -659,7 +729,7 @@
     })
     pc.addEventListener('icecandidateerror', function (e) { console.warn('[ICE] Fehler', e.errorCode, e.errorText, '| url:', e.url) })
     pc.addEventListener('iceconnectionstatechange', function () { console.log('[ICE] Status:', pc.iceConnectionState) })
-    if (relay) { setTimeout(function () { if (!sawRelay) status('Relay antwortet nicht – Server/Zugangsdaten prüfen (F12-Konsole)', 'err') }, 6000) }
+    if (relay) { setTimeout(function () { if (!sawRelay && window._pc === pc) status(T('Relay antwortet nicht – Server/Zugangsdaten prüfen (F12-Konsole)', 'Relay not responding – check server/credentials (F12 console)'), 'err') }, 6000) }
     var stream = new MediaStream()
     var vtr = pc.addTransceiver('video', { direction: 'recvonly' })
     pc.addTransceiver('audio', { direction: 'recvonly' })
@@ -699,6 +769,7 @@
       // failed-Event loeste sonst einen Retry gegen die gesunde neue aus).
       if (window._pc !== pc) return
       if (pc.connectionState === 'connected') {
+        _retryAt = 0
         status('Live', 'live')
         _connected = true; applyVol()   // ggf. die grosse Ton-Aufforderung zeigen
         setTimeout(function () { overlay.classList.add('hidden') }, 1200)
@@ -718,19 +789,31 @@
             if (dec === 0 && bytes > 100000 && /av01|AV1/i.test(codecs[codec] || '')) {
               console.warn('[codec] AV1 ausgehandelt, aber 0 Bilder dekodiert (' + bytes + ' Bytes empfangen) -> Fallback auf H.264')
               try { sessionStorage.setItem('ktoolzForceH264', '1') } catch (e) {}
-              status('Video-Decoder streikt – wechsle auf H.264…', 'err')
+              status(T('Video-Decoder streikt – wechsle auf H.264…', 'Video decoder failing – switching to H.264…'), 'err')
               retry()
             }
           } catch (e) {}
         }, 4000)
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        status(_v6Warn ? v6WarnText() : 'Verbindung verloren – neuer Versuch…', 'err')
+        var failed = pc.connectionState === 'failed'
+        status(_v6Warn ? v6WarnText() : T('Verbindung verloren – neuer Versuch…', 'Connection lost – retrying…'), 'err')
         _connected = false; applyVol()
         overlay.classList.remove('hidden')
-        // Nur im Vordergrund sofort neu verbinden. Im Hintergrund (App gewechselt)
+        // Nur im Vordergrund neu verbinden. Im Hintergrund (App gewechselt)
         // waere das zwecklos + akkufressend – den Reconnect macht resume() bei der
         // Rueckkehr. So laeuft der Stream auch nach 2-5 Min Pause zuverlaessig weiter.
-        if (document.visibilityState === 'visible') setTimeout(retry, _v6Warn ? 20000 : 2000)
+        // "disconnected" ist oft nur ein kurzes WLAN-Loch, das ICE selbst heilt: vor dem
+        // Neuaufbau pruefen, ob die Verbindung inzwischen wieder steht. Der Timer ist an
+        // Generation + pc gebunden (kein Schliessen einer neueren Verbindung).
+        if (document.visibilityState === 'visible') {
+          var wait = _v6Warn ? 20000 : (failed ? 2000 : 4000)
+          _retryAt = Date.now() + wait
+          setTimeout(function () {
+            if (gen !== _gen || _halt || window._pc !== pc) return
+            if (pc.connectionState === 'connected') return   // selbst erholt -> nichts tun
+            retry()
+          }, wait)
+        }
       }
     })
     try {
@@ -760,11 +843,12 @@
           if (rj && rj.error === 'no-room' && RELAY.watch) { location.replace(RELAY.watch); return }
           // Tuersteher: individuelle Freigabe. 'pending' = wartet auf Zulassen -> Gate + weiter pollen;
           // 'denied' = abgelehnt (nicht weiter pollen); 'unauthorized' = ohne gueltigen Nachweis.
-          if (rj && rj.error === 'pending') { try { pc.close() } catch (e) {} showGate('pending'); if (viewerName()) setTimeout(retry, 2500); return }   // ohne Namen NICHT pollen -> erst Namensabfrage
-          if (rj && rj.error === 'denied') { try { pc.close() } catch (e) {} showGate('denied'); return }
-          if (rj && rj.error === 'banned') { try { pc.close() } catch (e) {} showGate('banned'); return }
-          if (rj && rj.error === 'unauthorized') { try { pc.close() } catch (e) {} status(GATE_DE ? '🔒 Kein Zugriff – nicht freigegeben' : '🔒 No access – not approved', 'err'); return }
-          status('Kein Stream (noch nicht gestartet?)', 'err'); setTimeout(retry, 3000); return
+          // Halt NUR bei diesen ausdruecklichen Antworten - Netzfehler/5xx laufen weiter in den Retry.
+          if (rj && rj.error === 'pending') { closePc(); showGate('pending'); if (viewerName()) schedRetry(2500, gen); else _halt = 'name'; return }   // ohne Namen NICHT pollen -> erst Namensabfrage
+          if (rj && rj.error === 'denied') { _halt = 'denied'; closePc(); showGate('denied'); return }
+          if (rj && rj.error === 'banned') { _halt = 'banned'; closePc(); showGate('banned'); return }
+          if (rj && rj.error === 'unauthorized') { _halt = 'unauthorized'; closePc(); status(T('🔒 Kein Zugriff – nicht freigegeben', '🔒 No access – not approved'), 'err'); showGate('unauthorized'); return }
+          status(T('Kein Stream (noch nicht gestartet?)', 'No stream (not started yet?)'), 'err'); schedRetry(3000, gen); return
         }
         hideGate()
         answer = rj.sdp
@@ -778,14 +862,15 @@
           try { pc.close() } catch (e) {}
           return
         }
-        if (resp.status === 401) { status(GATE_DE ? '🔒 Kein Zugriff – nicht freigegeben' : '🔒 No access – not approved', 'err'); return }   // Tuersteher: kein gueltiger Nachweis – NICHT weiter pollen
+        if (resp.status === 401) { _halt = 'unauthorized'; closePc(); status(T('🔒 Kein Zugriff – nicht freigegeben', '🔒 No access – not approved'), 'err'); showGate('unauthorized'); return }   // Tuersteher: kein gueltiger Nachweis – NICHT weiter pollen
         if (resp.status === 403) {   // individuelle Freigabe: banned (Stopp) / denied (Cooldown) / pending
           var reason403 = ''; try { reason403 = (await resp.text()).trim() } catch (e) {}
-          if (reason403 === 'banned') { showGate('banned'); return }
-          if (reason403 === 'denied') { showGate('denied'); return }
-          showGate('pending'); if (viewerName()) setTimeout(retry, 2500); return   // ohne Namen NICHT pollen
+          if (gen !== _gen) { try { pc.close() } catch (e) {}; return }
+          if (reason403 === 'banned') { _halt = 'banned'; closePc(); showGate('banned'); return }
+          if (reason403 === 'denied') { _halt = 'denied'; closePc(); showGate('denied'); return }
+          closePc(); showGate('pending'); if (viewerName()) schedRetry(2500, gen); else _halt = 'name'; return   // ohne Namen NICHT pollen
         }
-        if (resp.status !== 201 && !resp.ok) { status('Kein Stream (noch nicht gestartet?)', 'err'); setTimeout(retry, 3000); return }
+        if (resp.status !== 201 && !resp.ok) { status(T('Kein Stream (noch nicht gestartet?)', 'No stream (not started yet?)'), 'err'); schedRetry(3000, gen); return }
         hideGate()
         sessionUrl = resp.headers.get('location')
         answer = await resp.text()
@@ -796,8 +881,8 @@
       if (gen !== _gen) { try { pc.close() } catch (e) {}; return }
     } catch (e) {
       if (gen !== _gen) return
-      status('Server nicht erreichbar', 'err')
-      setTimeout(retry, 3000)
+      status(T('Server nicht erreichbar', 'Server not reachable'), 'err')
+      schedRetry(3000, gen)
     }
   }
   // Autoplay: erst mit Ton versuchen; blockt der Browser, stumm starten + grosse
@@ -860,13 +945,15 @@
   }
   function resume() {
     v.play().catch(function () {})
+    if (_halt) return   // abgelehnt/gesperrt/Name fehlt: nicht von selbst neu anfragen
     var st = window._pc && window._pc.connectionState
     if (!window._pc || st === 'failed' || st === 'disconnected' || st === 'closed') { retry(); return }
     // Status meldet "gesund" – trotzdem gegenpruefen, ob wirklich wieder Bild kommt.
+    var hGen = _gen
     framesDecoded().then(function (before) {
       clearTimeout(_healthTimer)
       _healthTimer = setTimeout(function () {
-        if (document.visibilityState !== 'visible') return
+        if (document.visibilityState !== 'visible' || hGen !== _gen) return
         framesDecoded().then(function (after) {
           if (before == null || after == null || after <= before) retry()   // kein neuer Frame in ~2s -> neu verbinden
         })
@@ -885,9 +972,13 @@
   var _wdFrames = -1, _wdStall = 0
   window._wdStarted = Date.now()
   setInterval(function () {
-    if (document.visibilityState !== 'visible' || retrying) return
+    // _halt: nach Ablehnung NIE selbst neu anfragen. _retryAt: ein geplanter Neuaufbau
+    // bzw. die IPv6-Pause laeuft noch - nicht mit einem Sofort-Retry vorgreifen.
+    if (document.visibilityState !== 'visible' || retrying || _halt || Date.now() < _retryAt) return
     var pc = window._pc
-    if (!pc) { retry(); return }
+    // Kein pc: entweder baut connect() gerade auf (cfg-Abruf) oder die Kette ist gerissen.
+    // Erst nach der Aufbaufrist eingreifen, sonst wuerde ein laufender Aufbau abgewuergt.
+    if (!pc) { if (Date.now() - (window._wdStarted || 0) > (_v6Warn ? 45000 : 15000)) retry(); return }
     var st = pc.connectionState
     if (st === 'failed' || st === 'closed') { retry(); return }
     if (st === 'new' || st === 'connecting') {

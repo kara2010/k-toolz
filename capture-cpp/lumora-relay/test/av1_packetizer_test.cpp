@@ -138,6 +138,16 @@ int main() {
     fall("Grenzfall: OBU endet exakt an Paketgrenze (maxFrag 200)", { obu(FH, 198, 13), obu(TG, 1500, 14) }, false, 200, 2);
     fall("Grenzfall: OBU endet 1 Byte vor Paketgrenze (maxFrag 200)", { obu(FH, 197, 13), obu(TG, 1500, 14) }, false, 200, 2);
     fall("Grenzfall: SeqHdr+FrameHeader exakt ein Paket (maxFrag 64)", { obu(SEQ, 12, 1), obu(FH, 46, 15), obu(TG, 500, 16) }, true, 64, 2);
+    // Grenzfall aus dem Pruefbericht: nach einem vollstaendigen OBU bleiben genau 3 Byte frei
+    // (1 Aggregationskopf + 2 Laengenbyte + 194 = 197 von 200), das folgende OBU ist >= 16384
+    // Byte (3-Byte-leb128). Frueher passte dann "nichts" mehr, Paket 1 endete mit Y=0 und
+    // Paket 2 begann mit Z=0 - die Kette riss.
+    fall("Grenzfall: 3 Byte frei, Folge-OBU >= 16384 (maxFrag 200)", { obu(FH, 193, 17), obu(TG, 20000, 18) }, false, 200, 2);
+    // Dasselbe mit 4 freien Byte und einem Folge-OBU >= 2^21 Byte (4-Byte-leb128)
+    fall("Grenzfall: 4 Byte frei, Folge-OBU >= 2 MiB (maxFrag 200)", { obu(FH, 192, 19), obu(TG, 2u << 20, 20) }, false, 200, 2);
+    // 1-Byte-OBU (nur Header) an der Paketgrenze: laesst sich nicht teilen - die Kette muss
+    // trotzdem halten (das OBU davor wird zum Fragment)
+    fall("Grenzfall: 1-Byte-OBU an der Paketgrenze (maxFrag 200)", { obu(FH, 193, 21), obu(FH, 0, 0), obu(TG, 1500, 22) }, false, 200, 2);
     // Padding/TD innerhalb der TU muessen verschwinden, Rest unveraendert
     {
         std::vector<rtc::binary> mitPad = { obu(SEQ, 12, 1), obu(PAD, 40, 0), obu(FH, 20, 4), obu(TG, 2000, 5) };

@@ -62,45 +62,83 @@ inline std::vector<std::string> broadcastAddrs() {
     return out;
 }
 
+// UTF-8-sicher auf hoechstens maxChars ZEICHEN (Codepunkte, nicht Bytes) kuerzen. Ungueltige
+// Sequenzen (abgeschnittene Mehrbyte-Zeichen, Ueberlangkodierungen, Surrogate) fallen weg, ebenso
+// Steuerzeichen (< 0x20, 0x7F), wenn dropControl. Hintergrund (Pruefbericht 05.12.2026): ein
+// byteweises resize(24) mitten in einem Umlaut ergab ungueltiges UTF-8 - json::dump() wirft darauf
+// (nlohmann 3.12, error_handler strict) und riss den jeweiligen Thread samt App mit.
+inline std::string utf8Kuerzen(const std::string& in, size_t maxChars, bool dropControl = true) {
+    std::string out; size_t chars = 0, i = 0;
+    while (i < in.size() && chars < maxChars) {
+        unsigned char c = (unsigned char)in[i];
+        size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (!len || i + len > in.size()) { ++i; continue; }
+        unsigned cp = len == 1 ? c : len == 2 ? (c & 0x1F) : len == 3 ? (c & 0x0F) : (c & 0x07);
+        bool ok = true;
+        for (size_t k = 1; k < len; ++k) { unsigned char cc = (unsigned char)in[i + k]; if ((cc >> 6) != 2) { ok = false; break; } cp = (cp << 6) | (cc & 0x3F); }
+        if (ok) {   // Ueberlang-Kodierung, Surrogate und Werte jenseits U+10FFFF sind ungueltig
+            if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF)) ok = false;
+        }
+        if (!ok) { ++i; continue; }
+        if (!(dropControl && (cp < 0x20 || cp == 0x7F))) { out.append(in, i, len); ++chars; }
+        i += len;
+    }
+    return out;
+}
+
 // Empfangs- + Beacon-Thread: recvfrom (1s-Timeout) fuellt g_groups; alle 4 s
 // wird der eigene Beacon an alle Broadcast-Adressen gesendet (wenn Gruppe aktiv).
+// Ein fremdes Paket wird typgeprueft gelesen: value() wirft in nlohmann 3.12 bei vorhandenem
+// Schluessel mit falschem Typ (z.B. {"lumora":"x"}) - ohne Pruefung und ohne try riss das
+// std::terminate die ganze App (auch PlainOSD) mit, ausgeloest von irgendeinem Geraet im LAN.
+inline bool parseBeacon(const char* data, int n, std::string& code, std::string& name, std::string& id) {
+    json d = json::parse(std::string(data, (size_t)n), nullptr, false);
+    if (!d.is_object()) return false;
+    auto isOne = [&](const char* k) { auto it = d.find(k); return it != d.end() && it->is_number_integer() && it->get<long long>() == 1; };
+    if (!(isOne("ktoolz") || isOne("lumora"))) return false;   // Uebergang: auch noch nicht aktualisierte Instanzen erkennen
+    auto str = [&](const char* k) { auto it = d.find(k); return (it != d.end() && it->is_string()) ? it->get<std::string>() : std::string(); };
+    code = str("group"); id = str("id"); name = str("name");
+    for (auto& ch : code) ch = (char)toupper((unsigned char)ch);
+    if (!validCode(code)) return false;
+    if (id.size() > 64) id.resize(64);   // nur ASCII-Kennung erwartet; Laenge begrenzen
+    name = utf8Kuerzen(name, 24);
+    if (name.empty()) name = "PC";
+    return true;
+}
 inline void threadFn() {
     ULONGLONG lastSend = 0;
     while (g_run) {
-        char buf[600]; sockaddr_in from{}; int fl = sizeof(from);
-        int n = recvfrom(g_sock, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &fl);
-        if (n > 0) {
-            std::string self;
-            { std::lock_guard<std::mutex> lk(g_selfMx); self = g_id; }
-            json d = json::parse(std::string(buf, n), nullptr, false);
-            if (d.is_object() && (d.value("ktoolz", 0) == 1 || d.value("lumora", 0) == 1) && d.contains("group")) {   // Uebergang: auch noch nicht aktualisierte Instanzen erkennen
-                std::string id = d.value("id", "");
-                std::string code = d.value("group", "");
-                for (auto& ch : code) ch = (char)toupper((unsigned char)ch);
-                if (id != self && validCode(code)) {
-                    std::string name = d.value("name", std::string("PC"));
-                    if (name.size() > 24) name.resize(24);
-                    if (name.empty()) name = "PC";
+        try {   // GANZER Koerper geschuetzt: dieser Thread laeuft ab App-Start abgekoppelt
+            char buf[600]; sockaddr_in from{}; int fl = sizeof(from);
+            int n = recvfrom(g_sock, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &fl);
+            if (n > 0) {
+                std::string self;
+                { std::lock_guard<std::mutex> lk(g_selfMx); self = g_id; }
+                std::string code, name, id;
+                if (parseBeacon(buf, n, code, name, id) && id != self) {
                     std::lock_guard<std::mutex> lk(g_mx);
-                    g_groups[code] = { name, GetTickCount64() };
+                    if (g_groups.size() < 64 || g_groups.count(code)) g_groups[code] = { name, GetTickCount64() };   // Flut begrenzen
+                }
+            } else if (n == SOCKET_ERROR) {
+                int e = WSAGetLastError();
+                if (e != WSAETIMEDOUT && e != WSAECONNRESET && e != WSAEMSGSIZE) Sleep(200);   // dauerhafter Fehler: nicht heiss drehen
+            }
+            ULONGLONG now = GetTickCount64();
+            if (now - lastSend >= 4000) {
+                lastSend = now;
+                std::string code, name, id;
+                { std::lock_guard<std::mutex> lk(g_selfMx); code = g_code; name = g_name; id = g_id; }
+                if (!code.empty()) {
+                    json m = { {"ktoolz", 1}, {"lumora", 1}, {"group", code}, {"name", utf8Kuerzen(name, 24)}, {"id", id} };   // Uebergang: alte Instanzen lesen nur "lumora"
+                    std::string s = m.dump(-1, ' ', false, json::error_handler_t::replace);
+                    for (auto& addr : broadcastAddrs()) {
+                        sockaddr_in dst{}; dst.sin_family = AF_INET; dst.sin_port = htons(LAN_PORT);
+                        inet_pton(AF_INET, addr.c_str(), &dst.sin_addr);
+                        sendto(g_sock, s.c_str(), (int)s.size(), 0, (sockaddr*)&dst, sizeof(dst));
+                    }
                 }
             }
-        }
-        ULONGLONG now = GetTickCount64();
-        if (now - lastSend >= 4000) {
-            lastSend = now;
-            std::string code, name, id;
-            { std::lock_guard<std::mutex> lk(g_selfMx); code = g_code; name = g_name; id = g_id; }
-            if (!code.empty()) {
-                json m = { {"ktoolz", 1}, {"lumora", 1}, {"group", code}, {"name", name}, {"id", id} };   // Uebergang: alte Instanzen lesen nur "lumora"
-                std::string s = m.dump();
-                for (auto& addr : broadcastAddrs()) {
-                    sockaddr_in dst{}; dst.sin_family = AF_INET; dst.sin_port = htons(LAN_PORT);
-                    inet_pton(AF_INET, addr.c_str(), &dst.sin_addr);
-                    sendto(g_sock, s.c_str(), (int)s.size(), 0, (sockaddr*)&dst, sizeof(dst));
-                }
-            }
-        }
+        } catch (...) { Sleep(200); }
     }
 }
 

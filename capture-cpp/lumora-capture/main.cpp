@@ -35,6 +35,9 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
 #include <wrl/implements.h>
 #include <d3dcompiler.h>
 #pragma comment(lib, "ole32.lib")
@@ -60,6 +63,33 @@ namespace wg {
     using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
 }
 
+// ================= Steuerdateien in %TEMP% (Unicode-fest) =================
+// Wie die Shell (tempPath dort: GetEnvironmentVariableW(L"TEMP")) ueber die W-APIs. Frueher
+// getenv + A-APIs: bei einem Benutzernamen ausserhalb der ANSI-Codepage zeigte der Pfad ins
+// Leere und Live-Bitrate, Codec-Bedarf, Quellwechsel und HDR-Regler wirkten still nicht.
+static std::wstring tempPathW(const wchar_t* name) {
+    std::wstring t(32768, L'\0');
+    DWORD n = GetEnvironmentVariableW(L"TEMP", &t[0], (DWORD)t.size());
+    if (n == 0 || n >= t.size()) t = L"."; else t.resize(n);
+    return t + L"\\" + name;
+}
+static uint64_t fileMtime(const std::wstring& p) {   // 0 = Datei fehlt
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa)) return 0;
+    return ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+}
+// Steuerdatei nur bei geaenderter mtime lesen. Die mtime wird ERST nach erfolgreichem Oeffnen
+// uebernommen (Pruefbericht: frueher davor - hielt die Shell die Datei beim Pollen gerade
+// offen, ging die Aenderung bis zum naechsten Schreiben verloren). Fehlt die Datei, gilt 0.
+static bool pollCtlFile(const std::wstring& p, uint64_t& lastMt, std::string& content) {
+    uint64_t mt = fileMtime(p);
+    if (mt == lastMt) return false;
+    if (mt == 0) { lastMt = 0; return false; }
+    FILE* f = nullptr; if (_wfopen_s(&f, p.c_str(), L"rb") != 0 || !f) return false;   // naechster Poll versucht es erneut
+    char buf[64] = { 0 }; size_t n = fread(buf, 1, sizeof(buf) - 1, f); fclose(f);
+    content.assign(buf, n); lastMt = mt; return true;
+}
+
 // ================= MPEG-TS-Muxer (bewiesen gegen mediamtx) =================
 static const int PID_PMT = 0x1000, PID_VIDEO = 0x0100, PID_AUDIO = 0x0101, PID_VIDEO_AV1 = 0x0102;
 static uint8_t g_ccVideo = 0, g_ccPat = 0, g_ccPmt = 0, g_ccAudio = 0, g_ccVideoAv1 = 0;
@@ -70,17 +100,26 @@ static bool g_withAudio = false;
 static bool g_h264 = true;            // H.264 auf PID_VIDEO aktiv
 static bool g_av1 = false;            // AV1 zusaetzlich/alternativ auf PID_VIDEO_AV1 aktiv
 static bool g_audioNoBytes = false;   // Diagnose: Audio in PMT deklarieren, aber keine Audio-Pakete senden
+// Opus erst in der PMT ankuendigen, wenn der Ton-Thread seinen Encoder wirklich laufen hat
+// (Pruefbericht: frueher auch bei gescheitertem Ton deklariert). Ton-Thread setzt das Flag.
+static std::atomic<bool> g_audioActive{ false };
 static uint64_t g_audioMuxed = 0;
 static uint32_t crc32_mpeg(const uint8_t* d, int len) { uint32_t c = 0xFFFFFFFF; for (int i = 0; i < len; ++i) { c ^= (uint32_t)d[i] << 24; for (int b = 0; b < 8; ++b) c = (c & 0x80000000) ? (c << 1) ^ 0x04C11DB7 : (c << 1); } return c; }
 static void writeTS(std::vector<uint8_t>& out, int pid, bool pusi, uint8_t& cc, const uint8_t* payload, int payloadLen, bool wantPCR, uint64_t pcr) {
     uint8_t pkt[188]; memset(pkt, 0xFF, 188); pkt[0] = 0x47; pkt[1] = (pusi ? 0x40 : 0x00) | ((pid >> 8) & 0x1F); pkt[2] = pid & 0xFF;
-    int afLen = wantPCR ? 7 : 0; bool haveAF = wantPCR; int maxPayload = 188 - 4 - (haveAF ? 1 + afLen : 0);
-    int take = payloadLen < maxPayload ? payloadLen : maxPayload; int stuffing = 0;
-    if (take >= payloadLen) { int need = maxPayload - take; if (need > 0) { if (!haveAF) { haveAF = true; afLen = 1; need -= 2; } stuffing = need < 0 ? 0 : need; } } // AF-Overhead (Laengen- + Flags-Byte) abziehen, sonst 2 Byte Nutzlast abgeschnitten
-    pkt[3] = (haveAF ? 0x30 : 0x10) | (cc & 0x0F); cc = (cc + 1) & 0x0F; int p = 4;
-    if (haveAF) { pkt[p++] = (uint8_t)(afLen + stuffing); pkt[p++] = wantPCR ? 0x10 : 0x00;
-        if (wantPCR) { uint64_t base = pcr / 300; uint32_t ext = (uint32_t)(pcr % 300); pkt[p++] = (uint8_t)(base >> 25); pkt[p++] = (uint8_t)(base >> 17); pkt[p++] = (uint8_t)(base >> 9); pkt[p++] = (uint8_t)(base >> 1); pkt[p++] = (uint8_t)(((base & 1) << 7) | 0x7E | ((ext >> 8) & 1)); pkt[p++] = (uint8_t)(ext & 0xFF); }
-        for (int i = 0; i < stuffing; ++i) pkt[p++] = 0xFF; }
+    // Erstes Paket: Adaptation Field = 1 Laengenbyte + adaptation_field_length Bytes (Flags-Byte,
+    // ggf. 6 Byte PCR, Rest 0xFF-Stuffing). afTotal = alles zwischen 4-Byte-Header und Nutzlast.
+    // GRENZFALL (Pruefbericht 05.12.): fehlt genau 1 Byte zum vollen Paket (ohne PCR), passt nur
+    // das Laengenbyte mit Wert 0 hinein - KEIN Flags-Byte. Der alte Code schrieb beide Bytes,
+    // kopierte die Nutzlast bis pkt[188] (1 Byte Stack-Ueberlauf) und verlor das letzte Nutzbyte.
+    int maxPayload = wantPCR ? 188 - 4 - 8 : 188 - 4;
+    int take = payloadLen < maxPayload ? payloadLen : maxPayload;
+    int afTotal = 184 - take;   // 0 (kein AF), 1 (nur Laengenbyte), >=2 (Laenge + Flags [+ PCR] + Stuffing)
+    pkt[3] = (afTotal > 0 ? 0x30 : 0x10) | (cc & 0x0F); cc = (cc + 1) & 0x0F; int p = 4;
+    if (afTotal > 0) { pkt[p++] = (uint8_t)(afTotal - 1);
+        if (afTotal >= 2) { pkt[p++] = wantPCR ? 0x10 : 0x00;
+            if (wantPCR) { uint64_t base = pcr / 300; uint32_t ext = (uint32_t)(pcr % 300); pkt[p++] = (uint8_t)(base >> 25); pkt[p++] = (uint8_t)(base >> 17); pkt[p++] = (uint8_t)(base >> 9); pkt[p++] = (uint8_t)(base >> 1); pkt[p++] = (uint8_t)(((base & 1) << 7) | 0x7E | ((ext >> 8) & 1)); pkt[p++] = (uint8_t)(ext & 0xFF); } }
+        while (p < 4 + afTotal) pkt[p++] = 0xFF; }
     memcpy(pkt + p, payload, take); out.insert(out.end(), pkt, pkt + 188); int off = take;
     while (off < payloadLen) { uint8_t k[188]; memset(k, 0xFF, 188); k[0] = 0x47; k[1] = (pid >> 8) & 0x1F; k[2] = pid & 0xFF;
         int rem = payloadLen - off, mp = 184, stf = 0; if (rem < mp) { stf = mp - rem; k[3] = 0x30 | (cc & 0x0F); } else k[3] = 0x10 | (cc & 0x0F); cc = (cc + 1) & 0x0F; int q = 4;
@@ -89,13 +128,21 @@ static void writeTS(std::vector<uint8_t>& out, int pid, bool pusi, uint8_t& cc, 
 }
 static void writePSI(std::vector<uint8_t>& out, int pid, uint8_t& cc, const uint8_t* sec, int n) { uint8_t k[188]; memset(k, 0xFF, 188); k[0] = 0x47; k[1] = 0x40 | ((pid >> 8) & 0x1F); k[2] = pid & 0xFF; k[3] = 0x10 | (cc & 0x0F); cc = (cc + 1) & 0x0F; k[4] = 0x00; memcpy(k + 5, sec, n); out.insert(out.end(), k, k + 188); }
 static void buildPAT(std::vector<uint8_t>& o) { uint8_t s[16]; int n = 0; s[n++] = 0; s[n++] = 0xB0; s[n++] = 0x0D; s[n++] = 0; s[n++] = 1; s[n++] = 0xC1; s[n++] = 0; s[n++] = 0; s[n++] = 0; s[n++] = 1; s[n++] = 0xE0 | ((PID_PMT >> 8) & 0x1F); s[n++] = PID_PMT & 0xFF; uint32_t c = crc32_mpeg(s, n); s[n++] = c >> 24; s[n++] = c >> 16; s[n++] = c >> 8; s[n++] = c; writePSI(o, 0, g_ccPat, s, n); }
-static void buildPMT(std::vector<uint8_t>& o) { uint8_t s[64]; int n = 0; s[n++] = 2; s[n++] = 0xB0; int lenPos = n; s[n++] = 0; s[n++] = 0; s[n++] = 1; s[n++] = 0xC1; s[n++] = 0; s[n++] = 0;
+// PMT-version_number (5 Bit): bei jeder Inhaltsaenderung (Codec-Menge, Ton) um 1 weiterzaehlen
+// (ISO/IEC 13818-1: Version wechselt, wenn sich die Sektion aendert) - frueher fest 0.
+static uint8_t g_pmtVersion = 0; static int g_pmtSig = -1;
+static void buildPMT(std::vector<uint8_t>& o) { uint8_t s[64]; int n = 0;
+    bool withAudio = g_withAudio && g_audioActive;
+    int sig = (g_h264 ? 1 : 0) | (g_av1 ? 2 : 0) | (withAudio ? 4 : 0);
+    if (g_pmtSig >= 0 && sig != g_pmtSig) g_pmtVersion = (uint8_t)((g_pmtVersion + 1) & 0x1F);
+    g_pmtSig = sig;
+    s[n++] = 2; s[n++] = 0xB0; int lenPos = n; s[n++] = 0; s[n++] = 0; s[n++] = 1; s[n++] = (uint8_t)(0xC1 | (g_pmtVersion << 1)); s[n++] = 0; s[n++] = 0;
     int pcrPid = g_h264 ? PID_VIDEO : PID_VIDEO_AV1;   // PCR traegt der primaere laufende Video-PID
     s[n++] = 0xE0 | ((pcrPid >> 8) & 0x1F); s[n++] = pcrPid & 0xFF; s[n++] = 0xF0; s[n++] = 0;
     if (g_h264) { s[n++] = 0x1B; s[n++] = 0xE0 | ((PID_VIDEO >> 8) & 0x1F); s[n++] = PID_VIDEO & 0xFF; s[n++] = 0xF0; s[n++] = 0; }        // Video H.264
     if (g_av1) { s[n++] = 0x06; s[n++] = 0xE0 | ((PID_VIDEO_AV1 >> 8) & 0x1F); s[n++] = PID_VIDEO_AV1 & 0xFF; s[n++] = 0xF0; s[n++] = 0x06; // Video AV1 (kein Standard-stream_type: 0x06 private)
         s[n++] = 0x05; s[n++] = 0x04; s[n++] = 'A'; s[n++] = 'V'; s[n++] = '0'; s[n++] = '1'; }  // registration_descriptor "AV01"
-    if (g_withAudio) { s[n++] = 0x06; s[n++] = 0xE0 | ((PID_AUDIO >> 8) & 0x1F); s[n++] = PID_AUDIO & 0xFF; s[n++] = 0xF0; s[n++] = 0x0A; // Audio Opus (PES private data, stream_type 0x06)
+    if (withAudio) { s[n++] = 0x06; s[n++] = 0xE0 | ((PID_AUDIO >> 8) & 0x1F); s[n++] = PID_AUDIO & 0xFF; s[n++] = 0xF0; s[n++] = 0x0A; // Audio Opus (PES private data, stream_type 0x06)
         s[n++] = 0x05; s[n++] = 0x04; s[n++] = 'O'; s[n++] = 'p'; s[n++] = 'u'; s[n++] = 's';   // registration_descriptor "Opus"
         s[n++] = 0x7F; s[n++] = 0x02; s[n++] = 0x80; s[n++] = 0x02; }                            // Opus-Erweiterungsdeskriptor: 2 Kanaele
     s[lenPos] = (uint8_t)(n - lenPos - 1 + 4);   // section_length: Rest der Sektion inkl. CRC
@@ -107,8 +154,16 @@ struct Encoder {
     virtual ~Encoder() {}
     virtual bool init(ID3D11Device* dev, int w, int h, int fps, int mbit, bool av1 = false) = 0; // av1=true: AV1 statt H.264 (false bei fehlender HW-Faehigkeit)
     virtual void encode(ID3D11Texture2D* nv12, std::vector<std::vector<uint8_t>>& out) = 0; // 0..N fertige AUs (H.264 Annex-B bzw. AV1 Temporal Units)
-    virtual void setBitrate(int kbit) {}   // Live-Bitrate in kbit (Reconfigure OHNE Neustart); default no-op
+    virtual bool setBitrate(int kbit) { return true; }   // Live-Bitrate in kbit (Reconfigure OHNE Neustart); false = Encoder hat abgelehnt
     virtual const char* name() = 0;
+    // Groesste Eingangsgroesse laut Treiber (H.264) - false, wenn die API nichts liefert.
+    virtual bool maxSize(ID3D11Device* /*dev*/, int& /*mw*/, int& /*mh*/) { return false; }
+    // Fehlgeschlagene encode()-Aufrufe IN FOLGE (Erfolg setzt auf 0). main() beendet den Prozess,
+    // wenn ein Encoder ueber mehrere Sekunden nur noch scheitert - sonst lief der Helfer nach
+    // einem Treiberfehler endlos ohne Bild weiter, und die Shell startete ihn nie neu.
+    // Zaehlt NUR echte Fehlerrueckgaben der Encoder-API, nie ausbleibende Quell-Frames
+    // (ruhiges Bild: encode() laeuft im Takt mit dem wiederholten Frame weiter und gelingt).
+    int failStreak = 0;
 };
 
 struct NvencEncoder : Encoder {
@@ -152,25 +207,58 @@ struct NvencEncoder : Encoder {
         ip.encodeGUID = codec; ip.presetGUID = NV_ENC_PRESET_P4_GUID; ip.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         ip.encodeWidth = w; ip.encodeHeight = h; ip.darWidth = w; ip.darHeight = h; ip.frameRateNum = fps; ip.frameRateDen = 1; ip.enablePTD = 1; ip.encodeConfig = &pc.presetCfg;
         if (nv.nvEncInitializeEncoder(enc, &ip) != NV_ENC_SUCCESS) return false;
-        NV_ENC_CREATE_BITSTREAM_BUFFER cb{ NV_ENC_CREATE_BITSTREAM_BUFFER_VER }; nv.nvEncCreateBitstreamBuffer(enc, &cb); outBuf = cb.bitstreamBuffer; return true;
+        NV_ENC_CREATE_BITSTREAM_BUFFER cb{ NV_ENC_CREATE_BITSTREAM_BUFFER_VER };
+        NVENCSTATUS bs = nv.nvEncCreateBitstreamBuffer(enc, &cb);   // Rueckgabe pruefen: ohne Puffer scheitert jedes Encode still
+        if (bs != NV_ENC_SUCCESS || !cb.bitstreamBuffer) { printf("NVENC-FEHLER: nvEncCreateBitstreamBuffer status=%d\n", (int)bs); return false; }
+        outBuf = cb.bitstreamBuffer; return true;
     }
-    void setBitrate(int kbit) override {   // CBR-Bitrate live umstellen (nahtlos, kein Stream-Abriss)
+    bool maxSize(ID3D11Device* dev, int& mw, int& mh) override {   // NV_ENC_CAPS_WIDTH_MAX/HEIGHT_MAX fuer H.264
+        HMODULE lib = LoadLibraryW(L"nvEncodeAPI64.dll"); if (!lib) return false;
+        typedef NVENCSTATUS(NVENCAPI* Fn)(NV_ENCODE_API_FUNCTION_LIST*); auto fn = (Fn)GetProcAddress(lib, "NvEncodeAPICreateInstance"); if (!fn) return false;
+        NV_ENCODE_API_FUNCTION_LIST f{ NV_ENCODE_API_FUNCTION_LIST_VER }; if (fn(&f) != NV_ENC_SUCCESS) return false;
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS op{ NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER }; op.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX; op.device = dev; op.apiVersion = NVENCAPI_VERSION;
+        void* e = nullptr; if (f.nvEncOpenEncodeSessionEx(&op, &e) != NV_ENC_SUCCESS || !e) return false;
+        NV_ENC_CAPS_PARAM cp{ NV_ENC_CAPS_PARAM_VER }; int w = 0, h = 0;
+        cp.capsToQuery = NV_ENC_CAPS_WIDTH_MAX; bool ok = f.nvEncGetEncodeCaps(e, NV_ENC_CODEC_H264_GUID, &cp, &w) == NV_ENC_SUCCESS;
+        cp.capsToQuery = NV_ENC_CAPS_HEIGHT_MAX; ok = ok && f.nvEncGetEncodeCaps(e, NV_ENC_CODEC_H264_GUID, &cp, &h) == NV_ENC_SUCCESS;
+        f.nvEncDestroyEncoder(e);
+        if (!ok || w <= 0 || h <= 0) return false;
+        mw = w; mh = h; return true;
+    }
+    bool setBitrate(int kbit) override {   // CBR-Bitrate live umstellen (nahtlos, kein Stream-Abriss)
         pc.presetCfg.rcParams.averageBitRate = kbit * 1000; pc.presetCfg.rcParams.maxBitRate = kbit * 1000;
         // VBV mitziehen - sonst begrenzt nach einem Abstieg auf 8 Mbit noch der alte
         // 50-Mbit-Deckel (wirkungslos) bzw. nach einem Aufstieg ein zu kleiner.
         pc.presetCfg.rcParams.vbvBufferSize = (uint32_t)((uint64_t)kbit * 1000 * 4 / (ip.frameRateNum > 0 ? ip.frameRateNum : 60));
         pc.presetCfg.rcParams.vbvInitialDelay = pc.presetCfg.rcParams.vbvBufferSize;
         NV_ENC_RECONFIGURE_PARAMS rp{ NV_ENC_RECONFIGURE_PARAMS_VER }; rp.reInitEncodeParams = ip;
-        nv.nvEncReconfigureEncoder(enc, &rp);
+        NVENCSTATUS st = nv.nvEncReconfigureEncoder(enc, &rp);
+        if (st != NV_ENC_SUCCESS) { printf("NVENC-FEHLER: nvEncReconfigureEncoder status=%d (Bitrate %d kbit)\n", (int)st, kbit); return false; }
+        return true;
     }
     void encode(ID3D11Texture2D* nv12, std::vector<std::vector<uint8_t>>& out) override {
         NV_ENC_REGISTER_RESOURCE rr{ NV_ENC_REGISTER_RESOURCE_VER }; rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX; rr.resourceToRegister = nv12; rr.width = W; rr.height = H; rr.pitch = 0; rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
-        if (nv.nvEncRegisterResource(enc, &rr) != NV_ENC_SUCCESS) return;
-        NV_ENC_MAP_INPUT_RESOURCE mr{ NV_ENC_MAP_INPUT_RESOURCE_VER }; mr.registeredResource = rr.registeredResource; nv.nvEncMapInputResource(enc, &mr);
+        NVENCSTATUS st = nv.nvEncRegisterResource(enc, &rr);
+        if (st != NV_ENC_SUCCESS) { fail("nvEncRegisterResource", st); return; }
+        NV_ENC_MAP_INPUT_RESOURCE mr{ NV_ENC_MAP_INPUT_RESOURCE_VER }; mr.registeredResource = rr.registeredResource;
+        st = nv.nvEncMapInputResource(enc, &mr);
+        if (st != NV_ENC_SUCCESS) { fail("nvEncMapInputResource", st); nv.nvEncUnregisterResource(enc, rr.registeredResource); return; }
         NV_ENC_PIC_PARAMS pp{ NV_ENC_PIC_PARAMS_VER }; pp.inputBuffer = mr.mappedResource; pp.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12; pp.inputWidth = W; pp.inputHeight = H; pp.outputBitstream = outBuf; pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-        if (nv.nvEncEncodePicture(enc, &pp) == NV_ENC_SUCCESS) { NV_ENC_LOCK_BITSTREAM lb{ NV_ENC_LOCK_BITSTREAM_VER }; lb.outputBitstream = outBuf;
-            if (nv.nvEncLockBitstream(enc, &lb) == NV_ENC_SUCCESS) { out.emplace_back((uint8_t*)lb.bitstreamBufferPtr, (uint8_t*)lb.bitstreamBufferPtr + lb.bitstreamSizeInBytes); nv.nvEncUnlockBitstream(enc, outBuf); } }
+        st = nv.nvEncEncodePicture(enc, &pp);
+        if (st == NV_ENC_SUCCESS) { NV_ENC_LOCK_BITSTREAM lb{ NV_ENC_LOCK_BITSTREAM_VER }; lb.outputBitstream = outBuf;
+            st = nv.nvEncLockBitstream(enc, &lb);
+            if (st == NV_ENC_SUCCESS) { out.emplace_back((uint8_t*)lb.bitstreamBufferPtr, (uint8_t*)lb.bitstreamBufferPtr + lb.bitstreamSizeInBytes); nv.nvEncUnlockBitstream(enc, outBuf); failStreak = 0; }
+            else fail("nvEncLockBitstream", st); }
+        else if (st == NV_ENC_ERR_NEED_MORE_INPUT) failStreak = 0;   // kein Fehler (laut API: Ausgabe folgt mit spaeterem Bild)
+        else fail("nvEncEncodePicture", st);
         nv.nvEncUnmapInputResource(enc, mr.mappedResource); nv.nvEncUnregisterResource(enc, rr.registeredResource);
+    }
+    // Encoder-Fehler ratenbegrenzt loggen (1x/s) und in Folge zaehlen (s. Encoder::failStreak).
+    uint64_t lastErrLog = 0;
+    void fail(const char* what, NVENCSTATUS code) {
+        failStreak++;
+        uint64_t now = GetTickCount64() / 1000;
+        if (now != lastErrLog) { lastErrLog = now; printf("NVENC-FEHLER: %s status=%d (%s, %d in Folge)\n", what, (int)code, ip.encodeGUID == NV_ENC_CODEC_AV1_GUID ? "AV1" : "H264", failStreak); }
     }
 };
 
@@ -292,19 +380,43 @@ struct AmfEncoder : Encoder {
         AMF_RESULT sr = encoder->SubmitInput(surf);
         if (sr == AMF_INPUT_FULL) { drain(); sr = encoder->SubmitInput(surf); }
         if (sr != AMF_OK) { logEncErr("SubmitInput", (int)sr); return; }
+        failStreak = 0;
         drain();
+    }
+    bool maxSize(ID3D11Device* dev, int& mw, int& mh) override {   // AMFCaps -> Eingangs-Breite/Hoehe (AVC)
+        HMODULE lib = LoadLibraryW(AMF_DLL_NAME); if (!lib) return false;
+        auto amfInit = (AMFInit_Fn)GetProcAddress(lib, AMF_INIT_FUNCTION_NAME); if (!amfInit) return false;
+        amf::AMFFactory* f = nullptr; if (amfInit(AMF_FULL_VERSION, &f) != AMF_OK || !f) return false;
+        amf::AMFContextPtr c; if (f->CreateContext(&c) != AMF_OK) return false;
+        bool ok = false;
+        if (c->InitDX11(dev) == AMF_OK) {
+            amf::AMFComponentPtr e;
+            if (f->CreateComponent(c, AMFVideoEncoderVCE_AVC, &e) == AMF_OK && e) {
+                amf::AMFCapsPtr caps; amf::AMFIOCapsPtr io;
+                if (e->GetCaps(&caps) == AMF_OK && caps && caps->GetInputCaps(&io) == AMF_OK && io) {
+                    amf_int32 wMin = 0, wMax = 0, hMin = 0, hMax = 0; io->GetWidthRange(&wMin, &wMax); io->GetHeightRange(&hMin, &hMax);
+                    if (wMax > 0 && hMax > 0) { mw = wMax; mh = hMax; ok = true; }
+                }
+                e->Terminate();
+            }
+        }
+        c->Terminate();
+        return ok;
     }
     // Encoder-Fehler ratenbegrenzt loggen (1x/s statt 60x/s): frueher waren diese Pfade
     // KOMPLETT still - ein dauerhafter Fehler sah aus wie "laeuft", nur ohne Bild.
     uint64_t lastErrLog = 0;
     void logEncErr(const char* what, int code) {
         uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (now != lastErrLog) { lastErrLog = now; printf("AMF-FEHLER: %s status=%d (%s)\n", what, code, isAv1 ? "AV1" : "H264"); }
+        failStreak++;   // jeder Aufruf hier = encode() ohne Submit (s. Encoder::failStreak)
+        if (now != lastErrLog) { lastErrLog = now; printf("AMF-FEHLER: %s status=%d (%s, %d in Folge)\n", what, code, isAv1 ? "AV1" : "H264", failStreak); }
     }
-    void setBitrate(int kbit) override {   // AMF: Bitrate live (kbit); Peak+VBV mitziehen (s. init)
-        encoder->SetProperty(isAv1 ? AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE : AMF_VIDEO_ENCODER_TARGET_BITRATE, (amf_int64)kbit * 1000);
-        encoder->SetProperty(isAv1 ? AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE : AMF_VIDEO_ENCODER_PEAK_BITRATE, (amf_int64)kbit * 1000);
-        encoder->SetProperty(isAv1 ? AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE : AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, (amf_int64)kbit * 1000 * 4 / (encFps > 0 ? encFps : 60));
+    bool setBitrate(int kbit) override {   // AMF: Bitrate live (kbit); Peak+VBV mitziehen (s. init)
+        AMF_RESULT r1 = encoder->SetProperty(isAv1 ? AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE : AMF_VIDEO_ENCODER_TARGET_BITRATE, (amf_int64)kbit * 1000);
+        AMF_RESULT r2 = encoder->SetProperty(isAv1 ? AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE : AMF_VIDEO_ENCODER_PEAK_BITRATE, (amf_int64)kbit * 1000);
+        AMF_RESULT r3 = encoder->SetProperty(isAv1 ? AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE : AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, (amf_int64)kbit * 1000 * 4 / (encFps > 0 ? encFps : 60));
+        if (r1 != AMF_OK || r2 != AMF_OK || r3 != AMF_OK) { printf("AMF-FEHLER: Bitrate %d kbit nicht uebernommen (status %d/%d/%d, %s)\n", kbit, (int)r1, (int)r2, (int)r3, isAv1 ? "AV1" : "H264"); return false; }
+        return true;
     }
 };
 
@@ -349,7 +461,7 @@ struct QsvEncoder : Encoder {
     // fehl - MFXVideoENCODE_Query bleibt dabei durchgehend lautlos MFX_ERR_NONE. Systematisch
     // ausgeschlossen (je isoliert getestet, status=-15 blieb JEWEILS identisch): CodecProfile/
     // CodecLevel; Adapter-Mismatch (nur EINE Implementierung passt zum Filter, kein zweideutiges
-    // Index-0 auf diesem Hybrid-GPU-Geraet mit Intel UHD + NVIDIA RTX 2060); LowPower=ON;
+    // Index-0 auf einem Hybrid-GPU-Geraet mit Intel-iGPU + NVIDIA-dGPU); LowPower=ON;
     // BufferSizeInKB/InitialDelayInKB; CQP statt CBR (schliesst Bitrate/RateControl komplett
     // aus); GopPicSize/GopRefDist/IdrInterval/AsyncDepth; TargetUsage; NumRefFrame;
     // D3D11_CREATE_DEVICE_VIDEO_SUPPORT; ID3D10Multithread::SetMultithreadProtected(TRUE) (per
@@ -446,8 +558,8 @@ struct QsvEncoder : Encoder {
     // encoder->setBitrate(k) bei einer Bitrate-Aenderung ueber die Steuerdatei zwar auf, fuer
     // QSV passierte dabei aber schlicht nichts; das Log zeigte trotzdem "Bitrate live -> X kbit",
     // weil dieser Printf in main() unabhaengig vom tatsaechlichen Encoder-Ergebnis erfolgt.
-    void setBitrate(int kbit) override {
-        if (!inited) return;
+    bool setBitrate(int kbit) override {
+        if (!inited) return false;
         // Ein evtl. noch offenes Submit (s. Pipelining in encode()) muss VOR Reset
         // synchronisiert sein - Reset setzt voraus, dass kein Frame mehr asynchron in
         // Bearbeitung ist. Ergebnis wird hier verworfen (verliert hoechstens 1 Frame,
@@ -476,9 +588,21 @@ struct QsvEncoder : Encoder {
                 par = prev;
                 MFXVideoENCODE_Query(session, &par, &par);
                 mfxStatus i3 = MFXVideoENCODE_Init(session, &par);
-                if (i3 < MFX_ERR_NONE) printf("QSV-DEBUG: Re-Init mit alten Parametern fehlgeschlagen, status=%d - Encoder gestoert!\n", (int)i3);
+                // Encoder ist jetzt geschlossen: inited=false -> encode() zaehlt jeden Takt als Fehler,
+                // main() beendet den Prozess nach einigen Sekunden und die Shell startet neu (frueher
+                // lief der Helfer hier still ohne Bild weiter).
+                if (i3 < MFX_ERR_NONE) { printf("QSV-DEBUG: Re-Init mit alten Parametern fehlgeschlagen, status=%d - Encoder gestoert!\n", (int)i3); inited = false; }
+                return false;
             } else printf("QSV-DEBUG: Encoder-Re-Init mit %d kbit erfolgreich\n", kbit);
-        }
+        } else if (st > MFX_ERR_NONE) printf("QSV-DEBUG: MFXVideoENCODE_Reset (Bitrate) Warnung status=%d\n", (int)st);
+        return true;
+    }
+    // Encoder-Fehler ratenbegrenzt loggen (1x/s) und in Folge zaehlen (s. Encoder::failStreak).
+    uint64_t lastErrLog = 0;
+    void fail(const char* what, int code) {
+        failStreak++;
+        uint64_t now = GetTickCount64() / 1000;
+        if (now != lastErrLog) { lastErrLog = now; printf("QSV-FEHLER: %s status=%d (%d in Folge)\n", what, code, failStreak); }
     }
     void encode(ID3D11Texture2D* nv12, std::vector<std::vector<uint8_t>>& out) override {
         // Pipelining (Befund 2026-07-21, per QSV-PERF-Messung auf echter Intel-Hardware): mit
@@ -489,9 +613,13 @@ struct QsvEncoder : Encoder {
         // offen (AsyncDepth=2 s. init) - der Sync-Wait faellt dann praktisch weg, weil die GPU
         // die HW-Kodierung des vorherigen Frames im Hintergrund laengst erledigt hat, waehrend
         // wir hier bereits den naechsten Frame lesen/vorbereiten.
+        if (!inited) { fail("Encoder geschlossen", 0); return; }
+        bool synced = true;
         if (pendingSyncp) {
-            MFXVideoCORE_SyncOperation(session, pendingSyncp, 100000);
-            out.emplace_back(pendingBs.Data + pendingBs.DataOffset, pendingBs.Data + pendingBs.DataOffset + pendingBs.DataLength);
+            // Rueckgabe pruefen (frueher ungeprueft): nur ein fertig synchronisiertes Ergebnis ausgeben.
+            mfxStatus ss = MFXVideoCORE_SyncOperation(session, pendingSyncp, 100000);
+            if (ss == MFX_ERR_NONE) out.emplace_back(pendingBs.Data + pendingBs.DataOffset, pendingBs.Data + pendingBs.DataOffset + pendingBs.DataLength);
+            else { fail("SyncOperation", (int)ss); synced = false; }
             pendingSyncp = nullptr;
         }
         // Kein Zero-Copy (s. Kommentar bei init): GPU->GPU-Readback in eine Staging-Textur, dann
@@ -500,7 +628,8 @@ struct QsvEncoder : Encoder {
         ctx->CopyResource(staging.get(), nv12);
         ctx->Flush(); // ohne das kann Map() auf manchen Treibern sehr lange/unbegrenzt blockieren
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped))) return;
+        HRESULT mh = ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(mh)) { fail("Map", (int)mh); return; }
         uint8_t* dstY = surfBuf.data();
         uint8_t* dstUV = surfBuf.data() + (size_t)surfInfo.Width * surfInfo.Height;
         const uint8_t* srcY = (const uint8_t*)mapped.pData;
@@ -518,6 +647,8 @@ struct QsvEncoder : Encoder {
         mfxStatus st;
         do { st = MFXVideoENCODE_EncodeFrameAsync(session, nullptr, &surf, &pendingBs, &pendingSyncp); if (st == MFX_WRN_DEVICE_BUSY) Sleep(1); } while (st == MFX_WRN_DEVICE_BUSY);
         if (st != MFX_ERR_NONE) pendingSyncp = nullptr;
+        if (st == MFX_ERR_NONE || st == MFX_ERR_MORE_DATA) { if (synced) failStreak = 0; }   // MORE_DATA = Encoder puffert, kein Fehler
+        else fail("EncodeFrameAsync", (int)st);
     }
 };
 
@@ -543,6 +674,7 @@ struct AudioFrame { uint64_t pts; std::vector<uint8_t> data; };  // data = Opus-
 // FtmBase liefert den Free-Threaded-Marshaller (IAgileObject), den die API verlangt.
 struct ActivateHandler : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, Microsoft::WRL::FtmBase, IActivateAudioInterfaceCompletionHandler> {
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); HRESULT actHr = E_FAIL; Microsoft::WRL::ComPtr<IAudioClient> client;
+    ~ActivateHandler() { if (ev) CloseHandle(ev); }   // Event-Handle leckte frueher je Aktivierung
     STDMETHOD(ActivateCompleted)(IActivateAudioInterfaceAsyncOperation* op) {
         HRESULT ar = E_FAIL; Microsoft::WRL::ComPtr<IUnknown> iface;
         op->GetActivateResult(&ar, iface.GetAddressOf());
@@ -550,6 +682,44 @@ struct ActivateHandler : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeCla
         SetEvent(ev); return S_OK;
     }
 };
+
+// Downmix-Matrix nach Stereo fuer MEHRKANAL-Geraete (nur > 2 Kanaele; Stereo und Mono laufen
+// unveraendert ueber den bisherigen Kopierweg). Frueher wurden nur die Kanaele 0/1 genommen -
+// bei 5.1/7.1 fehlte der Center (Dialoge) und die Surround-Kanaele komplett.
+// Koeffizienten nach ITU-R BS.775: Lo = L + 0,7071*C + 0,7071*Ls, Ro = R + 0,7071*C + 0,7071*Rs,
+// LFE entfaellt. Back-Center geht je zur Haelfte (0,7071*0,7071) auf beide Seiten. Bewusst OHNE
+// Normierung: FL/FR behalten ihren bisherigen Pegel; Uebersteuerung faengt die vorhandene
+// Begrenzung auf [-1, 1] ab. Kanalreihenfolge = aufsteigende Bits der Kanalmaske
+// (WAVEFORMATEXTENSIBLE.dwChannelMask); ohne Maske gilt die Windows-Standardbelegung je Anzahl.
+static void buildDownmix(int ch, DWORD mask, std::vector<float>& cl, std::vector<float>& cr) {
+    if (mask == 0) {
+        switch (ch) {
+        case 3: mask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER; break;
+        case 4: mask = KSAUDIO_SPEAKER_QUAD; break;
+        case 6: mask = KSAUDIO_SPEAKER_5POINT1; break;
+        case 8: mask = KSAUDIO_SPEAKER_7POINT1_SURROUND; break;
+        default: mask = 0; break;
+        }
+    }
+    cl.assign(ch, 0.0f); cr.assign(ch, 0.0f);
+    const float k = 0.70710678f;
+    int c = 0;
+    for (int bit = 0; bit < 32 && c < ch; ++bit) {
+        DWORD sp = 1u << bit; if (!(mask & sp)) continue;
+        switch (sp) {
+        case SPEAKER_FRONT_LEFT: case SPEAKER_FRONT_LEFT_OF_CENTER: cl[c] = 1.0f; break;
+        case SPEAKER_FRONT_RIGHT: case SPEAKER_FRONT_RIGHT_OF_CENTER: cr[c] = 1.0f; break;
+        case SPEAKER_FRONT_CENTER: cl[c] = k; cr[c] = k; break;
+        case SPEAKER_BACK_LEFT: case SPEAKER_SIDE_LEFT: cl[c] = k; break;
+        case SPEAKER_BACK_RIGHT: case SPEAKER_SIDE_RIGHT: cr[c] = k; break;
+        case SPEAKER_BACK_CENTER: cl[c] = 0.5f; cr[c] = 0.5f; break;
+        default: break;   // LFE und Hoehenkanaele: nicht in den Stereo-Mix
+        }
+        ++c;
+    }
+    float sl = 0, sr = 0; for (int i = 0; i < ch; ++i) { sl += cl[i]; sr += cr[i]; }
+    if (mask == 0 || c == 0 || sl == 0 || sr == 0) { cl.assign(ch, 0.0f); cr.assign(ch, 0.0f); cl[0] = 1.0f; cr[ch > 1 ? 1 : 0] = 1.0f; }   // unbekannt: wie frueher Kanaele 0/1
+}
 
 struct AudioCapture {
     std::thread th; std::atomic<bool> stop{ false }; std::mutex mtx; std::deque<AudioFrame> q;
@@ -560,10 +730,22 @@ struct AudioCapture {
     void start(std::chrono::steady_clock::time_point ep, uint64_t base) { epoch = ep; basePts = base; th = std::thread([this] { run(); }); }
     void join() { stop = true; if (th.joinable()) th.join(); }
 
-    void run() {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        winrt::com_ptr<IAudioClient> ac;
-        int devSR = 48000, devCH = 2; bool devFloat = true, procMode = false;
+    // Geraete-Client. Wird bei Geraeteverlust (AUDCLNT_E_DEVICE_INVALIDATED u. a.) und beim
+    // Wechsel des Standard-Ausgabegeraets NEU aufgebaut - frueher blieb der Stream nach dem
+    // Einstecken eines Headsets bis zum naechsten Quellwechsel stumm. Opus-Encoder, PTS-Achse
+    // und Stille-Auffuellung laufen dabei durch (Ton-Track lueckenlos, nur kurz still).
+    winrt::com_ptr<IAudioClient> ac; winrt::com_ptr<IAudioCaptureClient> cap; winrt::com_ptr<IMMDeviceEnumerator> en;
+    std::wstring devId; int devCH = 2; bool devFloat = true, procMode = false; std::vector<float> mixL, mixR;
+    void closeClient() { if (ac) ac->Stop(); cap = nullptr; ac = nullptr; devId.clear(); }
+    std::wstring defaultDeviceId() {
+        if (!en) return L"";
+        winrt::com_ptr<IMMDevice> d; if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, d.put()))) return L"";
+        LPWSTR id = nullptr; std::wstring r; if (SUCCEEDED(d->GetId(&id)) && id) { r = id; CoTaskMemFree(id); }
+        return r;
+    }
+    bool openClient(bool quiet) {
+        closeClient();
+        int devSR = 48000; devCH = 2; devFloat = true; procMode = false; mixL.clear(); mixR.clear();
         if (targetPid) {
             // Prozess-Loopback: NUR der Ton dieses Prozesses (+ Kindprozesse). Virtuelles Geraet ->
             // kein GetMixFormat, festes f32/48k/stereo. Faellt bei Fehler auf System-Ton zurueck.
@@ -585,67 +767,147 @@ struct AudioCapture {
         }
         if (!ac) {
             // System-Loopback (Standard-Ausgabegeraet, ganzer System-Ton).
-            winrt::com_ptr<IMMDeviceEnumerator> en;
-            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), en.put_void()))) { printf("AUDIO: kein Enumerator\n"); return; }
-            winrt::com_ptr<IMMDevice> mmdev; if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, mmdev.put()))) { printf("AUDIO: kein Ausgabegeraet\n"); return; }
-            if (FAILED(mmdev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, ac.put_void()))) { printf("AUDIO: Activate fehlgeschlagen\n"); return; }
+            if (!en && FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), en.put_void()))) { if (!quiet) printf("AUDIO: kein Enumerator\n"); return false; }
+            winrt::com_ptr<IMMDevice> mmdev; if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, mmdev.put()))) { if (!quiet) printf("AUDIO: kein Ausgabegeraet\n"); return false; }
+            { LPWSTR id = nullptr; if (SUCCEEDED(mmdev->GetId(&id)) && id) { devId = id; CoTaskMemFree(id); } }
+            if (FAILED(mmdev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, ac.put_void()))) { if (!quiet) printf("AUDIO: Activate fehlgeschlagen\n"); ac = nullptr; return false; }
             WAVEFORMATEX* mix = nullptr; ac->GetMixFormat(&mix);
-            bool mix48 = mix && mix->nSamplesPerSec == 48000;
+            // Mischformat direkt nutzen, wenn 48 kHz UND als f32 oder s16 lesbar. Neu geprueft:
+            // WAVE_FORMAT_EXTENSIBLE mit 32 Bit galt frueher pauschal als Float (auch 32-Bit-PCM);
+            // 24/32-Bit-PCM laeuft jetzt ueber den AUTOCONVERT-Weg unten statt als Muell.
+            bool mixF32 = false, mixS16 = false; DWORD chMask = 0;
+            if (mix) {
+                if (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && mix->wBitsPerSample == 32) mixF32 = true;
+                else if (mix->wFormatTag == WAVE_FORMAT_PCM && mix->wBitsPerSample == 16) mixS16 = true;
+                else if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= 22) {
+                    auto* wx = (WAVEFORMATEXTENSIBLE*)mix; chMask = wx->dwChannelMask;
+                    if (wx->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && mix->wBitsPerSample == 32) mixF32 = true;
+                    else if (wx->SubFormat == KSDATAFORMAT_SUBTYPE_PCM && mix->wBitsPerSample == 16) mixS16 = true;
+                }
+            }
+            bool mix48 = mix && mix->nSamplesPerSec == 48000 && (mixF32 || mixS16) && mix->nChannels >= 1;
             if (mix48) {
                 // Standardfall (fast immer): Mischformat ist 48 kHz -> bewaehrter Weg, unveraendert.
-                if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, mix, nullptr))) { printf("AUDIO: Init fehlgeschlagen\n"); CoTaskMemFree(mix); return; }
-                devSR = 48000; devCH = mix->nChannels; devFloat = (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) || (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->wBitsPerSample == 32);
+                if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, mix, nullptr))) { if (!quiet) printf("AUDIO: Init fehlgeschlagen\n"); CoTaskMemFree(mix); ac = nullptr; return false; }
+                devSR = 48000; devCH = mix->nChannels; devFloat = mixF32;
+                if (devCH > 2) { buildDownmix(devCH, chMask, mixL, mixR); printf("AUDIO: %d Kanaele (Maske 0x%lX) -> Downmix nach Stereo (ITU-R BS.775)\n", devCH, chMask); }
                 CoTaskMemFree(mix);
             } else {
                 // Sonderfall (z.B. 44,1-kHz-DAC/AVR): festes 48k/f32/stereo mit AUTOCONVERTPCM ->
                 // WASAPI resampelt selbst, Opus bekommt trotzdem 48 kHz (kein eigener Resampler noetig).
-                if (mix) { printf("AUDIO: Geraet %d Hz -> WASAPI-Resampling auf 48 kHz\n", (int)mix->nSamplesPerSec); CoTaskMemFree(mix); }
+                if (mix) { printf("AUDIO: Geraet %d Hz/%d Bit -> WASAPI-Wandlung auf 48 kHz f32\n", (int)mix->nSamplesPerSec, (int)mix->wBitsPerSample); CoTaskMemFree(mix); }
                 WAVEFORMATEX want{}; want.wFormatTag = WAVE_FORMAT_IEEE_FLOAT; want.nChannels = 2; want.nSamplesPerSec = 48000; want.wBitsPerSample = 32; want.nBlockAlign = 8; want.nAvgBytesPerSec = 48000 * 8;
-                if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2000000, 0, &want, nullptr))) { printf("AUDIO: 48k-AUTOCONVERT fehlgeschlagen -> Ton aus (Video laeuft)\n"); return; }
+                if (FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2000000, 0, &want, nullptr))) { if (!quiet) printf("AUDIO: 48k-AUTOCONVERT fehlgeschlagen -> Ton still (Video laeuft)\n"); ac = nullptr; return false; }
                 devSR = 48000; devCH = 2; devFloat = true;
             }
         }
-        winrt::com_ptr<IAudioCaptureClient> cap; if (FAILED(ac->GetService(__uuidof(IAudioCaptureClient), cap.put_void()))) { printf("AUDIO: GetService fehlgeschlagen\n"); return; }
-        // Opus erlaubt 48/24/16/12/8 kHz. Mix ist praktisch immer 48 kHz; sonst Ton aus (Video laeuft weiter).
-        if (devSR != 48000) { printf("AUDIO: Mischrate %d Hz != 48000 -> Ton deaktiviert (Resampler folgt)\n", devSR); return; }
-        SR = 48000; CH = 2;
+        if (FAILED(ac->GetService(__uuidof(IAudioCaptureClient), cap.put_void()))) { if (!quiet) printf("AUDIO: GetService fehlgeschlagen\n"); ac = nullptr; return false; }
+        if (devSR != 48000) { printf("AUDIO: Mischrate %d Hz != 48000 -> Ton still\n", devSR); closeClient(); return false; }
+        if (FAILED(ac->Start())) { if (!quiet) printf("AUDIO: Start fehlgeschlagen\n"); closeClient(); return false; }
+        printf("AUDIO: %s 48000 Hz/2 ch (dev %d ch, %s) -> Opus 128k (WebRTC-tauglich)\n", procMode ? "Prozess-Loopback" : "System-Loopback", devCH, devFloat ? "f32" : "int");
+        return true;
+    }
 
+    void run() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        runInner();
+        en = nullptr;
+        CoUninitialize();   // frueher fehlte das Gegenstueck zu CoInitializeEx (COM-Leck je Ton-Neustart)
+    }
+    void runInner() {
+        SR = 48000; CH = 2;
         int oerr = 0; OpusEncoder* enc = opus_encoder_create(SR, CH, OPUS_APPLICATION_AUDIO, &oerr);
-        if (!enc || oerr != OPUS_OK) { printf("AUDIO: opus_encoder_create Fehler %d\n", oerr); return; }
+        if (!enc || oerr != OPUS_OK) { printf("AUDIO: opus_encoder_create Fehler %d -> kein Ton\n", oerr); return; }   // g_audioActive bleibt false -> PMT ohne Opus
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(128000));
         opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
         opus_encoder_ctl(enc, OPUS_SET_VBR(1));
 
         const int FR = 960;                                   // 20 ms bei 48 kHz = ein Opus-Frame
         const uint64_t tickPerFrame = (uint64_t)FR * 90000 / SR;   // = 1800
+        // Latenz-Regelung (Pruefbericht: Latenz wuchs nur, die Notbremse schnitt 0,5 s hart ab).
+        // Liefert die Geraeteuhr minimal schneller als die Wall-Clock, waechst der Vorrat. Ab
+        // 100 ms Vorrat werden je Opus-Frame 979 statt 960 Samples linear auf 960 gestaucht (2 %
+        // schneller, unhoerbar kurz), bis der Vorrat unter 40 ms faellt. Im Normalbetrieb liegt
+        // der Vorrat darunter - dort laeuft der unveraenderte 1:1-Weg. Harter Schnitt nur noch
+        // als Notfall ab 2 s (z. B. nach einem Systemhaenger), und dann nur auf 100 ms.
+        const size_t HIGH = (size_t)SR / 10, LOW = (size_t)SR / 25, EMERG = (size_t)SR * 2, FR_DRAIN = FR + FR / 50;
+        bool draining = false;
         // inFrames auf die gemeinsame Epoche synchronisieren: wird die Ton-Aufnahme mitten im
         // Stream neu gestartet (Quellwechsel Monitor<->Fenster), laufen PTS kontinuierlich
         // weiter statt bei 0 zu beginnen - und die due-Schleife holt nichts rueckwirkend auf.
         uint64_t inFrames = (uint64_t)(std::chrono::duration<double>(std::chrono::steady_clock::now() - epoch).count() * SR / FR);
         uint64_t produced = 0; long long captured = 0;
-        printf("AUDIO: %s 48000 Hz/2 ch (dev %d ch, %s) -> Opus 128k (WebRTC-tauglich)\n", procMode ? "Prozess-Loopback" : "System-Loopback", devCH, devFloat ? "f32" : "int");
-        ac->Start();
+        bool open = openClient(false);
+        if (!open) printf("AUDIO: kein Ton-Geraet nutzbar -> Stille, neuer Versuch alle 2 s\n");
+        g_audioActive = true;   // Opus laeuft (bei fehlendem Geraet mit Stille) -> PMT darf Opus ankuendigen
+        auto nextRetry = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        auto nextDefCheck = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 
         std::vector<int16_t> pending; pending.reserve(SR);    // s16-Stereo-Vorrat aus WASAPI
         std::vector<opus_int16> frame(FR * CH);
         std::vector<uint8_t> opkt(4000);
         while (!stop) {
+            auto now = std::chrono::steady_clock::now();
+            // 0) Geraetezustand: Neuaufbau NIE pro Takt, sondern hoechstens alle 2 s (nach Verlust)
+            //    bzw. Standardgeraete-Vergleich 1x/s (nur System-Loopback; billiger ID-Vergleich).
+            if (!open && now >= nextRetry) {
+                open = openClient(true); nextRetry = now + std::chrono::seconds(2);
+                if (open) printf("AUDIO: Ton-Geraet wieder verbunden\n");
+            }
+            if (open && !procMode && now >= nextDefCheck) {
+                nextDefCheck = now + std::chrono::seconds(1);
+                std::wstring cur = defaultDeviceId();
+                if (!cur.empty() && cur != devId) {
+                    printf("AUDIO: Standard-Ausgabegeraet gewechselt -> Ton-Client neu\n");
+                    open = openClient(true); nextRetry = now + std::chrono::seconds(2);
+                    if (!open) printf("AUDIO: neues Geraet (noch) nicht nutzbar -> Stille, neuer Versuch alle 2 s\n");
+                }
+            }
             // 1) alle bereitliegenden WASAPI-Pakete abholen -> pending (echtes Audio)
-            UINT32 pkt = 0;
-            while (SUCCEEDED(cap->GetNextPacketSize(&pkt)) && pkt > 0) {
-                BYTE* d = nullptr; UINT32 n = 0; DWORD fl = 0; if (FAILED(cap->GetBuffer(&d, &n, &fl, nullptr, nullptr))) break;
-                if (!(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                    if (devFloat) { const float* fp = (const float*)d; for (UINT32 i = 0; i < n; ++i) for (int c = 0; c < 2; ++c) { float v = fp[i * devCH + (c < devCH ? c : 0)]; if (v > 1) v = 1; if (v < -1) v = -1; pending.push_back((int16_t)(v * 32767)); } }
-                    else { const int16_t* ip = (const int16_t*)d; for (UINT32 i = 0; i < n; ++i) for (int c = 0; c < 2; ++c) pending.push_back(ip[i * devCH + (c < devCH ? c : 0)]); }
-                } else pending.insert(pending.end(), (size_t)n * 2, 0);
-                cap->ReleaseBuffer(n); captured += n;
+            if (open) {
+                UINT32 pkt = 0; HRESULT hr = S_OK;
+                while (SUCCEEDED(hr = cap->GetNextPacketSize(&pkt)) && pkt > 0) {
+                    BYTE* d = nullptr; UINT32 n = 0; DWORD fl = 0; hr = cap->GetBuffer(&d, &n, &fl, nullptr, nullptr); if (FAILED(hr)) break;
+                    if (!(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                        if (devCH > 2) {   // Mehrkanal: Downmix (s. buildDownmix); Stereo/Mono unten unveraendert
+                            for (UINT32 i = 0; i < n; ++i) {
+                                float l = 0, r = 0;
+                                for (int c = 0; c < devCH; ++c) {
+                                    float v = devFloat ? ((const float*)d)[i * devCH + c] : ((const int16_t*)d)[i * devCH + c] / 32768.0f;
+                                    l += mixL[c] * v; r += mixR[c] * v;
+                                }
+                                if (l > 1) l = 1; if (l < -1) l = -1; if (r > 1) r = 1; if (r < -1) r = -1;
+                                pending.push_back((int16_t)(l * 32767)); pending.push_back((int16_t)(r * 32767));
+                            }
+                        }
+                        else if (devFloat) { const float* fp = (const float*)d; for (UINT32 i = 0; i < n; ++i) for (int c = 0; c < 2; ++c) { float v = fp[i * devCH + (c < devCH ? c : 0)]; if (v > 1) v = 1; if (v < -1) v = -1; pending.push_back((int16_t)(v * 32767)); } }
+                        else { const int16_t* ip = (const int16_t*)d; for (UINT32 i = 0; i < n; ++i) for (int c = 0; c < 2; ++c) pending.push_back(ip[i * devCH + (c < devCH ? c : 0)]); }
+                    } else pending.insert(pending.end(), (size_t)n * 2, 0);
+                    cap->ReleaseBuffer(n); captured += n;
+                }
+                if (FAILED(hr)) {   // u. a. AUDCLNT_E_DEVICE_INVALIDATED (Geraet entfernt/umkonfiguriert)
+                    printf("AUDIO: Ton-Geraet verloren (hr 0x%08lX) -> Ton-Client neu\n", (unsigned long)hr);
+                    open = openClient(true); nextRetry = now + std::chrono::seconds(2);
+                    if (!open) printf("AUDIO: kein Ton-Geraet nutzbar -> Stille, neuer Versuch alle 2 s\n");
+                }
             }
             // 2) nach Wall-Clock faellige 960-Sample-Frames LUECKENLOS encodieren (Stille auffuellen).
             uint64_t due = (uint64_t)(std::chrono::duration<double>(std::chrono::steady_clock::now() - epoch).count() * SR / FR);
             while (inFrames < due) {
                 std::fill(frame.begin(), frame.end(), (opus_int16)0);
-                size_t haveFrames = pending.size() / 2, take = haveFrames < (size_t)FR ? haveFrames : (size_t)FR;
-                if (take > 0) { memcpy(frame.data(), pending.data(), take * 2 * sizeof(int16_t)); pending.erase(pending.begin(), pending.begin() + take * 2); }
+                size_t haveFrames = pending.size() / 2;
+                if (haveFrames > HIGH) draining = true; else if (haveFrames < LOW) draining = false;
+                if (draining && haveFrames >= FR_DRAIN) {
+                    // 979 -> 960 Samples linear interpolieren (s. Latenz-Regelung oben)
+                    for (int i = 0; i < FR; ++i) {
+                        double pos = (double)i * (FR_DRAIN - 1) / (FR - 1); size_t i0 = (size_t)pos; double fr = pos - i0; size_t i1 = i0 + 1 < FR_DRAIN ? i0 + 1 : i0;
+                        for (int c = 0; c < 2; ++c) frame[i * 2 + c] = (opus_int16)lrint(pending[i0 * 2 + c] * (1.0 - fr) + pending[i1 * 2 + c] * fr);
+                    }
+                    pending.erase(pending.begin(), pending.begin() + FR_DRAIN * 2);
+                } else {
+                    size_t take = haveFrames < (size_t)FR ? haveFrames : (size_t)FR;
+                    if (take > 0) { memcpy(frame.data(), pending.data(), take * 2 * sizeof(int16_t)); pending.erase(pending.begin(), pending.begin() + take * 2); }
+                }
                 int len = opus_encode(enc, frame.data(), FR, opkt.data(), (int)opkt.size());
                 uint64_t pts = basePts + inFrames * tickPerFrame; inFrames++;
                 if (len > 1) {   // >1 = echtes Paket (1 waere ein DTX-Leerpaket)
@@ -656,10 +918,10 @@ struct AudioCapture {
                     push(pts, std::move(ts)); produced++;
                 }
             }
-            if (pending.size() > (size_t)SR * 2) pending.erase(pending.begin(), pending.end() - SR); // Burst-Schutz
+            if (pending.size() / 2 > EMERG) pending.erase(pending.begin(), pending.end() - HIGH * 2); // Notbremse (s.o.)
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
-        ac->Stop(); opus_encoder_destroy(enc);
+        closeClient(); opus_encoder_destroy(enc);
         printf("AUDIO-ENDE: %lld Samples, %llu Opus-Frames\n", captured, (unsigned long long)produced);
     }
 };
@@ -668,12 +930,22 @@ struct AudioCapture {
 // Portiert aus dem C#-Helfer: HDR-Quelle wird als FP16 (scRGB linear) erfasst; ein eigener
 // Pixel-Shader komprimiert die Highlights (ACES/Hable/Reinhard/Linear) und skaliert zugleich
 // auf die Zielgroesse (der VideoProcessor kann kein FP16). Kurve + Helligkeit live justierbar.
-static bool detectHdr(IDXGIAdapter1* adapter) {
-    for (UINT oi = 0; ; ++oi) {
-        winrt::com_ptr<IDXGIOutput> o; if (adapter->EnumOutputs(oi, o.put()) == DXGI_ERROR_NOT_FOUND) break;
-        auto o6 = o.try_as<IDXGIOutput6>();
-        DXGI_OUTPUT_DESC1 d1{};
-        if (o6 && SUCCEEDED(o6->GetDesc1(&d1)) && d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return true;
+// HDR JE ERFASSTEM MONITOR (Pruefbericht): frueher "irgendein Ausgang des Encoder-Adapters
+// ist HDR" - ein HDR-Zweitmonitor machte die SDR-Aufnahme dunkel/verfaelscht, und auf Hybrid-
+// Laptops (Bildschirm haengt an der iGPU, Encoder auf der dGPU) griff HDR nie. Jetzt: den
+// DXGI-Ausgang suchen, dessen Monitor-Handle (DXGI_OUTPUT_DESC.Monitor) der Quelle entspricht -
+// ueber ALLE Adapter. Nicht gefunden -> SDR (bisheriges Standardverhalten).
+static bool detectHdrForMonitor(HMONITOR hm) {
+    if (!hm) return false;
+    winrt::com_ptr<IDXGIFactory1> fac; if (FAILED(CreateDXGIFactory1(winrt::guid_of<IDXGIFactory1>(), fac.put_void()))) return false;
+    for (UINT ai = 0; ; ++ai) {
+        winrt::com_ptr<IDXGIAdapter1> a; if (fac->EnumAdapters1(ai, a.put()) == DXGI_ERROR_NOT_FOUND) break;
+        for (UINT oi = 0; ; ++oi) {
+            winrt::com_ptr<IDXGIOutput> o; if (a->EnumOutputs(oi, o.put()) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC d{}; if (FAILED(o->GetDesc(&d)) || d.Monitor != hm) continue;
+            auto o6 = o.try_as<IDXGIOutput6>(); DXGI_OUTPUT_DESC1 d1{};
+            return o6 && SUCCEEDED(o6->GetDesc1(&d1)) && d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        }
     }
     return false;
 }
@@ -706,7 +978,7 @@ struct TonemapStage {
     winrt::com_ptr<ID3D11ShaderResourceView> srv; winrt::com_ptr<ID3D11RenderTargetView> rtv; winrt::com_ptr<ID3D11Buffer> cb;
     int W = 0, H = 0, outW = 0, outH = 0, mode = 0, ctlCtr = 0; float exposure = 1.0f;
     int lbX = 0, lbY = 0, lbW = 0, lbH = 0;   // Letterbox-Zielrechteck in sdrTex (Aspect-Erhalt beim Quellwechsel)
-    std::string ctlPath; uint64_t ctlMtime = ~0ull;
+    std::wstring ctlPath; uint64_t ctlMtime = ~0ull;
 
     // Eingangsseite (FP16-Kopie der Quelle) neu aufbauen - beim Start UND bei Quellwechsel/Resize.
     bool reinitInput(ID3D11Device* dev, int w, int h) {
@@ -731,7 +1003,7 @@ struct TonemapStage {
         if (FAILED(dev->CreateRenderTargetView(sdrTex.get(), nullptr, rtv.put()))) return false;
         D3D11_BUFFER_DESC bd{}; bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         if (FAILED(dev->CreateBuffer(&bd, nullptr, cb.put()))) return false;
-        char* tmp = getenv("TEMP"); ctlPath = std::string(tmp ? tmp : ".") + "\\k-toolz-hdr.txt";
+        ctlPath = tempPathW(L"k-toolz-hdr.txt");
         return true;
     }
     void updateBuffer(ID3D11DeviceContext* ctx) {
@@ -743,11 +1015,9 @@ struct TonemapStage {
     // Steuerdatei %TEMP%\k-toolz-hdr.txt ("<mode> <exposure>") live einlesen (alle 15 Frames).
     void readControl(ID3D11DeviceContext* ctx, bool force) {
         if (!force && (++ctlCtr % 15) != 0) return;
-        WIN32_FILE_ATTRIBUTE_DATA fa{}; uint64_t mt = 0;
-        if (GetFileAttributesExA(ctlPath.c_str(), GetFileExInfoStandard, &fa)) mt = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
-        if (mt == ctlMtime) { if (force) updateBuffer(ctx); return; }
-        ctlMtime = mt;
-        if (mt != 0) { FILE* f = nullptr; fopen_s(&f, ctlPath.c_str(), "r"); if (f) { int m = 0; float e = 1; int n = fscanf_s(f, "%d %f", &m, &e); if (n >= 1) mode = m; if (n >= 2 && e > 0.01f && e < 20.0f) exposure = e; fclose(f); printf("HDR-TM mode=%d exp=%.2f\n", mode, exposure); } }
+        std::string c;
+        if (pollCtlFile(ctlPath, ctlMtime, c)) { int m = 0; float e = 1; int n = sscanf_s(c.c_str(), "%d %f", &m, &e); if (n >= 1) mode = m; if (n >= 2 && e > 0.01f && e < 20.0f) exposure = e; printf("HDR-TM mode=%d exp=%.2f\n", mode, exposure); }
+        else if (!force) return;
         updateBuffer(ctx);
     }
     // Neuen WGC-Frame uebernehmen (getrennt vom Rendern: beim Frame-Pacing wird der letzte
@@ -783,13 +1053,12 @@ struct PreviewSnap {
     winrt::com_ptr<ID3D11VideoProcessorEnumerator> venum; winrt::com_ptr<ID3D11VideoProcessor> vproc;
     winrt::com_ptr<ID3D11VideoProcessorOutputView> outView; winrt::com_ptr<ID3D11Texture2D> smallTex, staging;   // "small" ist ein Win-Makro (s. iconBase64)
     int inW = 0, inH = 0, pw = 0, ph = 0, every = 12; uint64_t tick = 0; bool pending = false;
-    std::string jpgPath, tmpPath, wantPath; CLSID jpegClsid{}; bool haveClsid = false; ULONG_PTR gdiToken = 0;
+    std::wstring jpgPath, tmpPath, wantPath; CLSID jpegClsid{}; bool haveClsid = false; ULONG_PTR gdiToken = 0;
     bool wantedCached = false; uint64_t wantCheckTick = 0; uint64_t written = 0;
     ~PreviewSnap() { if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken); }
     // Einmalig: Pfade, GDI+, JPEG-Encoder. fps bestimmt den Takt (5 Bilder/s).
     void setup(int fps) {
-        const char* tmp = getenv("TEMP"); std::string base = std::string(tmp ? tmp : ".");
-        jpgPath = base + "\\k-toolz-preview.jpg"; tmpPath = base + "\\k-toolz-preview.tmp"; wantPath = base + "\\k-toolz-preview-want.txt";
+        jpgPath = tempPathW(L"k-toolz-preview.jpg"); tmpPath = tempPathW(L"k-toolz-preview.tmp"); wantPath = tempPathW(L"k-toolz-preview-want.txt");
         every = fps / 5 > 0 ? fps / 5 : 1;
         Gdiplus::GdiplusStartupInput gsi; if (Gdiplus::GdiplusStartup(&gdiToken, &gsi, nullptr) != Gdiplus::Ok) gdiToken = 0;
         UINT num = 0, size = 0; Gdiplus::GetImageEncodersSize(&num, &size);
@@ -818,7 +1087,7 @@ struct PreviewSnap {
         if (wantCheckTick == 0 || tick - wantCheckTick >= (uint64_t)fps) {
             wantCheckTick = tick; wantedCached = false;
             WIN32_FILE_ATTRIBUTE_DATA fa{};
-            if (GetFileAttributesExA(wantPath.c_str(), GetFileExInfoStandard, &fa)) {
+            if (GetFileAttributesExW(wantPath.c_str(), GetFileExInfoStandard, &fa)) {
                 FILETIME now; GetSystemTimeAsFileTime(&now);
                 uint64_t n = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime, m = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
                 wantedCached = (n >= m) && (n - m) < 30000000ull;   // 3 s in 100-ns-Einheiten
@@ -862,10 +1131,10 @@ struct PreviewSnap {
     }
     // Erst .tmp schreiben, dann per MoveFileEx ersetzen: die Shell liest nie ein halbes JPEG.
     void writeAtomic(const void* p, size_t n) {
-        HANDLE h = CreateFileA(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
         DWORD w = 0; BOOL ok = WriteFile(h, p, (DWORD)n, &w, nullptr); CloseHandle(h);
-        if (ok && w == n && MoveFileExA(tmpPath.c_str(), jpgPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (ok && w == n && MoveFileExW(tmpPath.c_str(), jpgPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             if (written++ == 0) printf("VORSCHAU: Standbild %dx%d aktiv (%u Bytes, 5/s)\n", pw, ph, (unsigned)n);
         }
     }
@@ -905,8 +1174,13 @@ static std::string iconBase64(HWND hwnd) {
     CLSID clsid; IStream* stm = nullptr;
     if (pngEncoderClsid(&clsid) == 0 && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stm))) {
         if (sm24.Save(stm, &clsid, nullptr) == Gdiplus::Ok) {
-            HGLOBAL hg = nullptr; GetHGlobalFromStream(stm, &hg);
-            if (hg) { SIZE_T sz = GlobalSize(hg); void* p = GlobalLock(hg); if (p) out = b64encode((uint8_t*)p, sz); GlobalUnlock(hg); }
+            // Echte PNG-Laenge aus Stat() - GlobalSize() ist die (groessere) Reservierung, die
+            // Base64 enthielt dadurch Muellbytes hinter dem PNG (wie bei PreviewSnap::grab).
+            STATSTG ss{}; HGLOBAL hg = nullptr;
+            if (SUCCEEDED(stm->Stat(&ss, STATFLAG_NONAME)) && SUCCEEDED(GetHGlobalFromStream(stm, &hg)) && hg) {
+                SIZE_T sz = (SIZE_T)ss.cbSize.QuadPart; if (sz > GlobalSize(hg)) sz = GlobalSize(hg);
+                void* p = GlobalLock(hg); if (p) { out = b64encode((uint8_t*)p, sz); GlobalUnlock(hg); }
+            }
         }
         stm->Release();
     }
@@ -927,6 +1201,9 @@ static int listWindows() {
         std::wstring title(len + 1, 0); GetWindowTextW(h, &title[0], len + 1); title.resize(wcslen(title.c_str()));
         size_t a = title.find_first_not_of(L" \t\r\n"); if (a == std::wstring::npos) return TRUE;
         title = title.substr(a, title.find_last_not_of(L" \t\r\n") - a + 1);
+        // Steuerzeichen (Tab, Zeilenumbruch ...) IM Titel durch Leerzeichen ersetzen: Tab trennt
+        // die Felder, Zeilenumbruch die Eintraege - sonst zerbricht das Format in der Shell.
+        for (auto& ch : title) if (ch < 0x20 || ch == 0x7F) ch = L' ';
         int cloaked = 0; DwmGetWindowAttribute(h, 14 /*DWMWA_CLOAKED*/, &cloaked, sizeof(cloaked)); if (cloaked) return TRUE;
         std::string line = std::to_string((long long)(intptr_t)h) + "\t" + wideToUtf8(title) + "\t" + iconBase64(h) + "\n";
         fwrite(line.data(), 1, line.size(), stdout);
@@ -959,6 +1236,16 @@ static HMONITOR monitorByIndex(int idx) {
     EnumDisplayMonitors(nullptr, nullptr, monPickProc, (LPARAM)&p);
     return p.hm ? p.hm : MonitorFromPoint({ 0,0 }, MONITOR_DEFAULTTOPRIMARY);
 }
+// Exit-Codes (die Shell startet den Helfer nach JEDEM ungewollten Ende neu, s. lumora-shell
+// bcNativeExitWatch; ein gewolltes Ende erzwingt sie selbst per TerminateProcess(..., 0)):
+//   0 = normales Ende (--frames erreicht bzw. 60 s ohne erstes Bild)
+//   1 = WGC/Adapter/Capture-Start fehlgeschlagen   2 = Encoder-Init beim Start fehlgeschlagen
+//   3 = Scaler/HDR/Textur-Init beim Start          4 = Grafikgeraet entfernt/zurueckgesetzt (TDR)
+//   5 = Video-Pipeline oder Encoder liefert ueber 5 s nur Fehler (HRESULT/Status in Folge)
+//   6 = zur Laufzeit kein Encoder mehr lauffaehig (Resize/Quellwechsel)
+// 4-6 sind neu (Pruefbericht 05.12.): vorher lief der Helfer in diesen Faellen still ohne Bild
+// weiter und wurde nie neu gestartet. Ausbleibende Quell-Frames (ruhiges Bild) zaehlen NIE.
+enum { EXIT_TDR = 4, EXIT_DAUERFEHLER = 5, EXIT_KEIN_ENCODER = 6 };
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) { std::string a = argv[i]; if (a == "--list") return listWindows(); if (a == "--hdr-check") return hdrCheck(); }
@@ -1006,10 +1293,23 @@ int main(int argc, char** argv) {
     auto interop = winrt::get_activation_factory<wg::GraphicsCaptureItem>().as<IGraphicsCaptureItemInterop>();
     auto vdev = dev.as<ID3D11VideoDevice>(); auto vctx = ctx.as<ID3D11VideoContext>();
     // HDR-Quelle -> per FP16 (scRGB linear) erfassen und im eigenen Shader tonemappen (VP kann kein FP16).
-    bool hdr = forceHdr || detectHdr(pick.get());
-    auto capFmt = hdr ? wg::DirectXPixelFormat::R16G16B16A16Float : wg::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    // hdr/capFmt gelten je ERFASSTER Quelle und werden in setupSource bei jedem Quellwechsel neu
+    // bewertet (detectHdrForMonitor auf den Monitor der Quelle, s. dort).
+    bool hdr = forceHdr;
+    auto capFmt = wg::DirectXPixelFormat::B8G8R8A8UIntNormalized;
     // Gelben WGC-Aufnahme-Rahmen abschalten (einmalig; gilt fuer alle folgenden Sessions).
     try { wg::GraphicsCaptureAccess::RequestAccessAsync(wg::GraphicsCaptureAccessKind::Borderless).get(); } catch (...) {}
+
+    auto newEncoder = [&]() -> Encoder* { return useQsv ? (Encoder*)new QsvEncoder() : (useAmf ? (Encoder*)new AmfEncoder() : (Encoder*)new NvencEncoder()); };
+    // OBERGRENZE DER AUSGABEGROESSE (Pruefbericht): ein 5120x1440-Monitor ohne Skalierung liess
+    // den H.264-Encoder scheitern -> Exit 2 -> endlose Neustart-Schleife. Grenze vom Treiber
+    // (NVENC: NV_ENC_CAPS_WIDTH_MAX/HEIGHT_MAX, AMF: AMFIOCaps::GetWidth/HeightRange); ohne
+    // Abfragemoeglichkeit (QSV) 4096x4096 = H.264-Grenze von NVENC und Intel laut Hersteller-
+    // Doku. Uebliche Aufloesungen (1080p, 1440p, 3840x2160) liegen darunter und bleiben unberuehrt.
+    int maxEncW = 4096, maxEncH = 4096;
+    { Encoder* q = newEncoder(); int mw = 0, mh = 0;
+      if (q->maxSize(dev.get(), mw, mh)) { maxEncW = mw; maxEncH = mh; printf("Encoder-Grenze H.264: %dx%d (laut Treiber)\n", maxEncW, maxEncH); }
+      delete q; }
 
     // ======= DYNAMISCHE QUELLE: Capture-Seite ist zur Laufzeit austauschbar =======
     // Encoder, Muxer, Zeitachse, Ton und UDP laufen beim Quellwechsel/Resize WEITER -
@@ -1018,6 +1318,11 @@ int main(int argc, char** argv) {
     wg::GraphicsCaptureItem item{ nullptr };
     wg::Direct3D11CaptureFramePool framePool{ nullptr };
     wg::GraphicsCaptureSession session{ nullptr };
+    // GraphicsCaptureItem.Closed (Fenster geschlossen, Monitor abgesteckt): der Handler laeuft
+    // auf einem fremden Thread und setzt nur die Generation; die Hauptschleife faellt dann auf
+    // den Monitor zurueck. Die Generation verhindert, dass ein spaetes Closed der VORIGEN
+    // Quelle die aktuelle umschaltet.
+    wg::GraphicsCaptureItem::Closed_revoker closedRev; std::atomic<int> closedGen{ -1 }; int srcGen = 0;
     winrt::com_ptr<ID3D11VideoProcessorEnumerator> venum; winrt::com_ptr<ID3D11VideoProcessor> vproc;
     winrt::com_ptr<ID3D11VideoProcessorOutputView> outView; winrt::com_ptr<ID3D11Texture2D> nv12, bgraIn;
     TonemapStage tonemap; bool tonemapReady = false;
@@ -1056,20 +1361,28 @@ int main(int argc, char** argv) {
         return true;
     };
     // Capture-Quelle (Monitor oder Fenster) neu aufsetzen. initial=true beim Programmstart.
+    // TRANSAKTIONAL (Pruefbericht): neue Quelle komplett aufbauen, ERST danach die alte schliessen.
+    // Frueher wurden Session/FramePool vorab geschlossen; scheiterte der neue Aufbau (oder warf
+    // eine WinRT-Methode), lief die Hauptschleife mit einem Null-FramePool weiter -> Absturz.
+    // Alle WinRT-Aufrufe stehen in try/catch(winrt::hresult_error); bei Fehlschlag bleibt die
+    // bisherige Quelle unveraendert aktiv.
     auto setupSource = [&](HWND hw, bool initial) -> bool {
-        if (session) { try { session.Close(); } catch (...) {} session = nullptr; }
-        if (framePool) { try { framePool.Close(); } catch (...) {} framePool = nullptr; }
-        item = nullptr;
-        if (hw) {
-            if (FAILED(interop->CreateForWindow(hw, winrt::guid_of<wg::GraphicsCaptureItem>(), winrt::put_abi(item))) || !item) { printf("SOURCE: Fenster-Capture fehlgeschlagen (HWND ungueltig?)\n"); return false; }
-            wchar_t t[128] = {}; GetWindowTextW(hw, t, 127); printf("Quelle: Fenster \"%ls\"\n", t);
-        } else {
-            HMONITOR hmon = monitorByIndex(monIdx);   // gewaehlter Bildschirm (nicht mehr fest Hauptmonitor)
-            if (FAILED(interop->CreateForMonitor(hmon, winrt::guid_of<wg::GraphicsCaptureItem>(), winrt::put_abi(item))) || !item) { printf("SOURCE: Monitor-Capture fehlgeschlagen\n"); return false; }
-            printf("Quelle: Bildschirm %d\n", monIdx);
-        }
-        curHwnd = hw;
-        auto s2 = item.Size(); W = s2.Width; H = s2.Height;
+        wg::GraphicsCaptureItem nItem{ nullptr }; HMONITOR hmon = nullptr;
+        wg::Direct3D11CaptureFramePool nPool{ nullptr }; wg::GraphicsCaptureSession nSess{ nullptr };
+        wg::SizeInt32 s2{};
+        try {
+            if (hw) {
+                if (FAILED(interop->CreateForWindow(hw, winrt::guid_of<wg::GraphicsCaptureItem>(), winrt::put_abi(nItem))) || !nItem) { printf("SOURCE: Fenster-Capture fehlgeschlagen (HWND ungueltig?)\n"); return false; }
+                hmon = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+            } else {
+                hmon = monitorByIndex(monIdx);   // gewaehlter Bildschirm (nicht mehr fest Hauptmonitor)
+                if (FAILED(interop->CreateForMonitor(hmon, winrt::guid_of<wg::GraphicsCaptureItem>(), winrt::put_abi(nItem))) || !nItem) { printf("SOURCE: Monitor-Capture fehlgeschlagen\n"); return false; }
+            }
+            s2 = nItem.Size();
+        } catch (winrt::hresult_error const& e) { printf("SOURCE: Capture-Item fehlgeschlagen (0x%08X)\n", (unsigned)e.code()); return false; }
+        // HDR je erfasstem Monitor (Fenster: Monitor, auf dem das Fenster ueberwiegend liegt).
+        bool nHdr = forceHdr || detectHdrForMonitor(hmon);
+        auto nFmt = nHdr ? wg::DirectXPixelFormat::R16G16B16A16Float : wg::DirectXPixelFormat::B8G8R8A8UIntNormalized;
         // War das Fenster MINIMIERT, liefert WGC hier eine falsche Platzhaltergroesse (real
         // 219x30 statt der echten Fensterinhaltsgroesse) - outW/outH werden aus GENAU DIESER
         // ersten Groesse fuer die ganze Session fest verdrahtet (rebuildScaler passt bei einem
@@ -1079,22 +1392,53 @@ int main(int argc, char** argv) {
         // Fix OHNE das Fenster anzufassen (kein ShowWindow/SetWindowPos - das Fenster bleibt
         // exakt wie der Nutzer es hingelegt hat): GetWindowPlacement liefert die "normale"
         // (wiederhergestellte) Groesse auch waehrend das Fenster minimiert bleibt - damit outW/
-        // outH korrekt vorbelegen. WGC selbst captured den Inhalt eines minimierten Fensters auf
-        // aktuellen Windows-Versionen weiterhin (eigene Faehigkeit, kein Workaround noetig);
-        // nur die anfaengliche Groessenermittlung war die Fehlerquelle.
+        // outH korrekt vorbelegen. (Bild liefert WGC fuer ein minimiertes Fenster trotzdem nicht,
+        // s. "KEIN BILD VON DER QUELLE" unten.)
         if (hw && IsIconic(hw)) {
             WINDOWPLACEMENT wp{ sizeof(wp) };
             if (GetWindowPlacement(hw, &wp)) {
                 int nw = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
                 int nh = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
-                if (nw > 0 && nh > 0) { W = nw; H = nh; s2.Width = nw; s2.Height = nh; }
+                if (nw > 0 && nh > 0) { s2.Width = nw; s2.Height = nh; }
             }
         }
-        framePool = wg::Direct3D11CaptureFramePool::CreateFreeThreaded(d3dDevice, capFmt, 3, s2);
-        session = framePool.CreateCaptureSession(item);
-        try { session.IsBorderRequired(false); } catch (...) {}
-        session.StartCapture();
-        return initial ? true : rebuildScaler();   // beim Start folgt rebuildScaler nach outW/outH-Berechnung
+        try {
+            nPool = wg::Direct3D11CaptureFramePool::CreateFreeThreaded(d3dDevice, nFmt, 3, s2);
+            nSess = nPool.CreateCaptureSession(nItem);
+            try { nSess.IsBorderRequired(false); } catch (...) {}
+        } catch (winrt::hresult_error const& e) {
+            printf("SOURCE: FramePool/Session fehlgeschlagen (0x%08X)\n", (unsigned)e.code());
+            if (nPool) { try { nPool.Close(); } catch (...) {} }
+            return false;
+        }
+        int oW = W, oH = H; bool oHdr = hdr; auto oFmt = capFmt;
+        W = s2.Width; H = s2.Height; hdr = nHdr; capFmt = nFmt;
+        auto rollback = [&]() {
+            W = oW; H = oH; hdr = oHdr; capFmt = oFmt;
+            if (!initial) rebuildScaler();   // Scaler wieder auf die weiterlaufende alte Quelle
+            try { nSess.Close(); } catch (...) {}
+            try { nPool.Close(); } catch (...) {}
+        };
+        if (!initial) {   // beim Start folgt rebuildScaler nach outW/outH-Berechnung
+            bool ok = true;
+            // Tonemap-Stufe neu, wenn sie fehlt oder noch in einer alten Ausgabegroesse steht (SDR->HDR-Wechsel nach Resize)
+            if (hdr && (!tonemapReady || tonemap.outW != outW || tonemap.outH != outH)) { ok = tonemap.init(dev.get(), W, H, outW, outH); if (ok) { tonemap.readControl(ctx.get(), true); tonemapReady = true; } }
+            if (ok) ok = rebuildScaler();
+            if (!ok) { printf("SOURCE: Scaler fuer neue Quelle fehlgeschlagen\n"); rollback(); return false; }
+        }
+        try { nSess.StartCapture(); }
+        catch (winrt::hresult_error const& e) { printf("SOURCE: StartCapture fehlgeschlagen (0x%08X)\n", (unsigned)e.code()); rollback(); return false; }
+        // Erfolg: jetzt erst die alte Quelle schliessen und umhaengen.
+        closedRev.revoke();
+        if (session) { try { session.Close(); } catch (...) {} }
+        if (framePool) { try { framePool.Close(); } catch (...) {} }
+        item = nItem; framePool = nPool; session = nSess; curHwnd = hw;
+        int gen = ++srcGen;
+        try { closedRev = item.Closed(winrt::auto_revoke, [&closedGen, gen](auto&&, auto&&) { closedGen = gen; }); } catch (...) {}
+        if (hw) { wchar_t t[128] = {}; GetWindowTextW(hw, t, 127); printf("Quelle: Fenster \"%ls\"\n", t); }
+        else printf("Quelle: Bildschirm %d\n", monIdx);
+        if (!initial && hdr != oHdr) printf("HDR: neue Quelle ist %s -> %s\n", hdr ? "HDR" : "SDR", hdr ? "HDR->SDR (Tonemap)" : "SDR-Pfad");
+        return true;
     };
 
     // Zielaufloesung aus einer Quellgroesse ableiten (--scale N = Hoehe, gerade Kanten) +
@@ -1103,27 +1447,38 @@ int main(int argc, char** argv) {
     auto computeOutSize = [&](int w, int h, int& ow, int& oh) {
         ow = w & ~1; oh = h & ~1;
         if (scaleH > 0 && scaleH < h) { oh = scaleH & ~1; ow = ((w * oh / h) + 1) & ~1; }
+        // Obergrenze (s. maxEncW oben): seitenverhaeltnis-erhaltend verkleinern, abrunden.
+        if (ow > maxEncW || oh > maxEncH) {
+            double sc = (double)maxEncW / ow; double sy = (double)maxEncH / oh; if (sy < sc) sc = sy;
+            int nw = ((int)(ow * sc)) & ~1, nh = ((int)(oh * sc)) & ~1;
+            printf("HINWEIS: Ausgabe %dx%d -> %dx%d (Encoder-Grenze %dx%d)\n", ow, oh, nw, nh, maxEncW, maxEncH);
+            ow = nw; oh = nh;
+        }
         // Mindest-Encodergroesse: HW-Encoder (AMF/QSV, teils NVENC) scheitern an winzigen Quellen -
         // ein 218x28-Fenster loeste auf AMD/Intel "Encoder-Init fehlgeschlagen" + Restart-Schleife
         // aus (mtx-Timeout). Ausgabe seitenverhaeltnis-erhaltend auf ein gueltiges Minimum ziehen
         // (kein Verzerren; bei normalem Seitenverhaeltnis fuellt die Quelle den Rahmen randlos).
         const int MIN_W = 256, MIN_H = 144;
         if (ow < MIN_W || oh < MIN_H) {
-            double sc = (double)MIN_W / ow; double sy = (double)MIN_H / oh; if (sy > sc) sc = sy;
+            double sc = (double)MIN_W / (ow > 0 ? ow : 1); double sy = (double)MIN_H / (oh > 0 ? oh : 1); if (sy > sc) sc = sy;
             ow = ((int)(ow * sc + 0.5)) & ~1; oh = ((int)(oh * sc + 0.5)) & ~1;
             if (ow < MIN_W) ow = MIN_W; if (oh < MIN_H) oh = MIN_H;   // Rundungs-Rest
+            if (ow > maxEncW) ow = maxEncW & ~1; if (oh > maxEncH) oh = maxEncH & ~1;   // extremes Seitenverhaeltnis: Grenze hat Vorrang
             printf("HINWEIS: Quelle %dx%d zu klein -> Ausgabe %dx%d (Encoder-Mindestgroesse)\n", w, h, ow, oh);
         }
+    };
+    auto createNv12 = [&]() -> bool {
+        nv12 = nullptr;
+        D3D11_TEXTURE2D_DESC nd{}; nd.Width = outW; nd.Height = outH; nd.MipLevels = 1; nd.ArraySize = 1; nd.Format = DXGI_FORMAT_NV12; nd.SampleDesc.Count = 1; nd.Usage = D3D11_USAGE_DEFAULT; nd.BindFlags = D3D11_BIND_RENDER_TARGET;
+        return SUCCEEDED(dev->CreateTexture2D(&nd, nullptr, nv12.put()));
     };
 
     if (!setupSource(targetHwnd, true)) { printf("FEHLER: Capture-Start fehlgeschlagen\n"); return 1; }
     computeOutSize(W, H, outW, outH);
-    D3D11_TEXTURE2D_DESC nd{}; nd.Width = outW; nd.Height = outH; nd.MipLevels = 1; nd.ArraySize = 1; nd.Format = DXGI_FORMAT_NV12; nd.SampleDesc.Count = 1; nd.Usage = D3D11_USAGE_DEFAULT; nd.BindFlags = D3D11_BIND_RENDER_TARGET;
-    dev->CreateTexture2D(&nd, nullptr, nv12.put());
+    if (!createNv12()) { printf("FEHLER: NV12-Textur %dx%d fehlgeschlagen\n", outW, outH); return 3; }
     if (hdr) { if (!tonemap.init(dev.get(), W, H, outW, outH)) { printf("FEHLER: HDR-Tonemap-Init fehlgeschlagen\n"); return 3; } tonemap.readControl(ctx.get(), true); tonemapReady = true; }
     if (!rebuildScaler()) { printf("FEHLER: Scaler-Init fehlgeschlagen\n"); return 3; }
 
-    auto newEncoder = [&]() -> Encoder* { return useQsv ? (Encoder*)new QsvEncoder() : (useAmf ? (Encoder*)new AmfEncoder() : (Encoder*)new NvencEncoder()); };
     // AV1 bekommt die EINGESTELLTE Bitrate, nicht mehr die halbe. Die alte Halbierung
     // unterstellte die aus Software-Encodern bekannte ~50%-Ersparnis; beim Echtzeit-
     // Encoding auf der GPU sind es real eher 20-30%, bei schnellem Material (Rennspiel)
@@ -1140,6 +1495,10 @@ int main(int argc, char** argv) {
     { Encoder* probe = newEncoder();   // einmalige Faehigkeitspruefung: AV1-Init versuchen
       if (probe->init(dev.get(), outW, outH, fps, (mbit + 1) / 2 > 0 ? (mbit + 1) / 2 : 1, true)) { av1Capable = true; delete probe; }
       else { delete probe; if (codecName == "av1") printf("HINWEIS: AV1 angefordert, aber Encoder ohne AV1-Support -> nur H.264\n"); } }
+    // Soll-Menge (zuletzt angefordert, nach Faehigkeits-Filter). Weicht die Ist-Menge ab (Aufbau
+    // gescheitert, z. B. NVENC-Sitzungslimit), versucht die Hauptschleife es mit wachsendem
+    // Abstand erneut (5 s, 10 s ... max. 60 s) - nie pro Takt.
+    bool wantedH264 = true, wantedAv1 = false; int retrySec = 5; auto nextEncRetry = std::chrono::steady_clock::now();
     // Encoder-Menge auf einen Sollzustand bringen (zwischen zwei Frames aufgerufen -> sicher).
     // curKbit traegt die aktuelle Bitrate; wird weiter unten initialisiert - hier lokal gehalten.
     auto reconcile = [&](bool wantH264, bool wantAv1, int kbit) {
@@ -1151,19 +1510,27 @@ int main(int argc, char** argv) {
         // vAU-Zaehler im Relay eingefroren - Log-belegt 2026-07-23 10:36).
         if (!av1Capable) wantAv1 = false;
         if (!wantH264 && !wantAv1) wantH264 = true;   // Sicherung: nie beide aus
-        if (wantH264 && !encoder) { Encoder* e = newEncoder(); if (e->init(dev.get(), outW, outH, fps, kbit / 1000 > 0 ? kbit / 1000 : 1)) { encoder = e; printf("codec: H.264 dazu\n"); } else { delete e; } }
-        else if (!wantH264 && encoder) { delete encoder; encoder = nullptr; printf("codec: H.264 weg\n"); }
-        if (wantAv1 && !encoderAv1) { Encoder* e = newEncoder(); int am = av1Kbit(kbit) / 1000; if (am < 1) am = 1; if (e->init(dev.get(), outW, outH, fps, am, true)) { encoderAv1 = e; printf("codec: AV1 dazu\n"); } else { delete e; } }
-        else if (!wantAv1 && encoderAv1) { delete encoderAv1; encoderAv1 = nullptr; printf("codec: AV1 weg\n"); }
+        if (wantH264 != wantedH264 || wantAv1 != wantedAv1) retrySec = 5;   // neue Soll-Menge: Nachversuch-Abstand zuruecksetzen
+        wantedH264 = wantH264; wantedAv1 = wantAv1;
+        // ERST aufbauen, DANN abbauen (Pruefbericht): frueher wurde AV1 auch dann abgebaut, wenn
+        // der Aufbau von H.264 gerade gescheitert war (NVENC-Sitzungslimit, z. B. OBS parallel) -
+        // danach lief gar kein Video mehr, der Prozess blieb trotzdem aktiv.
+        if (wantH264 && !encoder) { Encoder* e = newEncoder(); if (e->init(dev.get(), outW, outH, fps, kbit / 1000 > 0 ? kbit / 1000 : 1)) { encoder = e; printf("codec: H.264 dazu\n"); } else { delete e; printf("codec: H.264-Aufbau fehlgeschlagen\n"); } }
+        if (wantAv1 && !encoderAv1) { Encoder* e = newEncoder(); int am = av1Kbit(kbit) / 1000; if (am < 1) am = 1; if (e->init(dev.get(), outW, outH, fps, am, true)) { encoderAv1 = e; printf("codec: AV1 dazu\n"); } else { delete e; printf("codec: AV1-Aufbau fehlgeschlagen\n"); } }
+        // Abbau nur, wenn danach noch ein anderer Encoder laeuft (sonst den vorhandenen behalten).
+        if (!wantH264 && encoder) { if (encoderAv1) { delete encoder; encoder = nullptr; printf("codec: H.264 weg\n"); } else printf("codec: H.264 bleibt (AV1 nicht verfuegbar)\n"); }
+        if (!wantAv1 && encoderAv1) { if (encoder) { delete encoderAv1; encoderAv1 = nullptr; printf("codec: AV1 weg\n"); } else printf("codec: AV1 bleibt (H.264 nicht verfuegbar)\n"); }
         // Flags aus der TATSAECHLICHEN Encoder-Praesenz ableiten (nicht nur bei Uebergaengen) -
         // sonst bleibt g_h264 auf dem Startwert true, obwohl gar kein H.264-Encoder existiert.
         g_h264 = (encoder != nullptr); g_av1 = (encoderAv1 != nullptr);
+        if ((!wantH264 || encoder) && (!wantAv1 || encoderAv1)) retrySec = 5;   // Soll erreicht
+        nextEncRetry = std::chrono::steady_clock::now() + std::chrono::seconds(retrySec);
     };
     // Startmenge: aus k-toolz-codec.txt, falls die Shell sie schon geschrieben hat; sonst aus
     // --codec (Standalone-Test: auto/av1 -> beide, h264 -> nur H.264). H.264 immer warm.
-    std::string codecPath = std::string(getenv("TEMP") ? getenv("TEMP") : ".") + "\\k-toolz-codec.txt";
+    std::wstring codecPath = tempPathW(L"k-toolz-codec.txt");
     bool wantH264 = true, wantAv1 = (codecName == "av1" || codecName == "auto") && av1Capable;
-    { FILE* cf = nullptr; fopen_s(&cf, codecPath.c_str(), "r"); if (cf) { char buf[32] = { 0 }; fread(buf, 1, 31, cf); fclose(cf); std::string cs = buf; wantH264 = cs.find("h264") != std::string::npos; wantAv1 = av1Capable && cs.find("av1") != std::string::npos; if (!wantH264 && !wantAv1) wantH264 = true; } }
+    { uint64_t mt0 = 0; std::string cs; if (pollCtlFile(codecPath, mt0, cs)) { wantH264 = cs.find("h264") != std::string::npos; wantAv1 = av1Capable && cs.find("av1") != std::string::npos; if (!wantH264 && !wantAv1) wantH264 = true; } }
     reconcile(wantH264, wantAv1, mbit * 1000);
     if (!encoder && !encoderAv1) { printf("FEHLER: Encoder-Init fehlgeschlagen\n"); return 2; }
     printf("codec=%s\n", av1Capable ? "av1" : "h264");   // Faehigkeit fuer die Shell (Status/OSD)
@@ -1179,7 +1546,7 @@ int main(int argc, char** argv) {
     const uint64_t basePts = 90000;                            // 1 s Vorlauf, gemeinsame Zeitbasis fuer Bild + Ton
     // Live-Bitrate: die Shell schreibt die Ziel-kbit in %TEMP%\k-toolz-bitrate.txt; der Helfer stellt
     // den Encoder ohne Neustart um (nahtlos, kein Stream-Abriss bei adaptiver Bitrate).
-    std::string brPath = std::string(getenv("TEMP") ? getenv("TEMP") : ".") + "\\k-toolz-bitrate.txt";
+    std::wstring brPath = tempPathW(L"k-toolz-bitrate.txt");
     uint64_t brMtime = ~0ull; int curKbit = mbit * 1000;
     uint64_t inFrame = 0, outFrame = 0, frameTick = 0; auto t0 = std::chrono::steady_clock::now();
     // Ton als Pointer: beim Quellwechsel (Monitor<->Fenster) wird die Aufnahme-Seite neu
@@ -1198,20 +1565,8 @@ int main(int argc, char** argv) {
     }
     // Quellwechsel-Steuerdatei: "monitor" oder "hwnd <id>". Beim Start nur den Stand merken
     // (NICHT anwenden - ein alter Eintrag darf die per Argument gewaehlte Quelle nicht kippen).
-    std::string srcPath = std::string(getenv("TEMP") ? getenv("TEMP") : ".") + "\\k-toolz-source.txt";
-    uint64_t srcMtime = 0;
-    { WIN32_FILE_ATTRIBUTE_DATA fa{}; if (GetFileAttributesExA(srcPath.c_str(), GetFileExInfoStandard, &fa)) srcMtime = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime; }
-    // Quelle live wechseln: Capture+Scaler neu, Ton-Seite passend neu - Encoder/Muxer laufen durch.
-    auto switchSource = [&](HWND hw) {
-        if (!setupSource(hw, false)) { if (hw) { printf("SOURCE: Wechsel fehlgeschlagen -> Monitor\n"); setupSource(nullptr, false); } else return; }
-        if (g_withAudio) { audio->join(); delete audio; audio = new AudioCapture(); audio->targetPid = audioPidFor(curHwnd); audio->start(t0, basePts); }
-    };
-    // FRAME-PACING (fester fps-Takt): WGC liefert nur bei BILDAENDERUNG einen Frame - bei
-    // ruhigem Desktop kommen Frames unregelmaessig (30-60 schwankend) -> Ruckeln beim
-    // Zuschauer (real gemeldet; beim 25fps-Video passt es zufaellig). Darum entkoppelt:
-    // neue WGC-Frames werden uebernommen, WANN IMMER sie kommen; encodiert wird strikt im
-    // Wall-Clock-Takt (fps) - bei Stillstand wird der letzte Frame wiederholt (wie ddagrab).
-    bool haveFrame = false; uint64_t frameIdx = 0;
+    std::wstring srcPath = tempPathW(L"k-toolz-source.txt");
+    uint64_t srcMtime = fileMtime(srcPath);
     // Deutliche Groessenaenderung (z.B. kleines Video -> Vollbild, oder ein minimiert
     // gestartetes Fenster wird nachtraeglich wiederhergestellt): rebuildScaler() passt
     // nur die Letterbox INNERHALB der bestehenden outW/outH an - der Encoder selbst bliebe
@@ -1222,6 +1577,66 @@ int main(int argc, char** argv) {
     // aufsetzen, sobald diese Bedingung erfuellt ist.
     int srcBaseW = W, srcBaseH = H;   // Quellgroesse, aus der die AKTUELLEN outW/outH/der Encoder stammen
     bool resizePending = false; std::chrono::steady_clock::time_point resizePendingAt;
+    int exitCode = 0;
+    auto fatal = [&](int code, const char* what, HRESULT hr) {
+        printf("FEHLER: %s (0x%08lX) -> Prozessende mit Code %d (Shell startet neu)\n", what, (unsigned long)hr, code);
+        exitCode = code;
+    };
+    // Grafiktreiber-Reset/Geraeteverlust (TDR): GetDeviceRemovedReason ist im Normalbetrieb S_OK.
+    auto deviceGone = [&](HRESULT hr) -> bool {
+        HRESULT rr = dev->GetDeviceRemovedReason();
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || FAILED(rr)) { fatal(EXIT_TDR, "Grafikgeraet entfernt/zurueckgesetzt", FAILED(rr) ? rr : hr); return true; }
+        return false;
+    };
+    // Encoder+D3D11-Pipeline in neuer Ausgabegroesse aufsetzen (Resize UND Quellwechsel).
+    // Scheitert die neue Groesse, zurueck auf die bisherige; scheitert auch das -> false.
+    auto reinitPipeline = [&](int nW, int nH) -> bool {
+        bool hadH264 = (encoder != nullptr), hadAv1 = (encoderAv1 != nullptr);
+        if (!hadH264 && !hadAv1) { hadH264 = wantedH264; hadAv1 = wantedAv1; }
+        int oW = outW, oH = outH;
+        auto build = [&](int w, int h) -> bool {
+            if (encoder) { delete encoder; encoder = nullptr; }
+            if (encoderAv1) { delete encoderAv1; encoderAv1 = nullptr; }
+            g_h264 = false; g_av1 = false;
+            outW = w; outH = h;
+            if (!createNv12()) { printf("SOURCE: NV12-Textur %dx%d fehlgeschlagen\n", w, h); return false; }
+            if (hdr) { if (!tonemap.init(dev.get(), W, H, outW, outH)) return false; tonemap.readControl(ctx.get(), true); tonemapReady = true; }
+            if (!rebuildScaler()) return false;
+            reconcile(hadH264, hadAv1, curKbit);   // gleiche Codec-Menge in neuer Aufloesung
+            return encoder != nullptr || encoderAv1 != nullptr;
+        };
+        if (build(nW, nH)) { srcBaseW = W; srcBaseH = H; return true; }
+        printf("SOURCE: Neuaufbau in %dx%d fehlgeschlagen -> zurueck auf %dx%d\n", nW, nH, oW, oH);
+        return build(oW, oH);
+    };
+    // Quelle live wechseln: Capture+Scaler neu, Ton-Seite passend neu - Encoder/Muxer laufen durch.
+    // Scheitert der Wechsel, laeuft die bisherige Quelle unveraendert weiter (setupSource ist
+    // transaktional). Weicht die neue Quellgroesse deutlich ab (gleiche Schwelle wie beim Resize),
+    // wird der Encoder sofort auf die neue Groesse gebracht (Pruefbericht: Start mit 800x600-
+    // Fenster, dann 4K-Monitor -> blieb frueher dauerhaft eine kleine Letterbox, weil srcBaseW/H
+    // beim Wechsel nie verglichen/nachgefuehrt wurde).
+    auto switchSource = [&](HWND hw) -> bool {
+        bool ok = setupSource(hw, false);
+        if (!ok && hw) { printf("SOURCE: Wechsel fehlgeschlagen -> Monitor\n"); ok = setupSource(nullptr, false); }
+        if (!ok) { printf("SOURCE: Wechsel fehlgeschlagen -> bisherige Quelle bleibt\n"); return false; }
+        resizePending = false;   // ein Resize-Auftrag der VORIGEN Quelle ist hinfaellig
+        double ratio = ((double)W * H) / ((double)srcBaseW * srcBaseH);
+        if (ratio >= 1.5 || ratio <= 0.67) {
+            int nW, nH; computeOutSize(W, H, nW, nH);
+            if (nW != outW || nH != outH) {
+                printf("SOURCE: neue Quelle %dx%d -> Encoder wird auf %dx%d neu aufgesetzt\n", W, H, nW, nH);
+                if (!reinitPipeline(nW, nH)) fatal(EXIT_KEIN_ENCODER, "kein Encoder nach Quellwechsel lauffaehig", E_FAIL);
+            } else { srcBaseW = W; srcBaseH = H; }
+        }
+        if (g_withAudio) { audio->join(); delete audio; audio = new AudioCapture(); audio->targetPid = audioPidFor(curHwnd); audio->start(t0, basePts); }
+        return true;
+    };
+    // FRAME-PACING (fester fps-Takt): WGC liefert nur bei BILDAENDERUNG einen Frame - bei
+    // ruhigem Desktop kommen Frames unregelmaessig (30-60 schwankend) -> Ruckeln beim
+    // Zuschauer (real gemeldet; beim 25fps-Video passt es zufaellig). Darum entkoppelt:
+    // neue WGC-Frames werden uebernommen, WANN IMMER sie kommen; encodiert wird strikt im
+    // Wall-Clock-Takt (fps) - bei Stillstand wird der letzte Frame wiederholt (wie ddagrab).
+    bool haveFrame = false; uint64_t frameIdx = 0;
     // KEIN BILD VON DER QUELLE: WGC liefert fuer ein minimiertes Fenster keine Frames (gemessen
     // 31.10.2026, Chrome-Fenster minimiert; der Kommentar bei setupSource hatte das Gegenteil
     // angenommen). Bis 4.0.1 wartete der Helfer ~6 s auf den ersten Frame, beendete sich, die
@@ -1230,7 +1645,10 @@ int main(int argc, char** argv) {
     // ohne Frame laeuft ein Schwarzbild im Takt (Keyframes kommen, Zuschauer verbinden sofort),
     // der Zustand geht als "SOURCE: kein Bild ..." an die Shell (Hinweis im Stream-Tab), und
     // sobald die Quelle wieder liefert, geht es nahtlos weiter. Faellt die Quelle MITTEN im
-    // Stream aus, wird wie bisher das letzte Bild wiederholt - nur jetzt mit Meldung.
+    // Stream aus, wird wie bisher das letzte Bild wiederholt - gemeldet wird das aber nur noch,
+    // wenn das Fenster minimiert ist (Pruefbericht): WGC liefert auch bei einem RUHIGEN Bild
+    // keine neuen Frames, das ist kein Ausfall (frueher kam nach 2 s Standbild "kein Bild").
+    // Geschlossene Fenster/abgesteckte Monitore behandelt GraphicsCaptureItem.Closed (Rueckfall).
     auto lastFrameAt = t0; bool noPicture = false; double noPictureSince = 0;
     winrt::com_ptr<ID3D11Texture2D> blackNv12; int blackW = 0, blackH = 0;
     auto fillBlack = [&]() {   // nv12 (Encoder-Eingang) mit Schwarz fuellen: Y=16, UV=128 (limited range)
@@ -1254,29 +1672,52 @@ int main(int argc, char** argv) {
         printf("SOURCE: kein Bild von der Quelle seit %.0f s%s -> %s, warte weiter\n", seitSek,
                (curHwnd && IsIconic(curHwnd)) ? " (Fenster minimiert)" : "", haveFrame ? "letztes Bild wird wiederholt" : "Schwarzbild");
     };
+    // Dauerfehler-Erkennung: nur echte Fehlerrueckgaben (HRESULT/Encoder-Status) IN FOLGE ueber
+    // 5 s. Ein ruhiges Bild erzeugt keine Fehler (Blt/Encode laufen mit dem wiederholten Frame
+    // weiter und gelingen), ebenso wenig das Schwarzbild vor dem ersten Frame.
+    const int failLimit = fps * 5; int pipeFail = 0; uint64_t lastWinrtErrLog = 0;
+    // Dauerhaft scheiternden Encoder behandeln: laeuft der andere fehlerfrei, nur diesen abbauen
+    // (Nachversuch spaeter, s. wantedH264/wantedAv1); sonst Prozessende -> Neustart durch die Shell.
+    auto checkEncoder = [&](Encoder*& e, Encoder* other, const char* nm) {
+        if (!e || e->failStreak < failLimit || exitCode) return;
+        if (deviceGone(S_OK)) return;
+        if (other && other->failStreak == 0) {
+            printf("codec: %s scheitert seit %d Takten -> abgebaut, anderer Codec laeuft weiter\n", nm, e->failStreak);
+            delete e; e = nullptr; g_h264 = (encoder != nullptr); g_av1 = (encoderAv1 != nullptr);
+            nextEncRetry = std::chrono::steady_clock::now() + std::chrono::seconds(retrySec);
+        } else fatal(EXIT_DAUERFEHLER, nm[0] == 'H' ? "H.264-Encoder liefert dauerhaft Fehler" : "AV1-Encoder liefert dauerhaft Fehler", E_FAIL);
+    };
     while (maxFrames == 0 || (int)frameTick < maxFrames) {
         // 1) alle bereitliegenden WGC-Frames abholen, den NEUESTEN uebernehmen.
-        for (;;) {
-            auto f = framePool.TryGetNextFrame(); if (!f) break;
-            // RESIZE (Fenster geaendert / Spiel wechselt Aufloesung): FramePool + Scaler auf die
-            // neue Quellgroesse umbauen; Encoder/Muxer laufen unveraendert weiter (Letterbox).
-            auto cs = f.ContentSize();
-            if (cs.Width != W || cs.Height != H) {
-                if (cs.Width < 16 || cs.Height < 16) continue;   // minimiert/degeneriert -> letzter Frame laeuft weiter
-                printf("SOURCE: Groessenwechsel %dx%d -> %dx%d\n", W, H, cs.Width, cs.Height);
-                framePool.Recreate(d3dDevice, capFmt, 3, cs);
-                W = cs.Width; H = cs.Height; rebuildScaler();
-                double ratio = ((double)W * H) / ((double)srcBaseW * srcBaseH);
-                if (ratio >= 1.5 || ratio <= 0.67) { resizePending = true; resizePendingAt = std::chrono::steady_clock::now(); }
-                break;   // diesen (alten) Frame verwerfen; die naechsten kommen in neuer Groesse
+        //    WinRT-Aufrufe in try/catch (Pruefbericht): eine Ausnahme beendete frueher den Prozess.
+        if (framePool) try {
+            for (;;) {
+                auto f = framePool.TryGetNextFrame(); if (!f) break;
+                // RESIZE (Fenster geaendert / Spiel wechselt Aufloesung): FramePool + Scaler auf die
+                // neue Quellgroesse umbauen; Encoder/Muxer laufen unveraendert weiter (Letterbox).
+                auto cs = f.ContentSize();
+                if (cs.Width != W || cs.Height != H) {
+                    if (cs.Width < 16 || cs.Height < 16) continue;   // minimiert/degeneriert -> letzter Frame laeuft weiter
+                    printf("SOURCE: Groessenwechsel %dx%d -> %dx%d\n", W, H, cs.Width, cs.Height);
+                    framePool.Recreate(d3dDevice, capFmt, 3, cs);
+                    W = cs.Width; H = cs.Height; rebuildScaler();
+                    double ratio = ((double)W * H) / ((double)srcBaseW * srcBaseH);
+                    if (ratio >= 1.5 || ratio <= 0.67) { resizePending = true; resizePendingAt = std::chrono::steady_clock::now(); }
+                    break;   // diesen (alten) Frame verwerfen; die naechsten kommen in neuer Groesse
+                }
+                auto access = f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                winrt::com_ptr<ID3D11Texture2D> ft;
+                if (FAILED(access->GetInterface(winrt::guid_of<ID3D11Texture2D>(), ft.put_void())) || !ft) continue;
+                // sofort in eigene Textur (WGC recycelt den FramePool-Buffer): HDR -> FP16-Kopie
+                // der Tonemap-Stufe, SDR -> bgraIn. Von dort wird beim Takt-Tick gerendert/encodiert.
+                if (hdr) tonemap.update(ctx.get(), ft.get()); else ctx->CopyResource(bgraIn.get(), ft.get());
+                haveFrame = true; inFrame++; lastFrameAt = std::chrono::steady_clock::now();
+                if (noPicture) { noPicture = false; printf("SOURCE: Bild wieder da nach %.0f s\n", std::chrono::duration<double>(lastFrameAt - t0).count() - noPictureSince); }
             }
-            auto access = f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-            winrt::com_ptr<ID3D11Texture2D> ft; access->GetInterface(winrt::guid_of<ID3D11Texture2D>(), ft.put_void());
-            // sofort in eigene Textur (WGC recycelt den FramePool-Buffer): HDR -> FP16-Kopie
-            // der Tonemap-Stufe, SDR -> bgraIn. Von dort wird beim Takt-Tick gerendert/encodiert.
-            if (hdr) tonemap.update(ctx.get(), ft.get()); else ctx->CopyResource(bgraIn.get(), ft.get());
-            haveFrame = true; inFrame++; lastFrameAt = std::chrono::steady_clock::now();
-            if (noPicture) { noPicture = false; printf("SOURCE: Bild wieder da nach %.0f s\n", std::chrono::duration<double>(lastFrameAt - t0).count() - noPictureSince); }
+        } catch (winrt::hresult_error const& e) {
+            if (deviceGone(e.code())) break;
+            uint64_t now = GetTickCount64() / 1000;
+            if (now != lastWinrtErrLog) { lastWinrtErrLog = now; printf("SOURCE: WinRT-Fehler beim Frame-Abholen (0x%08X)\n", (unsigned)e.code()); }
         }
         // Deutliche Groessenaenderung 3s stabil -> Encoder+D3D11-Pipeline in-process neu
         // aufsetzen (kein Prozess-Neustart wie im FFmpeg-Pfad noetig/moeglich). Ein frischer
@@ -1285,25 +1726,15 @@ int main(int argc, char** argv) {
             resizePending = false;
             int newOutW, newOutH; computeOutSize(W, H, newOutW, newOutH);
             printf("SOURCE: Fenster deutlich veraendert (%dx%d) -> Encoder wird auf %dx%d neu aufgesetzt\n", W, H, newOutW, newOutH);
-            // Aktuelle Encoder-Menge merken, alle abbauen, in neuer Groesse identisch neu aufsetzen.
-            bool hadH264 = (encoder != nullptr), hadAv1 = (encoderAv1 != nullptr);
-            if (encoder) { delete encoder; encoder = nullptr; g_h264 = false; }
-            if (encoderAv1) { delete encoderAv1; encoderAv1 = nullptr; g_av1 = false; }
-            outW = newOutW; outH = newOutH; srcBaseW = W; srcBaseH = H;
-            nv12 = nullptr;
-            D3D11_TEXTURE2D_DESC nd2{}; nd2.Width = outW; nd2.Height = outH; nd2.MipLevels = 1; nd2.ArraySize = 1; nd2.Format = DXGI_FORMAT_NV12; nd2.SampleDesc.Count = 1; nd2.Usage = D3D11_USAGE_DEFAULT; nd2.BindFlags = D3D11_BIND_RENDER_TARGET;
-            dev->CreateTexture2D(&nd2, nullptr, nv12.put());
-            if (hdr) { tonemap.init(dev.get(), W, H, outW, outH); tonemap.readControl(ctx.get(), true); }
-            rebuildScaler();
-            reconcile(hadH264, hadAv1, curKbit);   // gleiche Codec-Menge in neuer Aufloesung
+            if (!reinitPipeline(newOutW, newOutH)) { fatal(EXIT_KEIN_ENCODER, "kein Encoder nach Groessenwechsel lauffaehig", E_FAIL); break; }
         }
-        {   // Quelle stumm? Vor dem ersten Frame: 1 s warten, dann Schwarzbild. Mitten im Stream: nach 2 s melden.
+        {   // Quelle stumm? Vor dem ersten Frame: 1 s warten, dann Schwarzbild. Mitten im Stream: nur bei minimiertem Fenster melden.
             double ohne = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastFrameAt).count();
             if (!haveFrame) {
                 if (ohne < 1.0) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
                 quelleStumm(ohne);
                 if (ohne > 60.0 && !(curHwnd && IsIconic(curHwnd))) { printf("SOURCE: 60 s kein Bild und Fenster nicht minimiert -> Neustart\n"); break; }   // Aufnahme selbst kaputt? Shell startet neu
-            } else if (ohne >= 2.0) quelleStumm(ohne);
+            } else if (ohne >= 2.0 && curHwnd && IsIconic(curHwnd)) quelleStumm(ohne);
         }
         // 2) faellige Takt-Ticks encodieren (letzter Frame zaehlt - echt oder wiederholt).
         uint64_t due = (uint64_t)(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * fps);
@@ -1314,36 +1745,59 @@ int main(int argc, char** argv) {
         if (haveFrame) {
             if (hdr) { tonemap.render(ctx.get()); vpIn = tonemap.sdrTex.get(); }
             else vpIn = bgraIn.get();
+            // Fehler hier wurden frueher still mit continue uebergangen - nach einem Treiber-Reset
+            // lief der Helfer so endlos ohne Bild und Ton weiter. Jetzt: Device-Removed -> Exit 4,
+            // sonst Fehler in Folge zaehlen (Exit 5 nach 5 s), Erfolg setzt den Zaehler zurueck.
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{}; ivd.FourCC = 0; ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D; ivd.Texture2D.MipSlice = 0;
-            winrt::com_ptr<ID3D11VideoProcessorInputView> iv; if (FAILED(vdev->CreateVideoProcessorInputView(vpIn, venum.get(), &ivd, iv.put()))) continue;
-            D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv.get();
-            if (FAILED(vctx->VideoProcessorBlt(vproc.get(), outView.get(), 0, 1, &st))) continue;
+            winrt::com_ptr<ID3D11VideoProcessorInputView> iv;
+            HRESULT hr = vdev->CreateVideoProcessorInputView(vpIn, venum.get(), &ivd, iv.put());
+            if (SUCCEEDED(hr)) { D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv.get(); hr = vctx->VideoProcessorBlt(vproc.get(), outView.get(), 0, 1, &st); }
+            if (FAILED(hr)) {
+                if (deviceGone(hr)) break;
+                if (++pipeFail >= failLimit) { fatal(EXIT_DAUERFEHLER, "VideoProcessor scheitert dauerhaft", hr); break; }
+                if (pipeFail == 1 || pipeFail % fps == 0) printf("FEHLER: VideoProcessor (0x%08lX, %d in Folge)\n", (unsigned long)hr, pipeFail);
+                continue;
+            }
+            pipeFail = 0;
         } else fillBlack();   // noch kein Bild von der Quelle: Schwarzbild in den Encoder
         ctx->Flush();
         std::vector<std::vector<uint8_t>> aus; if (encoder) encoder->encode(nv12.get(), aus);
         std::vector<std::vector<uint8_t>> ausAv1; if (encoderAv1) encoderAv1->encode(nv12.get(), ausAv1);
+        checkEncoder(encoder, encoderAv1, "H.264"); checkEncoder(encoderAv1, encoder, "AV1");
+        if (exitCode) break;
         if (vpIn) preview.onTick(ctx.get(), vdev.get(), vctx.get(), vpIn, fps);   // nach dem Encode-Submit: kostet den Encoder keine Zeit
         frameTick++;
         // --- 1x/s Steuerdateien pollen (Bitrate, Quelle, Codec) - auf TICK-Ebene, nicht am
         //     H.264-AU-Zaehler (bei AV1-only kaeme sonst nie ein Tick durch). ---
         if (frameTick % fps == 0) {
-            WIN32_FILE_ATTRIBUTE_DATA fa{}; uint64_t mt = 0;   // Bitrate
-            if (GetFileAttributesExA(brPath.c_str(), GetFileExInfoStandard, &fa)) mt = ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
-            if (mt != brMtime) { brMtime = mt; FILE* bf = nullptr; fopen_s(&bf, brPath.c_str(), "r"); if (bf) { int k = 0; if (fscanf_s(bf, "%d", &k) == 1 && k >= 500 && k <= 200000 && k != curKbit) { curKbit = k; if (encoder) encoder->setBitrate(k); if (encoderAv1) encoderAv1->setBitrate(av1Kbit(k)); printf("  Bitrate live -> %d kbit\n", k); } fclose(bf); } }
+            if (deviceGone(S_OK)) break;   // TDR auch erkennen, wenn gerade kein Blt scheitert
+            std::string c;
+            if (pollCtlFile(brPath, brMtime, c)) {   // Bitrate
+                int k = 0;
+                if (sscanf_s(c.c_str(), "%d", &k) == 1 && k >= 500 && k <= 200000 && k != curKbit) {
+                    curKbit = k; bool ok = true;
+                    if (encoder) ok = encoder->setBitrate(k) && ok;
+                    if (encoderAv1) ok = encoderAv1->setBitrate(av1Kbit(k)) && ok;
+                    printf("  Bitrate live -> %d kbit%s\n", k, ok ? "" : " (vom Encoder abgelehnt, s. Fehlerzeile)");
+                }
+            }
             // Codec-Steuerdatei: gewuenschte Encoder-Menge (Shell schreibt "h264"/"av1"/"h264+av1")
-            WIN32_FILE_ATTRIBUTE_DATA cfa{}; uint64_t cmt = 0;
-            if (GetFileAttributesExA(codecPath.c_str(), GetFileExInfoStandard, &cfa)) cmt = ((uint64_t)cfa.ftLastWriteTime.dwHighDateTime << 32) | cfa.ftLastWriteTime.dwLowDateTime;
-            if (cmt != codecMtime) { codecMtime = cmt; FILE* cf = nullptr; fopen_s(&cf, codecPath.c_str(), "r"); if (cf) { char buf[32] = { 0 }; fread(buf, 1, 31, cf); fclose(cf); std::string cs = buf; reconcile(cs.find("h264") != std::string::npos, cs.find("av1") != std::string::npos, curKbit); } }
+            if (pollCtlFile(codecPath, codecMtime, c)) reconcile(c.find("h264") != std::string::npos, c.find("av1") != std::string::npos, curKbit);
+            else if (((wantedH264 && !encoder) || (wantedAv1 && !encoderAv1)) && std::chrono::steady_clock::now() >= nextEncRetry) {
+                printf("codec: Nachversuch fuer fehlenden Encoder\n");
+                retrySec = retrySec * 2 > 60 ? 60 : retrySec * 2;
+                reconcile(wantedH264, wantedAv1, curKbit);
+            }
+            if (!encoder && !encoderAv1) { fatal(EXIT_KEIN_ENCODER, "kein Encoder mehr lauffaehig", E_FAIL); break; }
             // Quellwechsel-Steuerdatei ("monitor" | "hwnd <id>")
-            WIN32_FILE_ATTRIBUTE_DATA sfa{}; uint64_t smt = 0;
-            if (GetFileAttributesExA(srcPath.c_str(), GetFileExInfoStandard, &sfa)) smt = ((uint64_t)sfa.ftLastWriteTime.dwHighDateTime << 32) | sfa.ftLastWriteTime.dwLowDateTime;
-            if (smt != srcMtime) { srcMtime = smt;
-                FILE* sf = nullptr; fopen_s(&sf, srcPath.c_str(), "r");
-                if (sf) { char what[16] = { 0 }; unsigned long long id = 0; int n = fscanf_s(sf, "%15s %llu", what, (unsigned)_countof(what), &id); fclose(sf);
-                    if (n >= 1 && _stricmp(what, "monitor") == 0) { int newIdx = (n >= 2) ? (int)id : 0; if (curHwnd != nullptr || newIdx != monIdx) { monIdx = newIdx; printf("SOURCE: Wechsel -> Bildschirm %d\n", monIdx); switchSource(nullptr); } }
-                    else { HWND want = (n >= 2 && _stricmp(what, "hwnd") == 0) ? (HWND)(uintptr_t)id : nullptr; if (n >= 1 && want != curHwnd) { printf("SOURCE: Wechsel angefordert\n"); switchSource(want); } } }
+            if (pollCtlFile(srcPath, srcMtime, c)) {
+                char what[16] = { 0 }; unsigned long long id = 0; int n = sscanf_s(c.c_str(), "%15s %llu", what, (unsigned)_countof(what), &id);
+                if (n >= 1 && _stricmp(what, "monitor") == 0) { int newIdx = (n >= 2) ? (int)id : 0; if (curHwnd != nullptr || newIdx != monIdx) { int oldIdx = monIdx; monIdx = newIdx; printf("SOURCE: Wechsel -> Bildschirm %d\n", monIdx); if (!switchSource(nullptr)) monIdx = oldIdx; } }
+                else { HWND want = (n >= 2 && _stricmp(what, "hwnd") == 0) ? (HWND)(uintptr_t)id : nullptr; if (n >= 1 && want != curHwnd) { printf("SOURCE: Wechsel angefordert\n"); switchSource(want); } }
             }
             if (curHwnd && !IsWindow(curHwnd)) { printf("SOURCE: Fenster geschlossen -> Monitor\n"); switchSource(nullptr); }
+            else if (closedGen.load() == srcGen) { printf("SOURCE: Quelle geschlossen (%s) -> Monitor\n", curHwnd ? "Fenster" : "Bildschirm getrennt"); switchSource(nullptr); }
+            if (exitCode) break;
             printf("  %llu Frames live (%.1fs, %s%s%s)%s\n", (unsigned long long)frameTick, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), g_h264 ? "H264" : "", (g_h264 && g_av1) ? "+" : "", g_av1 ? "AV1" : "", g_withAudio ? " +Ton" : "");
         }
         // --- PSI (PAT/PMT) periodisch, codec-unabhaengig als eigene Pakete ---
@@ -1409,5 +1863,8 @@ int main(int argc, char** argv) {
     if (g_withAudio) { audio->join(); printf("AUDIO-MUX: %llu Ton-Frames eingemuxt\n", (unsigned long long)g_audioMuxed); }
     if (tsf) fclose(tsf);
     printf("Ende: %llu in / %llu out Frames (%s).\n", (unsigned long long)inFrame, (unsigned long long)outFrame, encoder ? encoder->name() : (encoderAv1 ? encoderAv1->name() : "-"));
-    session.Close(); framePool.Close(); closesocket(s); WSACleanup(); return 0;
+    closedRev.revoke();
+    if (session) { try { session.Close(); } catch (...) {} }
+    if (framePool) { try { framePool.Close(); } catch (...) {} }
+    closesocket(s); WSACleanup(); return exitCode;
 }

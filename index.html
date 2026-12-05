@@ -2218,6 +2218,28 @@ const I18N_EN = {
   "Dieses Profil löschen?": "Delete this profile?",
   "Verknüpfte Spiele und Programme nutzen danach das Grundprofil.": "Linked games and programs will use the default profile afterwards.",
   "— optionale Community-Artworks (eigener API-Key) ·": "— optional community artwork (your own API key) ·",
+  // StreamToFriend (Pruefbericht 05.12.): Zuschauerliste, Teilen, Gruppen-Fehler, Link-Beitritt
+  "LIVE · ": "LIVE · ",
+  "LIVE": "LIVE",
+  "Gast": "Guest",
+  "Entfernen": "Remove",
+  "Entsperren": "Unban",
+  "gerade dazu": "just joined",
+  "seit {n} min": "for {n} min",
+  "Zuschauer trennen": "Disconnect viewer",
+  "🚫 Sperren": "🚫 Ban",
+  "Trennen und diese IP sperren": "Disconnect and block this IP",
+  "❌ Diese Gruppe ist voll – es kann erst jemand beitreten, wenn ein anderes Mitglied geht.": "❌ This group is full – nobody else can join until another member leaves.",
+  "❌ Der Vermittlungs-Server hat die Anmeldung dieses PCs abgelehnt – bitte die Gruppe verlassen und neu beitreten.": "❌ The relay server rejected this PC's sign-in – please leave the group and join again.",
+  "⏳ Zu viele Versuche in kurzer Zeit – bitte einen Moment warten und dann nochmal.": "⏳ Too many attempts in a short time – please wait a moment and try again.",
+  "❌ Der Vermittlungs-Server ist gerade ausgelastet – bitte später nochmal versuchen.": "❌ The relay server is busy right now – please try again later.",
+  "❌ Dieser Link verweist auf einen unsicheren Vermittlungs-Server (kein https) – Beitritt abgelehnt.": "❌ This link points to an insecure relay server (no https) – joining refused.",
+  "Dieser Link gehört zu einem anderen Vermittlungs-Server:\n{server}\n\nNur beitreten, wenn du dem Absender vertraust. Der Server wird für Gruppen übernommen.": "This link belongs to a different relay server:\n{server}\n\nOnly join if you trust the sender. The server will be used for groups from now on.",
+  "ℹ️ Die Gruppen-Einrichtung läuft noch – der Beitritt per Link folgt gleich danach.": "ℹ️ Group setup is still running – joining via the link follows right after.",
+  "Der Gruppe {code} beitreten? Dein laufender Stream wird dann für alle in dieser Gruppe sichtbar.": "Join group {code}? Your running stream will then be visible to everyone in this group.",
+  "Schau bei meinem Live-Stream zu: ": "Watch my live stream: ",
+  "Schau bei meinem Live-Stream zu": "Watch my live stream",
+  "Mein Live-Stream": "My live stream",
 }
 function lumoraLangEffective() {
   try {
@@ -2831,6 +2853,14 @@ function applyI18n() {
       if (document.getElementById('lumoraModalOverlay').style.display === 'flex') { _lumoraModalCancel(); return }
       // 'Programm waehlen' (PlainOSD-Profile) liegt ueber den Einstellungen: nur den Dialog schliessen, nicht die Einstellungen
       if (document.getElementById('osdProfPickOverlay').style.display === 'flex') { osdProfPickClose(); return }
+      // StreamToFriend-Dialoge liegen ueber dem Stream-Reiter: nur den Dialog schliessen (die
+      // offene Quellen-Liste wird zuerst zugeklappt, erst das naechste Esc bricht ab).
+      if (document.getElementById('joinStreamOverlay').style.display === 'flex') {
+        const jt = document.getElementById('joinSrcTrigger')
+        if (jt && jt.parentElement.classList.contains('open')) closeJoinSourceList(); else joinStreamCancel()
+        return
+      }
+      if (document.getElementById('streamSummaryOverlay').style.display === 'flex') { hideStreamSummary(); return }
       if (document.getElementById('overlay').style.display === 'flex') hideAddDialog()
       if (document.getElementById('scanOverlay').style.display === 'flex') hideScanDialog()
       if (document.getElementById('aboutOverlay').style.display === 'flex') hideAbout()
@@ -4284,7 +4314,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.getElementById('setTurnForce').checked = !!s.streamTurnForce
       document.getElementById('setForceIPv6').checked = !!s.streamForceIPv6
       document.getElementById('setGroupRelay').value = s.groupRelayUrl || ''
-      if (settingsTab === 'stream') { ipcRenderer.invoke('broadcast-status').then(renderStreamState).catch(() => {}); ipcRenderer.invoke('group-status').then(renderGroupState).catch(() => {}); loadSources() }
+      if (settingsTab === 'stream') { ipcRenderer.invoke('broadcast-status').then(renderStreamState).catch(() => {}); ipcRenderer.invoke('group-status').then(renderGroupState).catch(() => {}); loadSources(); if (viewerPollTimer) refreshViewers() }
     }
     function hideSettings() { stopHotkeyCapture(); if (settingsTab != null) showLibraryView() }
 
@@ -5173,6 +5203,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const el = document.getElementById('streamTimer')
       if (el) el.textContent = _streamSince ? ' · ' + fmtDur(Date.now() - _streamSince) : ''
     }
+    // Mbit-Anzeige mit genau einer Nachkommastelle in der UI-Sprache (17500 kbit -> "17,5" / "17.5").
+    function stfMbit(mbit) {
+      const x = Math.round((Number(mbit) || 0) * 10) / 10
+      return x.toLocaleString(window.LANG === 'en' ? 'en-US' : 'de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+    }
     function fmtBytes(b) {
       if (b >= 1e9) return (Math.round(b / 1e8) / 10).toLocaleString() + ' GB'
       if (b >= 1e6) return Math.round(b / 1e6) + ' MB'
@@ -5194,7 +5229,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       if (ind) {
         ind.style.display = on ? 'flex' : 'none'
         const v = st && st.viewers || 0
-        document.getElementById('streamIndLabel').textContent = on ? (v > 0 ? 'LIVE · ' + v + ' 👁' : 'LIVE') : 'LIVE'
+        document.getElementById('streamIndLabel').textContent = on ? (v > 0 ? window.tr('LIVE · ') + v + ' 👁' : window.tr('LIVE')) : window.tr('LIVE')
       }
       const btn = document.getElementById('streamToggleBtn')
       btn.classList.toggle('streaming', on)
@@ -5237,7 +5272,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           : st.captureError ? '<div style="color:#f5b942; margin-top:8px; line-height:1.4">' + window.tr('⚠️ <b>Kein Bild.</b> Läuft dein Spiel im <b>exklusiven Vollbild</b>? Stelle es auf <b>randloses Fenster</b> („Borderless"/„Fenster-Vollbild") um – dann kann K-Toolz aufnehmen, ohne ins Spiel einzugreifen.') + '</div>' : ''
         // Adaptive Bitrate aktiv abgesenkt? Dezent, aber sichtbar erklaeren.
         const adapt = st.adaptKbit
-          ? '<div style="color:#7fb3e6; margin-top:6px">' + window.tr('📶 Bitrate automatisch gesenkt – ein Zuschauer hat schwachen Empfang. Geht von selbst wieder hoch, sobald es stabil läuft.') + ' (' + (Math.round(st.adaptKbit / 100) / 10) + ' Mbit)</div>'
+          ? '<div style="color:#7fb3e6; margin-top:6px">' + window.tr('📶 Bitrate automatisch gesenkt – ein Zuschauer hat schwachen Empfang. Geht von selbst wieder hoch, sobald es stabil läuft.') + ' (' + stfMbit(st.adaptKbit / 1000) + ' Mbit)</div>'
           : ''
         // HDR-Bildschirm im Monitor-Weg: Farben wirken beim Zuschauer blass
         // (kein Tonemapping auf diesem Pfad) - erklaeren + Fenster-Weg empfehlen.
@@ -5271,19 +5306,69 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     }
     // --- Zuschauer-Liste (IP/Browser) + Kick ---------------------------------
     let viewerPollTimer = null
-    function startViewerPoll() { if (!viewerPollTimer) { refreshViewers(); viewerPollTimer = setInterval(refreshViewers, 3000) } }
+    // Periodisches Nachladen NUR bei offenem Stream-Reiter und sichtbarem Fenster -
+    // sonst sieht die Liste ohnehin niemand. Beim Oeffnen des Reiters laedt showSettings
+    // sofort nach (kein veralteter Stand).
+    const streamTabVisible = () => settingsTab === 'stream' && document.visibilityState === 'visible'
+    function startViewerPoll() { if (!viewerPollTimer) { refreshViewers(); viewerPollTimer = setInterval(() => { if (streamTabVisible()) refreshViewers() }, 3000) } }
     function stopViewerPoll() { if (viewerPollTimer) { clearInterval(viewerPollTimer); viewerPollTimer = null }; renderViewers([]) }
     async function refreshViewers() { try { renderViewers(await ipcRenderer.invoke('list-viewers')) } catch (e) {} }
+    // HTML-Escape fuer Text- UND Attributkontext (Attributwerte immer in Anfuehrungszeichen).
+    // NICHT ausreichend fuer JavaScript in onclick="...('" + x + "')": der HTML-Parser
+    // dekodiert &#39; vor der Ausfuehrung wieder zu ' - darum bauen die Stream-/Gruppen-
+    // Listen ihre Knoepfe per DOM bzw. data-Attribut + Listener, nie per onclick-String.
     function escHtml(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) }
+    // Kleiner DOM-Baustein: Element mit Klasse/Text/Stil.
+    function stfEl(tag, props, text) {
+      const e = document.createElement(tag)
+      if (props) for (const k in props) { if (k === 'style') e.style.cssText = props[k]; else if (k === 'className') e.className = props[k]; else e.setAttribute(k, props[k]) }
+      if (text != null) e.textContent = text
+      return e
+    }
+    // Neuaufbau einer Liste OHNE Fokusverlust (Gamepad + Tastatur): Fokus vorher ueber
+    // data-nav-key merken, danach auf das neue Element mit demselben Schluessel setzen.
+    // Ist es verschwunden (Zuschauer weg), rueckt der Fokus auf den ersten Knopf der Liste.
+    function stfRebuildKeepFocus(container, rebuild) {
+      const fEl = (navFocusEl && container.contains(navFocusEl)) ? navFocusEl : null
+      const aEl = container.contains(document.activeElement) ? document.activeElement : null
+      const fKey = fEl && fEl.dataset ? fEl.dataset.navKey : null
+      const aKey = aEl && aEl.dataset ? aEl.dataset.navKey : null
+      rebuild()
+      const find = (k) => k ? Array.from(container.querySelectorAll('[data-nav-key]')).find(x => x.dataset.navKey === k) : null
+      if (fEl) {
+        const n = find(fKey) || container.querySelector('button')
+        if (n) setNavFocus(n, false)
+      }
+      if (aEl) { const n = find(aKey) || container.querySelector('button'); if (n) n.focus({ preventScroll: true }) }
+    }
+    // Ersatzname: die Shell traegt fuer namenlose Eintraege 'Gast' ein - in der Anzeige uebersetzen.
+    const stfGuest = (n) => (!n || n === 'Gast') ? window.tr('Gast') : n
     // Tuersteher-Verwaltung: dauerhaft akzeptierte (Stammgaeste) / gesperrte Zuschauer.
-    async function renderDoormanLists() {
+    let _doormanSig = null
+    async function renderDoormanLists(force) {
       try {
         const box = document.getElementById('doormanLists'); if (!box) return
         const r = await ipcRenderer.invoke('doorman-lists'), reg = r.regulars || [], ban = r.banned || []
-        const de = window.LANG !== 'en'
-        const row = (it, kind, label) => '<div class="dl-row"><span class="dl-name">' + escHtml(it.name || 'Gast') + '</span><button class="dl-x" onclick="removeDoorman(\'' + kind + '\',\'' + it.vid + '\')">' + label + '</button></div>'
-        document.getElementById('dlRegulars').innerHTML = reg.map(x => row(x, 'regular', de ? 'Entfernen' : 'Remove')).join('')
-        document.getElementById('dlBanned').innerHTML = ban.map(x => row(x, 'banned', de ? 'Entsperren' : 'Unban')).join('')
+        // Nur bei geaenderten Daten (oder Sprachwechsel) neu aufbauen - sonst zerstoerte das
+        // 5-s-Nachladen den Gamepad-Fokus. Neue/entfernte Eintraege aendern die Signatur immer.
+        const sig = JSON.stringify([window.LANG, reg, ban])
+        if (!force && sig === _doormanSig) return
+        _doormanSig = sig
+        const row = (it, kind, label) => {
+          const d = stfEl('div', { className: 'dl-row' })
+          d.appendChild(stfEl('span', { className: 'dl-name' }, stfGuest(it.name)))
+          const b = stfEl('button', { className: 'dl-x' }, label)
+          b.dataset.navKey = kind + ':' + String(it.vid)
+          b.addEventListener('click', () => removeDoorman(kind, String(it.vid)))   // Rohwert nie im HTML
+          d.appendChild(b)
+          return d
+        }
+        const fill = (id, arr, kind, label) => {
+          const c = document.getElementById(id)
+          stfRebuildKeepFocus(c, () => { c.replaceChildren(...arr.map(x => row(x, kind, label))) })
+        }
+        fill('dlRegulars', reg, 'regular', window.tr('Entfernen'))
+        fill('dlBanned', ban, 'banned', window.tr('Entsperren'))
         document.getElementById('dlRegularsGroup').style.display = reg.length ? 'block' : 'none'
         document.getElementById('dlBannedGroup').style.display = ban.length ? 'block' : 'none'
         box.style.display = (reg.length || ban.length) ? 'block' : 'none'
@@ -5291,26 +5376,50 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     }
     async function removeDoorman(kind, vid) { try { await ipcRenderer.invoke('doorman-remove', kind, vid) } catch (e) {} renderDoormanLists() }
     window.removeDoorman = removeDoorman
-    setInterval(renderDoormanLists, 5000)   // neue Stammgaeste/Sperren aus dem Freigabe-Fenster live nachziehen
+    setInterval(() => { if (streamTabVisible()) renderDoormanLists() }, 5000)   // neue Stammgaeste/Sperren aus dem Freigabe-Fenster live nachziehen
+    // "seit"-Text je Zuschauer: 'since' (ms) liefert die Shell stabil je Session.
+    function viewerDurText(since) {
+      const mins = since ? Math.max(0, Math.floor((Date.now() - since) / 60000)) : 0
+      return mins < 1 ? window.tr('gerade dazu') : window.tr('seit {n} min').replace('{n}', mins)
+    }
+    let _viewerSig = null
     function renderViewers(list) {
       const box = document.getElementById('viewerListBox'), el = document.getElementById('viewerList')
-      if (!list || !list.length) { box.style.display = 'none'; el.innerHTML = ''; return }
+      if (!list || !list.length) { box.style.display = 'none'; el.replaceChildren(); _viewerSig = null; return }
       box.style.display = 'block'
-      el.innerHTML = list.map((v) => {
-        const mins = Math.max(0, Math.floor((Date.now() - v.since) / 60000))
-        const dur = mins < 1 ? 'gerade dazu' : 'seit ' + mins + ' min'
-        const mb = v.bytes ? '  ·  ' + (v.bytes / 1048576).toFixed(0) + ' MB' : ''
-        const ua = v.ua ? '  ·  ' + escHtml(v.ua) : ''
-        // Mit Zugriffsschutz gab der Zuschauer einen Namen an -> prominent zeigen, IP gedimmt dahinter.
-        const who = v.name
-          ? '<b>' + escHtml(v.name) + '</b>  ·  <span style="opacity:.6">' + escHtml(v.ip || '?') + '</span>'
-          : '<b>' + escHtml(v.ip || '?') + '</b>'
-        return '<div style="display:flex; align-items:center; gap:8px; padding:8px 10px; background:rgba(255,255,255,.05); border-radius:8px; margin-bottom:6px; font-size:13px">'
-          + '<span style="flex:1">' + who + ua + '  ·  ' + dur + mb + '</span>'
-          + '<button class="btn-browse" style="padding:5px 10px" onclick="kickViewer(\'' + v.id + '\', \'' + (v.ip || '') + '\', false)" title="Zuschauer trennen">Entfernen</button>'
-          + '<button class="btn-browse" style="padding:5px 10px" onclick="kickViewer(\'' + v.id + '\', \'' + (v.ip || '') + '\', true)" title="Trennen und diese IP sperren">🚫 Sperren</button>'
-          + '</div>'
-      }).join('')
+      // Signatur aus allem, was die Zeile zeigt (inkl. Minuten-Text und gerundeter MB):
+      // neue Zuschauer, Namens-/IP-Wechsel und Laufzeit-Spruenge bauen immer neu auf,
+      // reines Nachladen ohne Aenderung laesst die Knoepfe (und den Fokus) in Ruhe.
+      const rows = list.map((v) => ({
+        id: String(v.id == null ? '' : v.id), ip: String(v.ip || ''), name: String(v.name || ''), ua: String(v.ua || ''),
+        dur: viewerDurText(v.since), mb: v.bytes ? (v.bytes / 1048576).toFixed(0) : '',
+      }))
+      const sig = JSON.stringify([window.LANG, rows])
+      if (sig === _viewerSig) return
+      _viewerSig = sig
+      stfRebuildKeepFocus(el, () => {
+        el.replaceChildren(...rows.map((v) => {
+          const d = stfEl('div', { style: 'display:flex; align-items:center; gap:8px; padding:8px 10px; background:rgba(255,255,255,.05); border-radius:8px; margin-bottom:6px; font-size:13px' })
+          const info = stfEl('span', { style: 'flex:1' })
+          // Mit Zugriffsschutz gab der Zuschauer einen Namen an -> prominent zeigen, IP gedimmt dahinter.
+          if (v.name) {
+            info.appendChild(stfEl('b', null, v.name))
+            info.appendChild(document.createTextNode('  ·  '))
+            info.appendChild(stfEl('span', { style: 'opacity:.6' }, v.ip || '?'))
+          } else info.appendChild(stfEl('b', null, v.ip || '?'))
+          info.appendChild(document.createTextNode((v.ua ? '  ·  ' + v.ua : '') + '  ·  ' + v.dur + (v.mb ? '  ·  ' + v.mb + ' MB' : '')))
+          d.appendChild(info)
+          const mk = (label, title, block) => {
+            const b = stfEl('button', { className: 'btn-browse', style: 'padding:5px 10px', title }, label)
+            b.dataset.navKey = (block ? 'ban:' : 'kick:') + v.id
+            b.addEventListener('click', () => kickViewer(v.id, v.ip, block))   // Rohwerte nie im HTML/JS-String
+            return b
+          }
+          d.appendChild(mk(window.tr('Entfernen'), window.tr('Zuschauer trennen'), false))
+          d.appendChild(mk(window.tr('🚫 Sperren'), window.tr('Trennen und diese IP sperren'), true))
+          return d
+        }))
+      })
     }
     async function kickViewer(id, ip, block) {
       try { await ipcRenderer.invoke('kick-viewer', id, ip, block) } catch (e) {}
@@ -5323,8 +5432,12 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // hier zeigt davon nur das Endergebnis (wer gerade Host ist).
     let _groupActive = false            // laeuft gerade eine Gruppe? (fuer Invite-Row + LAN-Hinweis)
     let _lanGroups = []                 // im LAN entdeckte fremde Gruppen [{code, name}]
+    let _groupKeyErrShown = false
     function renderGroupState(st) {
       _groupActive = !!(st && st.active)
+      // bad-key im laufenden Betrieb: Server erkennt den Mitgliedsschluessel nicht -> einmal Hinweis
+      if (st && st.active && st.keyError === true) { if (!_groupKeyErrShown) { _groupKeyErrShown = true; groupErrorToast({ error: 'bad-key' }) } }
+      else _groupKeyErrShown = false
       updateInviteRow()
       renderLanGroups()
       const idle = document.getElementById('groupIdleBox'), active = document.getElementById('groupActiveBox')
@@ -5424,6 +5537,8 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         _groupStepTimer = setInterval(() => groupStepsRender('run'), 300)   // Schritte folgen dem ECHTEN Fortschritt
       } else {
         if (steps) steps.style.display = 'none'
+        // Gemerkter Link-Beitritt (kam waehrend der Einrichtung): jetzt nachholen.
+        if (_deepJoinQueued) { const c = _deepJoinQueued; _deepJoinQueued = null; setTimeout(() => runDeepJoin(c), 0) }
       }
     }
     // Laeuft der Stream schon (z. B. zweiter Gruppenstart), waere alles in
@@ -5476,6 +5591,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       else if (e === 'bad-code') streamToast(window.tr('❌ Das sieht nicht wie ein Gruppen-Code oder -Link aus (Code: 6 Zeichen, z. B. TG7KP2).'))
       else if (e === 'no-room') streamToast(window.tr('❌ Diese Gruppe gibt es nicht (mehr) – Code prüfen oder eine neue starten.'))
       else if (e === 'already-in-group') streamToast(window.tr('ℹ️ Du bist bereits in einer Gruppe – erst die aktuelle verlassen.'))
+      else if (e === 'room-full') streamToast(window.tr('❌ Diese Gruppe ist voll – es kann erst jemand beitreten, wenn ein anderes Mitglied geht.'))
+      else if (e === 'bad-key') streamToast(window.tr('❌ Der Vermittlungs-Server hat die Anmeldung dieses PCs abgelehnt – bitte die Gruppe verlassen und neu beitreten.'))
+      else if (e === 'rate-limit') streamToast(window.tr('⏳ Zu viele Versuche in kurzer Zeit – bitte einen Moment warten und dann nochmal.'))
+      else if (e === 'bad-server') streamToast(window.tr('❌ Dieser Link verweist auf einen unsicheren Vermittlungs-Server (kein https) – Beitritt abgelehnt.'))
+      else if (e === 'server-voll') streamToast(window.tr('❌ Der Vermittlungs-Server ist gerade ausgelastet – bitte später nochmal versuchen.'))
       else if (e === 'relay-unreachable') streamToast(window.tr('❌ Vermittlungs-Server nicht erreichbar – Internet prüfen (oder die Skript-URL unter „Eigener Vermittlungs-Server").'))
       else streamToast(window.tr('❌ Das hat nicht geklappt – bitte nochmal versuchen.'))
     }
@@ -5500,18 +5620,30 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // LAN-Erkennung: main.js meldet fremde Gruppen im eigenen Netz (UDP-Beacon).
     // Solange man selbst in keiner Gruppe ist, erscheint ein proaktiver Hinweis
     // mit Ein-Klick-Beitritt - kein Code-Abtippen zwischen den eigenen Rechnern.
+    let _lanSig = null
     function renderLanGroups() {
       const box = document.getElementById('lanGroupHint')
       if (!box) return
-      if (_groupActive || !_lanGroups.length) { box.style.display = 'none'; box.innerHTML = ''; return }
+      if (_groupActive || !_lanGroups.length) { box.style.display = 'none'; box.innerHTML = ''; _lanSig = null; return }
       box.style.display = 'block'
-      box.innerHTML = _lanGroups.map((g) => {
-        const label = window.tr('Auf {name} läuft die Gruppe {code} – gleich beitreten?')
-          .replace('{name}', '<b>' + escHtml(g.name) + '</b>').replace('{code}', '<b style="font-family:monospace">' + escHtml(g.code) + '</b>')
-        return '<div style="display:flex; align-items:center; gap:10px; padding:10px 12px; background:rgba(79,142,247,.10); border:1px solid rgba(79,142,247,.30); border-radius:10px; margin-bottom:6px; font-size:13px">'
-          + '<span style="flex:1">🖥️ ' + label + '</span>'
-          + '<button class="btn-browse" onclick="lanJoinClick(\'' + escHtml(g.code) + '\')">' + window.tr('Beitreten') + '</button></div>'
-      }).join('')
+      // Der LAN-Empfaenger meldet alle paar Sekunden - nur bei geaenderter Liste neu aufbauen
+      // (sonst springt der Gamepad-Fokus vom Beitreten-Knopf weg).
+      const sig = JSON.stringify([window.LANG, _lanGroups])
+      if (sig === _lanSig) return
+      _lanSig = sig
+      stfRebuildKeepFocus(box, () => {
+        box.innerHTML = _lanGroups.map((g) => {
+          // Ersetzung per Funktion: ein $-Muster im Namen wird so nicht als Ersetzungsmuster gelesen.
+          const label = window.tr('Auf {name} läuft die Gruppe {code} – gleich beitreten?')
+            .replace('{name}', () => '<b>' + escHtml(g.name) + '</b>').replace('{code}', () => '<b style="font-family:monospace">' + escHtml(g.code) + '</b>')
+          return '<div style="display:flex; align-items:center; gap:10px; padding:10px 12px; background:rgba(79,142,247,.10); border:1px solid rgba(79,142,247,.30); border-radius:10px; margin-bottom:6px; font-size:13px">'
+            + '<span style="flex:1">🖥️ ' + label + '</span>'
+            // Code als data-Attribut (escHtml ist im Attributkontext sicher), Klick per Listener -
+            // KEIN onclick-String: dort dekodiert der HTML-Parser &#39; zurueck zu ' (JS-Ausbruch).
+            + '<button class="btn-browse" data-lan-code="' + escHtml(g.code) + '" data-nav-key="lan:' + escHtml(g.code) + '">' + window.tr('Beitreten') + '</button></div>'
+        }).join('')
+        box.querySelectorAll('button[data-lan-code]').forEach((b) => { b.addEventListener('click', () => lanJoinClick(b.dataset.lanCode)) })
+      })
     }
     function lanJoinClick(code) {
       const input = document.getElementById('groupJoinInput')
@@ -5522,15 +5654,27 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // Beitritt per lumora://join/<CODE> (Grid-Button "Mit K-Toolz mitstreamen" oder
     // geteilter Link): Stream-Tab oeffnen und den normalen, sichtbaren Beitritts-
     // Flow fahren - exakt dasselbe Feedback wie beim manuellen Beitreten.
-    ipcRenderer.on('deep-join', (e, d) => {
-      if (!d || !d.code) return
+    // Ein Link-Beitritt waehrend einer laufenden Einrichtung wird gemerkt und danach
+    // ausgefuehrt (statt still verworfen); der Nutzer bekommt einen Hinweis.
+    let _deepJoinQueued = null
+    function runDeepJoin(code) {
       showSettings('stream')
       if (_groupActive) { streamToast(window.tr('ℹ️ Du bist bereits in einer Gruppe – erst die aktuelle verlassen.')); return }
       const det = document.getElementById('groupJoinDetails')
       if (det) det.open = true
       const input = document.getElementById('groupJoinInput')
-      if (input) input.value = d.code
-      groupJoinClick()
+      if (input) input.value = code
+      groupJoinClick({ fromLink: true })   // Link-Beitritt: IMMER mit Bestaetigung in der App
+    }
+    ipcRenderer.on('deep-join', (e, d) => {
+      if (!d || !d.code) return
+      if (_groupBusy) {
+        _deepJoinQueued = String(d.code)
+        showSettings('stream')
+        streamToast(window.tr('ℹ️ Die Gruppen-Einrichtung läuft noch – der Beitritt per Link folgt gleich danach.'))
+        return
+      }
+      runDeepJoin(String(d.code))
     })
     // Beitritt startet den EIGENEN Stream automatisch mit (groupEnsureBroadcast in
     // main.js). Laeuft noch kein Stream, MUSS der Nutzer vorher Quelle + Qualitaet
@@ -5608,15 +5752,23 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       await loadSources()   // aktualisiert _sources + haelt das Stream-Tab-Dropdown synchron
       joinFillSources(keep)
     }
-    async function ensureJoinStreamChoice() {
+    async function ensureJoinStreamChoice(opts) {
       const cur = await ipcRenderer.invoke('broadcast-status').catch(() => null)
-      if (cur && cur.active) return true   // Stream laeuft schon - es startet nichts Neues
+      if (cur && cur.active) {
+        // Stream laeuft schon - es startet nichts Neues. Kommt der Beitritt aber von
+        // einem LINK (lumora://join, ausserhalb der App ausgeloest), trotzdem in der App
+        // nachfragen: sonst wuerde der laufende Stream ungefragt einer fremden Gruppe gezeigt.
+        if (!(opts && opts.fromLink)) return true
+        const code = String(opts.code || '').slice(0, 64)
+        return !!(await lumoraConfirm(window.tr('Der Gruppe {code} beitreten? Dein laufender Stream wird dann für alle in dieser Gruppe sichtbar.').replace('{code}', () => code),
+          { okText: window.tr('Beitreten'), cancelText: window.tr('Abbrechen') }))
+      }
       const st = await ipcRenderer.invoke('get-app-settings').catch(() => ({}))
       // Fensterliste IMMER frisch laden - ein inzwischen gestartetes Spiel muss
       // ohne manuelles ↻ in der Liste stehen.
       await loadSources().catch(() => {})
       joinFillSources(st.streamSource)
-      document.getElementById('joinQuality').value = ['auto', '1440', '1080', '720'].includes(String(st.streamQuality)) ? String(st.streamQuality) : 'auto'
+      document.getElementById('joinQuality').value = ['auto', '1440', '1080', '720'].includes(String(st.streamQuality)) ? String(st.streamQuality) : '1080'   // Standard wie Shell und Stream-Reiter (nicht 'auto' - sonst stellte ein Beitritt still auf "Nativ" um)
       document.getElementById('joinFps').value = ['120', '60', '30'].includes(String(st.streamFps)) ? String(st.streamFps) : '60'
       document.getElementById('joinBitrate').value = ['6000', '8000', '12000', '16000', '25000', '35000', '50000'].includes(String(st.streamUploadKbit)) ? String(st.streamUploadKbit) : '8000'
       // Ein evtl. bereits offener Dialog (zweiter Deep-Link) wird als Abbruch
@@ -5645,14 +5797,25 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       if (source) renderSourceList(source)
       joinStreamClose(true)
     }
-    async function groupJoinClick() {
+    async function groupJoinClick(opts) {
       if (_groupBusy) return
+      // Aufruf aus onclick/onkeydown liefert ein Event-Objekt - nur echte Optionen gelten.
+      const fromLink = !!(opts && opts.fromLink === true)
       const input = document.getElementById('groupJoinInput')
       const link = input.value.trim()
       if (!link) { streamToast(window.tr('ℹ️ Füge zuerst den Gruppen-Code oder -Link eines Freundes ein.')); input.focus(); return }
-      if (!(await ensureJoinStreamChoice())) return
+      if (!(await ensureJoinStreamChoice({ fromLink, code: link }))) return
       groupSetBusy(true, 'join')
-      const st = await ipcRenderer.invoke('group-join', link).catch(() => null)
+      let st = await ipcRenderer.invoke('group-join', link).catch(() => null)
+      // Link eines ANDEREN Vermittlungs-Servers: die Shell tritt erst nach ausdruecklicher
+      // Bestaetigung bei (und merkt sich dann diesen Server). Rueckfrage zeigt den Server.
+      if (st && st.error === 'server-confirm') {
+        const srv = String(st.server || '').slice(0, 200)
+        const ok = await lumoraConfirm(window.tr('Dieser Link gehört zu einem anderen Vermittlungs-Server:\n{server}\n\nNur beitreten, wenn du dem Absender vertraust. Der Server wird für Gruppen übernommen.').replace('{server}', () => srv),
+          { okText: window.tr('Beitreten'), cancelText: window.tr('Abbrechen') })
+        if (!ok) { groupSetBusy(false); return }
+        st = await ipcRenderer.invoke('group-join', link, { acceptServer: true }).catch(() => null)
+      }
       await groupBusyMinTime()
       if (!st || !st.active) { await groupFailSequence(st); return }
       // Die Eingabe bewusst NICHT leeren: nach einem Stream-Stopp ist der
@@ -5663,8 +5826,14 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       scrollToStreamSection()
     }
     async function groupLeaveClick() {
-      const st = await ipcRenderer.invoke('group-leave')
-      renderGroupState(st)
+      try {
+        const st = await ipcRenderer.invoke('group-leave')
+        renderGroupState(st)
+      } catch (e) {
+        // Fehler sichtbar machen statt still haengen zu bleiben; Zustand frisch nachladen.
+        streamToast(window.tr('❌ Das hat nicht geklappt – bitte nochmal versuchen.'))
+        ipcRenderer.invoke('group-status').then(renderGroupState).catch(() => {})
+      }
     }
     function copyGroupLink() {
       const el = document.getElementById('groupLink')
@@ -5695,6 +5864,10 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         // und ERST nach zwei Frames stabilen Layouts scrollen - robust gegen die Hoehe
         // der Qualitaets-Sektion darueber (Puffer, HDR-Feinabstimmung o.Ae.).
         if (st && st.active) await scrollToStreamSection()
+      } catch (e) {
+        // Start/Stopp gescheitert (IPC-Fehler): melden statt stumm, Anzeige an den echten Zustand angleichen.
+        streamToast(window.tr('❌ Das hat nicht geklappt – bitte nochmal versuchen.'))
+        ipcRenderer.invoke('broadcast-status').then(renderStreamState).catch(() => {})
       } finally { btn.disabled = false }
     }
     // Stream-Sektion (mit der Vorschau) in den Blick holen - nach dem Streamstart
@@ -5748,11 +5921,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     function shareStream(target) {
       const link = document.getElementById('streamLink').value
       if (_streamOpening || !link) { streamToast(window.tr('⏳ Link wird noch vorbereitet – gleich ist er da.')); return }
-      const msg = 'Schau bei meinem Live-Stream zu: ' + link
+      const msg = window.tr('Schau bei meinem Live-Stream zu: ') + link
       const shell = require('electron').shell
       if (target === 'whatsapp') shell.openExternal('https://wa.me/?text=' + encodeURIComponent(msg))
-      else if (target === 'telegram') shell.openExternal('https://t.me/share/url?url=' + encodeURIComponent(link) + '&text=' + encodeURIComponent('Schau bei meinem Live-Stream zu'))
-      else if (target === 'email') shell.openExternal('mailto:?subject=' + encodeURIComponent('Mein Live-Stream') + '&body=' + encodeURIComponent(msg))
+      else if (target === 'telegram') shell.openExternal('https://t.me/share/url?url=' + encodeURIComponent(link) + '&text=' + encodeURIComponent(window.tr('Schau bei meinem Live-Stream zu')))
+      else if (target === 'email') shell.openExternal('mailto:?subject=' + encodeURIComponent(window.tr('Mein Live-Stream')) + '&body=' + encodeURIComponent(msg))
       else if (target === 'discord') {
         // Discord kennt keinen Teilen-Link -> Link kopieren + Discord öffnen, Nutzer fügt ein
         navigator.clipboard.writeText(link).catch(() => {})
@@ -5943,7 +6116,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.getElementById('sumPeak').textContent = String(d.peakViewers || 0)
       document.getElementById('sumTotal').textContent = String(d.totalViewers || 0)
       document.getElementById('sumData').textContent = fmtBytes(d.bytes || 0)
-      document.getElementById('sumMbit').textContent = (d.avgMbit || 0) + ' Mbit/s'
+      document.getElementById('sumMbit').textContent = stfMbit(d.avgMbit) + ' Mbit/s'
       document.getElementById('sumQuality').textContent =
         (d.quality === 'auto' ? window.tr('Nativ') : d.quality + 'p') + ' · ' + (d.fps || 60) + ' fps'
       const sw = document.getElementById('sumSwitches')
@@ -6739,6 +6912,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // Offene Overlays (Dialoge) + zugehörige Schließen-Funktion – für Fokus-
     // Einsperrung und die Zurück-Taste.
     const NAV_OVERLAYS = [
+      // Rueckfrage-Dialog (u. a. Beitritt per Link bei laufendem Stream) liegt ueber allen
+      // anderen Dialogen -> als ERSTES pruefen; B = Abbrechen.
+      ['lumoraModalOverlay', () => _lumoraModalCancel()],
       ['overlay', () => hideAddDialog()],
       ['scanOverlay', () => hideScanDialog()],
       ['aboutOverlay', () => hideAbout()],
@@ -6747,6 +6923,10 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       ['updateOverlay', () => hideUpdateDialog()],
       ['reviewOverlay', () => hideReview()],
       ['osdProfPickOverlay', () => osdProfPickClose()],   // PlainOSD-Profile: 'Programm waehlen'
+      // StreamToFriend: Beitrittsdialog (B schliesst zuerst die offene Quellen-Liste, dann
+      // den Dialog = Abbrechen) und die Stream-Statistik nach dem Beenden.
+      ['joinStreamOverlay', () => { const t = document.getElementById('joinSrcTrigger'); if (t && t.parentElement.classList.contains('open')) closeJoinSourceList(); else joinStreamCancel() }],
+      ['streamSummaryOverlay', () => hideStreamSummary()],
     ]
     function navOpenOverlay() {
       for (const [id, hide] of NAV_OVERLAYS) {

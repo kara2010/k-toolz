@@ -8,18 +8,67 @@
 // Content) - PHP darf das serverseitig.
 //
 // Selbst hosten: diese Datei auf einen beliebigen PHP-Webspace legen (PHP 7+,
-// Schreibrechte im eigenen Ordner). In StreamToFriend unter Gruppe die URL
+// curl, Schreibrechte im eigenen Ordner). In StreamToFriend unter Gruppe die URL
 // eintragen - fertig. Es entsteht ein Unterordner "gruppen/" fuer die Raumdaten.
+// Die Raumdateien heissen <CODE>.php und beginnen mit "<?php exit; ?>": ein
+// Direktabruf liefert damit auch dann nichts, wenn der Webserver die .htaccess
+// im Datenordner nicht auswertet (nginx, Apache ohne AllowOverride).
+//
+// Zugangsmodell: Der Raumcode ist die Grenze fuer ZUSCHAUEN (list/whep/cfg). Einen
+// Mitgliedseintrag aendern oder entfernen (update/leave) darf nur, wer den geheimen
+// Mitgliedsschluessel mk des Eintrags kennt (siehe a=update). Ratenbegrenzung je
+// Client-Adresse gegen Massenanfragen und Ausprobieren von Codes.
 
 error_reporting(0);
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type');
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') { http_response_code(204); exit; }
+if ((isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : '') === 'OPTIONS') { http_response_code(204); exit; }
 
 define('TTL_S', 45);              // Mitglied gilt nach so langer Funkstille als weg
 define('MAX_MEMBERS', 16);
+define('MAX_PER_SOURCE', 12);     // hoechstens so viele Mitglieder EINES Raums von derselben Client-Adresse: eine Quelle allein kann den Raum nicht fuellen ("16 erfundene Mitglieder -> room-full"), 10 Freunde hinter einer IP passen mit Reserve
 define('CODE_CHARS', 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789');   // ohne 0/O/1/I - diktierbar
+define('MAX_ACTIVE_ROOMS', 300);  // gleichzeitig AKTIVE Raeume (mit lebendem Mitglied oder frischem Platzhalter)
+define('MAX_ROOM_FILES', 3000);   // harte Grenze fuer Raumdateien insgesamt (Plattenschutz)
+define('PLACEHOLDER_S', 120);     // Raum ohne echtes Mitglied wird nach so langer Zeit verworfen
+define('DEAD_ROOM_S', 600);       // Raum, dessen Mitglieder alle so lange stumm sind, wird geloescht
+define('KEY_KEEP_S', 86400);      // Mitgliedsschluessel ausgetretener/abgelaufener Mitglieder so lange merken
+define('ROOM_HDR', "<?php exit; ?>\n");
+
+// Ratenbegrenzung: Anfragen je Client-Adresse (IPv4 einzeln, IPv6 je /64) und Fenster.
+// Normalbetrieb (nachgelesen in main.cpp, player.html und dem Grid-JS unten):
+//   Mitglied: update alle 8 s (Gruppe) bzw. 20 s (Einzelstream-Raum) = bis 10,5/min,
+//   create nur beim Streamstart, probe einmal je Router-Phase/IP-Wechsel.
+//   Einzelplayer: cfg alle 4 s (15/min), qos alle 5 s (12/min), whep beim Warten auf
+//   Freigabe alle 2,5 s (24/min), list einmal je Verbindungsaufbau.
+//   Grid: list alle 4 s (15/min), je Kachel qos alle 5 s und cfg hoechstens 1/min.
+// Ausgelegt fuer ~10 Teilnehmer gleichzeitig hinter EINER Adresse (Haushalt, LAN-Party,
+// Mobilfunk-CGNAT) mit Reserve; jede Aktion hat ihren EIGENEN Topf (list-Polls blockieren
+// kein update). Rechnung je Minute fuer 10 Teilnehmer:
+//   update  10 x (7,5 Gruppe + 3 Einzelstream-Raum)                 = 105      -> 240
+//   list    10 Grid-Zuschauer x 15 + Player-Aufloesungen            = ~160     -> 300
+//   whep    10 wartende Player x 24 bzw. Kacheln im 4-s-Neuaufbau    = 240..600 -> 1200
+//   cfg     10 Player x 15 + Grid-Neuaufbauten                      = 150..600 -> 1200
+//   qos     10 Grid-Zuschauer x 15 Kacheln x 12                     = 1800     -> 2400
+//   create/leave/probe/unwhep: je Streamstart/-ende bzw. Seitenwechsel wenige.
+define('RL_WINDOW_S', 60);
+define('RL_CREATE', 30);
+define('RL_UPDATE', 240);
+define('RL_LEAVE', 60);
+define('RL_LIST', 300);
+define('RL_WHEP', 1200);
+define('RL_CFG', 1200);
+define('RL_PROBE', 60);
+define('RL_QOS', 2400);
+define('RL_UNWHEP', 300);
+// Zugriffe auf NICHT vorhandene Raeume (alle Wege mit Code: API, ?s=, ?p=). Ist die
+// Grenze erreicht, wird bis zum Fensterende JEDER Code-Zugriff dieser Adresse mit
+// rate-limit beantwortet - auch fuer vorhandene Raeume, sonst verriete die Antwort
+// weiter, welche Codes es gibt. 2^30 Codes / 100 aktive Raeume / 300 je Minute
+// = rund 25 Tage Ausprobieren je Adresse. Normalbetrieb: 10 offene Offline-Seiten
+// (?s=, alle 6 s) = 100/min; das Grid fragt nach no-room nur noch alle 20 s.
+define('RL_MISS', 300);
 
 $dir = __DIR__ . '/gruppen';
 if (!is_dir($dir)) {
@@ -30,7 +79,30 @@ if (!is_dir($dir)) {
 
 function jout($o) { header('Content-Type: application/json; charset=utf-8'); echo json_encode($o); exit; }
 function code_ok($c) { return is_string($c) && preg_match('/^[A-Z2-9]{6}$/', $c); }
-function room_path($c) { global $dir; return $dir . '/' . $c . '.json'; }
+// GET-Parameter NUR als Zeichenkette (?a[]=x liefert ein Array -> sonst TypeError in trim/preg/isset).
+function gstr($k) { return (isset($_GET[$k]) && is_string($_GET[$k])) ? $_GET[$k] : ''; }
+// Mitglieds-/Zuschauer-Kennung: nur [a-zA-Z0-9], hoechstens 32 Zeichen; alles andere -> ''.
+function clean_id($v) {
+  if (!is_string($v) && !is_int($v)) return '';
+  return (string)substr((string)preg_replace('/[^a-zA-Z0-9]/', '', (string)$v), 0, 32);
+}
+// Anzeigename: gueltiges UTF-8, ohne Steuerzeichen, hoechstens 24 Zeichen (Codepoints,
+// wie mb_substr). Ungueltiges UTF-8 -> $def (wuerde sonst json_encode brechen).
+function clean_name($v, $def) {
+  if (!is_string($v) && !is_int($v)) return $def;
+  $s = preg_replace('/[\x00-\x1F\x7F]/u', '', (string)$v);
+  if (!is_string($s)) return $def;
+  return preg_match('/^.{0,24}/us', $s, $mm) ? $mm[0] : $def;
+}
+function room_path($c) { global $dir; return $dir . '/' . $c . '.php'; }
+function room_path_old($c) { global $dir; return $dir . '/' . $c . '.json'; }   // Altformat (vor 12/2026), wird nur noch gelesen
+function room_exists($c) { return is_file(room_path($c)) || is_file(room_path_old($c)); }
+function file_payload($f) {
+  $s = @file_get_contents($f);
+  if (!is_string($s)) return null;
+  if (strncmp($s, ROOM_HDR, strlen(ROOM_HDR)) === 0) $s = (string)substr($s, strlen(ROOM_HDR));
+  return $s;
+}
 
 // Mitglieds-Link zulaessig? NUR http auf eine WOERTLICHE, OEFFENTLICHE IP mit hohem
 // Port. Die relay()-Aufrufe fragen sonst JEDE vom Client registrierte Adresse an -
@@ -54,69 +126,292 @@ function link_ok($u) {
   if (strpos($h, ':') === false && (ip2long($h) & 0xffc00000) === ip2long('100.64.0.0')) return false;
   return true;
 }
+// Ursprung "http://<host>:<port>" kanonisch (IPv6 per inet_pton/inet_ntop normalisiert),
+// fuer den EXAKTEN Vergleich einer Session-URL mit den Mitgliedsadressen. null = unbrauchbar.
+function origin_of($p) {
+  if (!is_array($p) || (isset($p['scheme']) ? strtolower($p['scheme']) : '') !== 'http' || empty($p['host'])) return null;
+  if (isset($p['user']) || isset($p['pass'])) return null;
+  $h = strtolower(trim($p['host'], '[]'));
+  $bin = @inet_pton($h);
+  if ($bin === false) return null;   // nur woertliche IPs (wie link_ok)
+  $h = inet_ntop($bin);
+  if (strpos($h, ':') !== false) $h = '[' . $h . ']';
+  $port = isset($p['port']) ? (int)$p['port'] : 80;
+  return 'http://' . $h . ':' . $port;
+}
+// WHEP-Session-Pfad pruefen: K-Toolz meldet "/whep/<id>" (main.cpp schreibt die
+// Relay-Location darauf um). Nur dieser Pfadraum, nur unkritische Zeichen, kein "..".
+function whep_path_ok($path) {
+  return is_string($path) && strlen($path) <= 200 && strpos($path, '..') === false
+      && preg_match('#^/whep/[A-Za-z0-9._~\-]+(?:/[A-Za-z0-9._~\-]+)*$#', $path);
+}
+// Location-Header einer WHEP-Antwort: NUR den Pfad uebernehmen (Host/Port eines
+// absoluten Location-Werts werden verworfen, die Session haengt immer an der
+// Mitgliedsadresse, an die das Angebot ging).
+function whep_loc_path($loc) {
+  if (!is_string($loc) || $loc === '') return null;
+  if (preg_match('#^[a-zA-Z][a-zA-Z0-9+.\-]*://#', $loc)) {
+    $p = @parse_url($loc);
+    if (!is_array($p) || !isset($p['path']) || isset($p['query']) || isset($p['fragment'])) return null;
+    $loc = $p['path'];
+  }
+  return whep_path_ok($loc) ? $loc : null;
+}
 
-// Raum lesen + abgelaufene Mitglieder ausmisten. flock schuetzt vor parallelen Schreibern.
+// ---- Client-Adresse, Salz, Ratenbegrenzung ------------------------------------
+// Bewusst REMOTE_ADDR (X-Forwarded-For ist vom Client faelschbar). IPv6 je /64:
+// ein Anschluss hat mindestens ein ganzes /64, einzelne Adressen waeren beliebig.
+function client_key() {
+  $ip = (isset($_SERVER['REMOTE_ADDR']) && is_string($_SERVER['REMOTE_ADDR'])) ? $_SERVER['REMOTE_ADDR'] : '';
+  if (strpos($ip, ':') !== false) {
+    $bin = @inet_pton($ip);
+    if ($bin !== false && strlen($bin) === 16) {
+      if (substr($bin, 0, 12) === str_repeat("\0", 10) . "\xff\xff") return inet_ntop(substr($bin, 12));   // ::ffff:a.b.c.d
+      return bin2hex(substr($bin, 0, 8)) . '/64';
+    }
+  }
+  return $ip;
+}
+// Zufaelliges Salz je Installation (gruppen/salt.php): Zaehlerdateien und Quell-Kennungen
+// enthalten so nie die IP selbst und lassen sich auch nicht per Durchprobieren des
+// IPv4-Raums zurueckrechnen.
+function salt() {
+  global $dir;
+  static $s = null;
+  if ($s !== null) return $s;
+  $f = $dir . '/salt.php';
+  $raw = file_payload($f);
+  if (!is_string($raw) || strlen($raw) < 32) {
+    $h = @fopen($f, 'x');   // nur EIN Prozess legt an
+    if ($h) { @fwrite($h, ROOM_HDR . bin2hex(random_bytes(16))); @fclose($h); }
+    else usleep(50000);     // anderer Prozess schreibt gerade
+    $raw = file_payload($f);
+  }
+  $s = (is_string($raw) && strlen($raw) >= 32) ? $raw : 'ktoolz-ohne-salz';   // ohne Schreibrecht: Begrenzung wirkt ohnehin nicht
+  return $s;
+}
+function src_hash() { return substr(hash_hmac('sha256', 'src|' . client_key(), salt()), 0, 16); }
+// Fester 60-s-Zaehler je (Adresse, Topf) in gruppen/rl/<hash>.<topf>, unter flock.
+// $inc=false: nur nachsehen. Rueckgabe true = noch unter der Grenze. Kann die Datei
+// nicht angelegt werden, wird NICHT blockiert (lieber offen als den Dienst lahmlegen).
+function rl_count($bucket, $limit, $inc) {
+  global $dir;
+  $rd = $dir . '/rl';
+  if (!is_dir($rd)) @mkdir($rd, 0755, true);
+  $h = @fopen($rd . '/' . substr(hash_hmac('sha256', client_key(), salt()), 0, 24) . '.' . $bucket, 'c+');
+  if (!$h) return true;
+  @flock($h, LOCK_EX);
+  $now = time();
+  $raw = stream_get_contents($h);
+  $start = 0; $n = 0;
+  if (is_string($raw) && preg_match('/^(\d+) (\d+)$/', trim($raw), $mm)) { $start = (int)$mm[1]; $n = (int)$mm[2]; }
+  if ($now - $start >= RL_WINDOW_S || $start > $now) { $start = $now; $n = 0; }
+  $ok = $n < $limit;
+  if ($inc && $ok) { $n++; ftruncate($h, 0); rewind($h); fwrite($h, $start . ' ' . $n); fflush($h); }
+  @flock($h, LOCK_UN);
+  @fclose($h);
+  return $ok;
+}
+function rate_limited() { http_response_code(429); header('Retry-After: ' . RL_WINDOW_S); jout(array('ok' => false, 'error' => 'rate-limit')); }
+function limit_or_die($bucket, $limit) { if (!rl_count($bucket, $limit, true)) rate_limited(); }
+// Vor JEDEM Zugriff ueber einen Code: 'limited' (zu viele Fehlgriffe), 'missing'
+// (zaehlt als Fehlgriff) oder 'ok'. Legt KEINE Datei fuer den Code an.
+function room_gate($c) {
+  if (!rl_count('miss', RL_MISS, false)) return 'limited';
+  if (room_exists($c)) return 'ok';
+  rl_count('miss', RL_MISS, true);
+  return 'missing';
+}
+
+// ---- Raumdateien ----------------------------------------------------------------
+// Raum lesen + abgelaufene Mitglieder ausmisten. Ohne Sperre lesbar, weil room_save
+// atomar per rename ersetzt (ein Leser sieht immer eine vollstaendige Datei - frueher
+// liess das Kuerzen+Schreiben von file_put_contents Leser sporadisch "no-room" sehen).
 function room_load($c) {
-  $p = room_path($c);
-  if (!is_file($p)) return null;
-  $j = json_decode(@file_get_contents($p), true);
-  if (!is_array($j) || !isset($j['members'])) return null;
+  $raw = file_payload(room_path($c));
+  if ($raw === null) $raw = file_payload(room_path_old($c));
+  if ($raw === null) return null;
+  $j = json_decode($raw, true);
+  if (!is_array($j) || !isset($j['members']) || !is_array($j['members'])) return null;
+  if (!isset($j['keys']) || !is_array($j['keys'])) $j['keys'] = array();
   $now = time();
   foreach ($j['members'] as $id => $m) {
-    if (!isset($m['lastSeen']) || $now - $m['lastSeen'] > TTL_S) unset($j['members'][$id]);
+    if (!is_array($m) || !isset($m['lastSeen']) || $now - (int)$m['lastSeen'] > TTL_S) unset($j['members'][$id]);
+  }
+  foreach ($j['keys'] as $id => $k) {
+    if (!is_array($k) || !isset($k['t']) || $now - (int)$k['t'] > KEY_KEEP_S) unset($j['keys'][$id]);
   }
   return $j;
 }
 function room_save($c, $j) {
-  if (count($j['members']) === 0) { @unlink(room_path($c)); return; }   // leerer Raum -> weg
-  @file_put_contents(room_path($c), json_encode($j), LOCK_EX);
+  global $dir;
+  if (count($j['members']) === 0) { @unlink(room_path($c)); @unlink(room_path_old($c)); return; }   // leerer Raum -> weg
+  $json = json_encode($j);
+  if (!is_string($json)) return;
+  // Temp-Datei endet auf .php (mit exit-Kopf): auch waehrend des Schreibens nicht direkt abrufbar.
+  $tmp = $dir . '/' . $c . '.tmp' . bin2hex(random_bytes(4)) . '.php';
+  if (@file_put_contents($tmp, ROOM_HDR . $json) === false || !@rename($tmp, room_path($c))) { @unlink($tmp); return; }
+  @unlink(room_path_old($c));   // Altformat nach der Umstellung entfernen
 }
-// Raum-Sperre fuer den GESAMTEN Lese-Aendern-Schreiben-Zyklus. Das LOCK_EX in
-// room_save schuetzt nur das Schreiben selbst - zwei gleichzeitige Anfragen lasen
-// denselben Stand und die zweite ueberschrieb die Aenderung der ersten (verlorenes
-// Join/Leave bis zum naechsten Heartbeat). Eigene .lock-Datei statt der Raumdatei,
-// weil room_save/unlink die Raumdatei ersetzt. Ein jout()-exit innerhalb der Sperre
-// ist unkritisch: PHP gibt flock am Skriptende automatisch frei.
+// Raum-Sperre fuer den GESAMTEN Lese-Aendern-Schreiben-Zyklus (sonst ueberschreibt die
+// zweite von zwei gleichzeitigen Anfragen die Aenderung der ersten). Eigene .lock-Datei,
+// weil room_save die Raumdatei per rename ersetzt. Aufrufer pruefen VORHER room_exists
+// (bzw. legen den Raum gerade an) - sonst entstuende fuer jeden beliebigen Code eine
+// Sperrdatei. touch: das Aufraeumen erkennt so frisch benutzte Sperren.
+// Ein jout()-exit innerhalb der Sperre ist unkritisch: PHP gibt flock am Skriptende frei.
 function room_lock($c) {
-  $h = @fopen(room_path($c) . '.lock', 'c');
-  if ($h) @flock($h, LOCK_EX);
+  global $dir;
+  $f = $dir . '/' . $c . '.json.lock';
+  $h = @fopen($f, 'c');
+  if ($h) { @flock($h, LOCK_EX); @touch($f); }
   return $h;
 }
 function room_unlock($h) { if ($h) { @flock($h, LOCK_UN); @fclose($h); } }
+// Gespeicherter Hash des Mitgliedsschluessels einer id: am Eintrag oder - nach
+// Ablauf/Austritt - im Merkzettel "keys" (sonst koennte jemand eine bekannte id
+// nach 45 s Funkstille mit eigenem Schluessel neu belegen). null = keiner bekannt.
+function known_mkh($j, $id) {
+  if (isset($j['members'][$id]) && is_array($j['members'][$id]) && isset($j['members'][$id]['mkh']) && is_string($j['members'][$id]['mkh'])) return $j['members'][$id]['mkh'];
+  if (isset($j['keys'][$id]) && is_array($j['keys'][$id]) && isset($j['keys'][$id]['h']) && is_string($j['keys'][$id]['h'])) return $j['keys'][$id]['h'];
+  return null;
+}
+// mk aus dem JSON-Body: fehlt -> null (alter Client); vorhanden, aber nicht 32 Hex -> bad-key.
+function body_mk($b) {
+  if (!is_array($b) || !array_key_exists('mk', $b) || $b['mk'] === null) return null;
+  if (!is_string($b['mk']) || !preg_match('/^[0-9a-fA-F]{32}$/', $b['mk'])) jout(array('ok' => false, 'error' => 'bad-key'));
+  return strtolower($b['mk']);
+}
+// Oeffentliche Mitgliederliste: NUR diese Felder (Positivliste). Nicht ausgegeben werden
+// vk (Tuersteher-Schluessel), mkh (Hash des Mitgliedsschluessels), ih (Quell-Kennung),
+// goodAddr sowie die Links/IPs selbst - keiner der Clients liest sie aus list/update
+// (Grid: nur "hat einen Link", Player/App: id, name, streaming). Die Mitglieds-id bleibt:
+// Grid und Player adressieren damit whep/cfg/qos, die App erkennt sich selbst daran.
 function members_out($j) {
   $out = array();
-  foreach ($j['members'] as $m) { unset($m['vk']); $out[] = $m; }   // Tuersteher-Schluessel NIE nach aussen geben
-  usort($out, function ($a, $b) { return ($a['joinedAt'] ?? 0) <=> ($b['joinedAt'] ?? 0); });
+  foreach ($j['members'] as $id => $m) {
+    if ((string)$id === '_' || !is_array($m)) continue;
+    $out[] = array(
+      'id' => (string)(isset($m['id']) ? $m['id'] : $id),
+      'name' => isset($m['name']) ? $m['name'] : '',
+      'streaming' => !isset($m['streaming']) || $m['streaming'] !== false,
+      'hasLink' => !empty($m['linkV4']) || !empty($m['linkV6']),
+      'joinedAt' => isset($m['joinedAt']) ? (int)$m['joinedAt'] : 0,
+      'lastSeen' => isset($m['lastSeen']) ? (int)$m['lastSeen'] : 0,
+    );
+  }
+  usort($out, function ($a, $b) { return $a['joinedAt'] <=> $b['joinedAt']; });
   return $out;
 }
-function read_body() { return file_get_contents('php://input', false, null, 0, 262144); }
+function read_body($max = 262144) { $s = file_get_contents('php://input', false, null, 0, $max); return is_string($s) ? $s : ''; }
 
+// Aufraeumen (bei create und gelegentlich): loescht
+//  - Raeume ohne echtes Mitglied, deren Platzhalter aelter als PLACEHOLDER_S ist,
+//  - Raeume, deren Mitglieder alle laenger als DEAD_ROOM_S stumm sind (Absturz,
+//    Ruhezustand, App-Ende ohne leave) - die Dateien enthalten IP-Adressen,
+//  - alles, was seit 24 h unberuehrt ist, verwaiste Sperr-/Temp-Dateien und alte Zaehler.
+// Rueckgabe: array(aktive Raeume, verbleibende Raumdateien).
+function room_state($f) {
+  $now = time();
+  $raw = file_payload($f);
+  $j = is_string($raw) ? json_decode($raw, true) : null;
+  if (!is_array($j) || !isset($j['members']) || !is_array($j['members'])) {
+    $mt = @filemtime($f);
+    return array('alive' => false, 'dead' => $mt !== false && $now - $mt > 60);   // kaputt: erst nach 60 s verwerfen
+  }
+  $real = 0; $ph = false; $newest = 0;
+  foreach ($j['members'] as $id => $m) {
+    if (!is_array($m)) continue;
+    $ls = isset($m['lastSeen']) ? (int)$m['lastSeen'] : 0;
+    if ((string)$id === '_') { if ($now - $ls <= PLACEHOLDER_S) $ph = true; continue; }
+    if ($ls > $newest) $newest = $ls;
+    if ($now - $ls <= TTL_S) $real++;
+  }
+  $alive = $real > 0 || $ph;
+  $dead = !$alive && ($newest === 0 || $now - $newest > DEAD_ROOM_S);
+  $mt = @filemtime($f);
+  if ($mt !== false && $now - $mt > 86400) $dead = true;
+  return array('alive' => $alive, 'dead' => $dead);
+}
+function rl_cleanup() {
+  global $dir;
+  $now = time();
+  foreach ((array)@glob($dir . '/rl/*') as $f) {
+    if (!is_string($f) || $f === '') continue;
+    $mt = @filemtime($f);
+    if ($mt !== false && $now - $mt > 2 * RL_WINDOW_S) @unlink($f);
+  }
+}
+function housekeeping() {
+  global $dir;
+  $now = time(); $alive = 0; $total = 0;
+  $files = array_merge((array)@glob($dir . '/??????.php'), (array)@glob($dir . '/??????.json'));
+  foreach ($files as $f) {
+    if (!is_string($f) || $f === '') continue;
+    $c = substr(basename($f), 0, 6);
+    if (!code_ok($c)) continue;
+    $st = room_state($f);
+    if ($st['dead']) {
+      // Unter der Raum-Sperre neu pruefen: ein gerade eintreffender Heartbeat darf nicht verloren gehen.
+      $lk = room_lock($c);
+      $st = room_state($f);
+      if ($st['dead']) @unlink($f);
+      room_unlock($lk);
+      if ($st['dead']) continue;
+    }
+    $total++;
+    if ($st['alive']) $alive++;
+  }
+  foreach ((array)@glob($dir . '/??????.json.lock') as $f) {   // verwaiste Sperrdateien (Raum weg, 10 min unbenutzt)
+    if (!is_string($f) || $f === '') continue;
+    $c = substr(basename($f), 0, 6);
+    $mt = @filemtime($f);
+    if (code_ok($c) && !room_exists($c) && $mt !== false && $now - $mt > 600) @unlink($f);
+  }
+  foreach ((array)@glob($dir . '/??????.tmp*.php') as $f) {    // Reste abgebrochener Schreibvorgaenge
+    if (!is_string($f) || $f === '') continue;
+    $mt = @filemtime($f);
+    if ($mt !== false && $now - $mt > 120) @unlink($f);
+  }
+  rl_cleanup();
+  return array($alive, $total);
+}
+
+// Antwort einer Gegenstelle in einen Puffer schreiben, aber hoechstens $max Bytes
+// (mehr -> Abbruch). Begrenzt Speicher und das, was dieses Skript weiterreicht.
+function cap_writer(&$buf, $max) {
+  return function ($ch, $d) use (&$buf, $max) {
+    if (strlen($buf) + strlen($d) > $max) return 0;
+    $buf .= $d;
+    return strlen($d);
+  };
+}
 // HTTP-Request an ein Mitglied (serverseitig; nur Signalisierung, kurze Timeouts).
-function relay($url, $method, $body, $contentType) {
+function relay($url, $method, $body, $contentType, $max = 262144) {
   $ch = curl_init($url);
+  if (!$ch) return null;
+  $buf = ''; $hdr = '';
   curl_setopt_array($ch, array(
     CURLOPT_CUSTOMREQUEST => $method,
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_HEADER => true,
     // 2 s statt 4 s: ein toter Adress-Kandidat (DS-Lite: IPv4 gesetzt, aber von
     // aussen zu) soll den Verbindungsaufbau nicht laenger als noetig aufhalten.
     CURLOPT_CONNECTTIMEOUT => 2,
     CURLOPT_TIMEOUT => 8,
     CURLOPT_FOLLOWLOCATION => false,
+    CURLOPT_PROTOCOLS => CURLPROTO_HTTP,
+    CURLOPT_WRITEFUNCTION => cap_writer($buf, $max),
+    CURLOPT_HEADERFUNCTION => cap_writer($hdr, 16384),
   ));
   if ($body !== null) {
     curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
     curl_setopt($ch, CURLOPT_HTTPHEADER, array('Content-Type: ' . $contentType));
   }
-  $resp = curl_exec($ch);
-  if ($resp === false) { curl_close($ch); return null; }
-  $hlen = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
+  $ok = curl_exec($ch);
   $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
   curl_close($ch);
-  $headers = substr($resp, 0, $hlen);
+  if ($ok === false) return null;
   $loc = null;
-  if (preg_match('/^location:\s*(\S+)/mi', $headers, $mm)) $loc = trim($mm[1]);
-  return array('status' => $status, 'body' => substr($resp, $hlen), 'location' => $loc);
+  if (preg_match('/^location:\s*(\S+)/mi', $hdr, $mm)) $loc = trim($mm[1]);
+  return array('status' => $status, 'body' => $buf, 'location' => $loc);
 }
 // Adress-Kandidaten eines Mitglieds - NUR Adressen aus dem Roster, dieses Skript
 // ist bewusst KEIN offener Proxy. Die zuletzt FUNKTIONIERENDE Adresse (goodAddr,
@@ -124,6 +419,7 @@ function relay($url, $method, $body, $contentType) {
 // Normalfall nie den Connect-Timeout eines toten Kandidaten (DS-Lite-Falle).
 function member_addrs($m) {
   $a = array();
+  if (!is_array($m)) return $a;
   // link_ok auch HIER (zweite Verteidigungslinie): Altbestand in bestehenden
   // Raum-Dateien wurde vor der Einfuehrung der Pruefung ungeprueft gespeichert.
   if (!empty($m['linkV4']) && link_ok($m['linkV4'])) $a[] = rtrim($m['linkV4'], '/');
@@ -134,25 +430,32 @@ function member_addrs($m) {
   }
   return $a;
 }
+// Schluessel eines curl-Handles fuer Zuordnungstabellen: PHP 8 liefert Objekte (CurlHandle),
+// deren (int)-Umwandlung immer 1 ergibt (alle Handles kollidierten) - PHP 7 liefert Ressourcen.
+function hid($ch) { return is_object($ch) ? spl_object_id($ch) : (int)$ch; }
 // Mehrere Adress-Kandidaten PARALLEL anfragen (curl_multi), der erste Erfolg
 // gewinnt - statt sequenziell je Kandidat bis zum Connect-Timeout zu warten.
 // NUR fuer nebenwirkungsfreie Anfragen (cfg = GET) - ein paralleler WHEP-POST
 // wuerde beim Streamer verwaiste Sessions anlegen. $pairs: array([url, base]).
 // Rueckgabe: array(status, body, base) des Gewinners oder null.
-function relay_multi($pairs, $okStatus) {
+function relay_multi($pairs, $okStatus, $max) {
   if (!$pairs) return null;
   $mh = curl_multi_init();
   $map = array();
-  foreach ($pairs as $p) {
+  $bufs = array();
+  foreach ($pairs as $i => $p) {
     $ch = curl_init($p[0]);
+    if (!$ch) continue;
+    $bufs[$i] = '';
     curl_setopt_array($ch, array(
-      CURLOPT_RETURNTRANSFER => true,
       CURLOPT_CONNECTTIMEOUT => 2,
       CURLOPT_TIMEOUT => 6,
       CURLOPT_FOLLOWLOCATION => false,
+      CURLOPT_PROTOCOLS => CURLPROTO_HTTP,
+      CURLOPT_WRITEFUNCTION => cap_writer($bufs[$i], $max),
     ));
     curl_multi_add_handle($mh, $ch);
-    $map[(int)$ch] = array($ch, $p[1]);
+    $map[hid($ch)] = array($ch, $p[1], $i);
   }
   $best = null;
   do {
@@ -160,14 +463,13 @@ function relay_multi($pairs, $okStatus) {
     if ($running) curl_multi_select($mh, 0.2);
     while ($info = curl_multi_info_read($mh)) {
       $ch = $info['handle'];
-      $entry = isset($map[(int)$ch]) ? $map[(int)$ch] : null;
-      $body = curl_multi_getcontent($ch);
+      $entry = isset($map[hid($ch)]) ? $map[hid($ch)] : null;
       $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
       curl_multi_remove_handle($mh, $ch);
       curl_close($ch);
-      unset($map[(int)$ch]);
-      if ($entry && $body !== false && $code === $okStatus) {
-        $best = array('status' => $code, 'body' => $body, 'base' => $entry[1]);
+      unset($map[hid($ch)]);
+      if ($entry && $info['result'] === CURLE_OK && $code === $okStatus) {
+        $best = array('status' => $code, 'body' => $bufs[$entry[2]], 'base' => $entry[1]);
         $running = 0;
         break;
       }
@@ -178,34 +480,27 @@ function relay_multi($pairs, $okStatus) {
   return $best;
 }
 
-$a = isset($_GET['a']) ? $_GET['a'] : '';
-$code = isset($_GET['code']) ? strtoupper(trim($_GET['code'])) : '';
+$a = gstr('a');
+$code = strtoupper(trim(gstr('code')));
+if ($a !== '' && mt_rand(1, 200) === 1) rl_cleanup();   // Zaehler auch ohne create gelegentlich aufraeumen
 
 // ---- API ---------------------------------------------------------------------
 if ($a === 'create') {
-  // Aufraeum-Lauf (nur hier - create ist selten): Raum-Dateien, die laenger als einen
-  // Tag unberuehrt sind, loeschen. Ohne das blieben verlassene Raeume FUER IMMER liegen
-  // (ausgemistet wird sonst nur beim Zugriff auf genau diesen Raum) - und die Dateien
-  // enthalten IP-Adressen, die nicht laenger als noetig gespeichert sein duerfen.
-  foreach ((array)@glob($dir . '/??????.json') as $f) {
-    $mt = @filemtime($f);
-    if ($mt !== false && time() - $mt > 86400) @unlink($f);
-  }
-  foreach ((array)@glob($dir . '/??????.json.lock') as $f) {   // zugehoerige Sperrdateien mit ausmisten
-    $mt = @filemtime($f);
-    if ($mt !== false && time() - $mt > 86400) @unlink($f);
-  }
+  limit_or_die('create', RL_CREATE);
+  // Aufraeum-Lauf + Zaehlung der AKTIVEN Raeume (nicht der Dateien: leere/abgelaufene
+  // Raeume blockierten frueher bis zu 24 h die Anlage fuer alle).
+  list($alive, $total) = housekeeping();
   // Obergrenze gegen Massenanlage: mehr aktive Raeume als das sind kein normaler
   // Betrieb, sondern ein Skript - dann ehrlich ablehnen statt die Platte zu fuellen.
-  if (count((array)@glob($dir . '/??????.json')) >= 300) jout(array('ok' => false, 'error' => 'server-voll'));
+  if ($alive >= MAX_ACTIVE_ROOMS || $total >= MAX_ROOM_FILES) jout(array('ok' => false, 'error' => 'server-voll'));
   // Wunsch-Code: der Client (5-Min-Karenz beim kurzen Stream-Neustart) will seinen
   // zuletzt genutzten Code wiederbekommen. NUR wenn er gerade frei ist -> KEIN
   // dauerhafter Anspruch, keine Reservierung. Ist er belegt/abgelaufen -> Zufallscode.
-  $want = isset($_GET['want']) ? strtoupper(trim($_GET['want'])) : '';
-  if (code_ok($want) && !is_file(room_path($want))) {
+  $want = strtoupper(trim(gstr('want')));
+  if (code_ok($want) && !room_exists($want)) {
     $lk = room_lock($want);
-    if (!is_file(room_path($want))) {   // Recheck UNTER der Sperre (zwei gleichzeitige create mit demselben want)
-      room_save($want, array('code' => $want, 'created' => time(), 'members' => array('_' => array('id' => '_', 'lastSeen' => time(), 'joinedAt' => time()))));
+    if (!room_exists($want)) {   // Recheck UNTER der Sperre (zwei gleichzeitige create mit demselben want)
+      room_save($want, array('code' => $want, 'created' => time(), 'members' => array('_' => array('id' => '_', 'lastSeen' => time(), 'joinedAt' => time())), 'keys' => array()));
       jout(array('ok' => true, 'code' => $want));
     }
     room_unlock($lk);
@@ -213,128 +508,193 @@ if ($a === 'create') {
   for ($i = 0; $i < 50; $i++) {
     $c = '';
     for ($k = 0; $k < 6; $k++) $c .= CODE_CHARS[random_int(0, strlen(CODE_CHARS) - 1)];
-    if (!is_file(room_path($c))) {
+    if (!room_exists($c)) {
       $lk = room_lock($c);
-      if (is_file(room_path($c))) { room_unlock($lk); continue; }   // Recheck unter der Sperre
-      room_save($c, array('code' => $c, 'created' => time(), 'members' => array('_' => array('id' => '_', 'lastSeen' => time(), 'joinedAt' => time()))));
-      // Platzhalter-Mitglied haelt den Raum bis zum ersten echten update am Leben.
+      if (room_exists($c)) { room_unlock($lk); continue; }   // Recheck unter der Sperre
+      // Platzhalter-Mitglied haelt den Raum bis zum ersten echten update am Leben
+      // (hoechstens PLACEHOLDER_S, danach raeumt housekeeping ihn weg).
+      room_save($c, array('code' => $c, 'created' => time(), 'members' => array('_' => array('id' => '_', 'lastSeen' => time(), 'joinedAt' => time())), 'keys' => array()));
       jout(array('ok' => true, 'code' => $c));
     }
   }
   jout(array('ok' => false, 'error' => 'no-code'));
 }
+// Eintrag anlegen/auffrischen (Heartbeat). Mitgliedsschluessel mk (32 Hex, geheim je
+// Installation): beim ersten update MIT mk wird mkh = sha256(mk) gespeichert; danach
+// werden update UND leave fuer diese id nur noch mit passendem mk angenommen
+// (sonst bad-key). Der Hash bleibt nach Ablauf/Austritt KEY_KEEP_S im Raum gemerkt.
+// UEBERGANG: Eintraege ohne mkh (alte Clients, die kein mk senden) bleiben wie bisher
+// ohne Schluessel veraenderbar - und das erste update MIT mk bindet den Eintrag an
+// diesen Schluessel. Sobald alle Clients mk senden, kann der schluessellose Weg entfallen.
 if ($a === 'update') {
+  limit_or_die('update', RL_UPDATE);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $m = json_decode(read_body(), true);
-  if (!is_array($m) || empty($m['id'])) jout(array('ok' => false, 'error' => 'bad-member'));
+  $m = json_decode(read_body(65536), true);
+  if (!is_array($m)) jout(array('ok' => false, 'error' => 'bad-member'));
+  $id = clean_id(isset($m['id']) ? $m['id'] : null);
+  if ($id === '') jout(array('ok' => false, 'error' => 'bad-member'));
+  $mk = body_mk($m);
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  if ($g === 'missing') jout(array('ok' => false, 'error' => 'no-room'));
   $lk = room_lock($code);
   $j = room_load($code);
   if ($j === null) jout(array('ok' => false, 'error' => 'no-room'));
   unset($j['members']['_']);
-  $id = substr(preg_replace('/[^a-zA-Z0-9]/', '', $m['id']), 0, 32);
-  if (!isset($j['members'][$id]) && count($j['members']) >= MAX_MEMBERS) jout(array('ok' => false, 'error' => 'room-full'));
-  $prev = isset($j['members'][$id]) ? $j['members'][$id] : null;
+  $known = known_mkh($j, $id);
+  if ($known !== null && ($mk === null || !hash_equals($known, hash('sha256', $mk)))) jout(array('ok' => false, 'error' => 'bad-key'));
+  $prev = (isset($j['members'][$id]) && is_array($j['members'][$id])) ? $j['members'][$id] : null;
+  $src = src_hash();
+  if (!$prev) {
+    if (count($j['members']) >= MAX_MEMBERS) jout(array('ok' => false, 'error' => 'room-full'));
+    $same = 0;
+    foreach ($j['members'] as $om) if (is_array($om) && isset($om['ih']) && $om['ih'] === $src) $same++;
+    if ($same >= MAX_PER_SOURCE) jout(array('ok' => false, 'error' => 'room-full'));
+  }
+  $mkh = $mk !== null ? hash('sha256', $mk) : null;
+  $vk = (isset($m['vk']) && is_string($m['vk']) && $m['vk'] !== '') ? (string)substr((string)preg_replace('/[^a-zA-Z0-9]/', '', $m['vk']), 0, 64) : '';
   $j['members'][$id] = array(
     'id' => $id,
-    'name' => mb_substr((string)($m['name'] ?? 'Spieler'), 0, 24),
+    'name' => clean_name(isset($m['name']) ? $m['name'] : null, 'Spieler'),
     'linkV4' => isset($m['linkV4']) && link_ok($m['linkV4']) ? (string)$m['linkV4'] : null,
     'linkV6' => isset($m['linkV6']) && link_ok($m['linkV6']) ? (string)$m['linkV6'] : null,
     'streaming' => !isset($m['streaming']) || $m['streaming'] !== false,
-    'joinedAt' => $prev ? $prev['joinedAt'] : time(),
+    'joinedAt' => ($prev && isset($prev['joinedAt'])) ? (int)$prev['joinedAt'] : time(),
     'lastSeen' => time(),
     // gelernten "funktionierenden Weg" ueber Heartbeats hinweg behalten
     // (member_addrs validiert ihn ohnehin gegen die aktuellen Links).
-    'goodAddr' => ($prev && !empty($prev['goodAddr'])) ? $prev['goodAddr'] : null,
+    'goodAddr' => ($prev && !empty($prev['goodAddr']) && is_string($prev['goodAddr'])) ? $prev['goodAddr'] : null,
     // Tuersteher-Schluessel des Streamers: server-seitig behalten, aber NIE oeffentlich
-    // ausgeben (members_out strippt ihn). Der Client sendet ihn bei jedem Heartbeat mit.
-    'vk' => (isset($m['vk']) && $m['vk']) ? substr(preg_replace('/[^a-zA-Z0-9]/', '', (string)$m['vk']), 0, 64) : ($prev['vk'] ?? null),
+    // ausgeben (members_out laesst ihn weg). Der Client sendet ihn bei jedem Heartbeat mit.
+    'vk' => $vk !== '' ? $vk : (($prev && isset($prev['vk'])) ? $prev['vk'] : null),
+    'mkh' => $mkh,   // nie ausgeben
+    'ih' => $src,    // Quell-Kennung (gesalzener Hash, keine IP) fuer MAX_PER_SOURCE
   );
+  if ($mkh !== null) $j['keys'][$id] = array('h' => $mkh, 't' => time());
   room_save($code, $j);
   jout(array('ok' => true, 'members' => members_out($j)));
 }
 if ($a === 'list') {
+  limit_or_die('list', RL_LIST);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $j = room_load($code);
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  $j = $g === 'ok' ? room_load($code) : null;
   if ($j === null) jout(array('ok' => false, 'error' => 'no-room'));
-  $vis = $j; unset($vis['members']['_']);
-  jout(array('ok' => true, 'members' => members_out($vis)));
+  jout(array('ok' => true, 'members' => members_out($j)));
 }
 if ($a === 'leave') {
+  limit_or_die('leave', RL_LEAVE);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $b = json_decode(read_body(), true);
+  $b = json_decode(read_body(65536), true);
+  $id = is_array($b) ? clean_id(isset($b['id']) ? $b['id'] : null) : '';
+  $mk = body_mk($b);
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  if ($g === 'missing' || $id === '') jout(array('ok' => true));
   $lk = room_lock($code);
   $j = room_load($code);
-  if ($j !== null && is_array($b) && !empty($b['id'])) {
-    unset($j['members'][substr(preg_replace('/[^a-zA-Z0-9]/', '', $b['id']), 0, 32)]);
-    room_save($code, $j);
+  if ($j !== null) {
+    $known = known_mkh($j, $id);
+    if ($known !== null && ($mk === null || !hash_equals($known, hash('sha256', $mk)))) jout(array('ok' => false, 'error' => 'bad-key'));
+    if (isset($j['members'][$id])) { unset($j['members'][$id]); room_save($code, $j); }   // Schluessel bleibt in "keys" gemerkt
   }
   jout(array('ok' => true));
 }
 // WHEP-Handshake zum Streamer durchreichen (SDP-Offer hin, SDP-Answer zurueck).
 if ($a === 'whep') {
+  limit_or_die('whep', RL_WHEP);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $mid = isset($_GET['id']) ? $_GET['id'] : '';
-  $j = room_load($code);
-  if ($j === null || !isset($j['members'][$mid])) jout(array('ok' => false, 'error' => 'no-member'));
+  $mid = clean_id(gstr('id'));
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  $j = $g === 'ok' ? room_load($code) : null;
+  if ($j === null || $mid === '' || !isset($j['members'][$mid]) || !is_array($j['members'][$mid])) jout(array('ok' => false, 'error' => 'no-member'));
   $sdp = read_body();
-  if (!$sdp) jout(array('ok' => false, 'error' => 'no-sdp'));
+  if ($sdp === '') jout(array('ok' => false, 'error' => 'no-sdp'));
+  // Individuelle Freigabe: Zuschauer-Name + wiedererkennbare vid mit durchreichen
+  // (der Streamer sieht den Namen im Freigabe-Fenster und laesst pro Person zu).
+  // GENAU diese bereinigten Werte werden signiert (sig2) und uebergeben.
+  $vid = (string)substr((string)preg_replace('/[^a-zA-Z0-9]/', '', gstr('vid')), 0, 32);
+  $nm  = clean_name(gstr('name'), '');
   // Tuersteher-Nachweis: NICHT den Token uebertragen, sondern eine HMAC-Signatur ueber
   // GENAU dieses SDP (+Zeitstempel), mit dem Streamer-Token als Schluessel. Ein Mitlauscher
   // sieht nur die Signatur (nicht umkehrbar, an dieses SDP gebunden, ~60 s gueltig) – nie
   // den Token. Der direkte IP-Zugriff ohne gueltige Signatur wird von K-Toolz abgewiesen.
+  // sig  = HMAC(vk, sdp|ts)          - bisherige Form, fuer aeltere Apps
+  // sig2 = HMAC(vk, sdp|ts|vid|name) - bindet zusaetzlich Zuschauer-Kennung und Namen
   $sig_qs = '';
-  $mvk = isset($j['members'][$mid]['vk']) ? $j['members'][$mid]['vk'] : '';
-  if ($mvk) { $ts = time(); $sig = hash_hmac('sha256', $sdp . '|' . $ts, $mvk); $sig_qs = '?sig=' . $sig . '&ts=' . $ts; }
-  // Individuelle Freigabe: Zuschauer-Name + wiedererkennbare vid mit durchreichen
-  // (der Streamer sieht den Namen im Freigabe-Fenster und laesst pro Person zu).
-  $vid = isset($_GET['vid']) ? preg_replace('/[^a-zA-Z0-9]/', '', $_GET['vid']) : '';
-  $nm  = isset($_GET['name']) ? mb_substr((string)$_GET['name'], 0, 24) : '';
-  if ($vid !== '' || $nm !== '') {
-    $sig_qs .= ($sig_qs === '' ? '?' : '&') . 'vid=' . rawurlencode($vid) . '&name=' . rawurlencode($nm);
+  $mvk = (isset($j['members'][$mid]['vk']) && is_string($j['members'][$mid]['vk'])) ? $j['members'][$mid]['vk'] : '';
+  if ($mvk !== '') {
+    $ts = time();
+    $sig = hash_hmac('sha256', $sdp . '|' . $ts, $mvk);
+    $sig2 = hash_hmac('sha256', $sdp . '|' . $ts . '|' . $vid . '|' . $nm, $mvk);
+    $sig_qs = '?sig=' . $sig . '&ts=' . $ts . '&sig2=' . $sig2 . '&vid=' . rawurlencode($vid) . '&name=' . rawurlencode($nm);
+  } elseif ($vid !== '' || $nm !== '') {
+    $sig_qs = '?vid=' . rawurlencode($vid) . '&name=' . rawurlencode($nm);
   }
   foreach (member_addrs($j['members'][$mid]) as $base) {
     $r = relay($base . '/whep' . $sig_qs, 'POST', $sdp, 'application/sdp');
     if ($r && ($r['status'] === 201 || $r['status'] === 200)) {
-      $session = null;
-      if ($r['location']) $session = preg_match('#^https?://#', $r['location']) ? $r['location'] : $base . $r['location'];
-      jout(array('ok' => true, 'sdp' => $r['body'], 'session' => $session));
+      $lp = whep_loc_path($r['location']);
+      jout(array('ok' => true, 'sdp' => $r['body'], 'session' => $lp !== null ? $base . $lp : null));
     }
     // Tuersteher: K-Toolz hat BEWUSST abgewiesen (401 = kein gueltiger Nachweis,
     // 403 = pending/denied) -> Grund an den Player durchreichen, nicht als
-    // "unreachable" verschleiern.
+    // "unreachable" verschleiern. Nur ein kurzes Schluesselwort, kein beliebiger Text.
     if ($r && ($r['status'] === 401 || $r['status'] === 403)) {
-      jout(array('ok' => false, 'error' => trim((string)$r['body'])));
+      jout(array('ok' => false, 'error' => (string)preg_replace('/[^a-zA-Z0-9_-]/', '', substr(trim((string)$r['body']), 0, 32))));
     }
   }
   jout(array('ok' => false, 'error' => 'unreachable'));
 }
-// WHEP-Session sauber abmelden (DELETE) - nur auf Adressen aus dem Roster.
+// WHEP-Session sauber abmelden (DELETE). Die Session-URL muss EXAKT zu einer
+// Mitgliedsadresse passen: Schema http, Host und Port identisch (kanonisch verglichen),
+// keine Benutzerangaben, kein Query/Fragment, Pfad unter /whep/. Angefragt wird dann
+// die Roster-Adresse + geprueften Pfad - nie die URL aus der Anfrage selbst (frueher
+// liess die Praefixpruefung "http://IP:5000@127.0.0.1:8080/..." oder ":50001" durch).
 if ($a === 'unwhep') {
+  limit_or_die('unwhep', RL_UNWHEP);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $b = json_decode(read_body(), true);
-  $sess = is_array($b) && isset($b['session']) ? (string)$b['session'] : '';
-  $j = room_load($code);
-  $allowed = false;
-  if ($j !== null && $sess) {
-    foreach ($j['members'] as $m) {
-      foreach (member_addrs($m) as $base) if (strpos($sess, $base) === 0) { $allowed = true; break 2; }
+  $b = json_decode(read_body(4096), true);
+  $sess = (is_array($b) && isset($b['session']) && is_string($b['session'])) ? $b['session'] : '';
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  $j = $g === 'ok' ? room_load($code) : null;
+  $target = null;
+  if ($j !== null && $sess !== '' && strlen($sess) <= 300) {
+    $p = @parse_url($sess);
+    if (is_array($p) && !isset($p['query']) && !isset($p['fragment']) && isset($p['path']) && whep_path_ok($p['path'])) {
+      $origin = origin_of($p);
+      if ($origin !== null) {
+        foreach ($j['members'] as $m) {
+          foreach (member_addrs($m) as $base) {
+            if (origin_of(@parse_url($base)) === $origin) { $target = $base . $p['path']; break 2; }
+          }
+        }
+      }
     }
   }
-  if ($allowed) relay($sess, 'DELETE', null, null);
+  if ($target !== null) relay($target, 'DELETE', null, null, 4096);
   jout(array('ok' => true));
 }
 // Empfangsqualitaet einer Grid-Kachel an den jeweiligen Streamer durchreichen
 // (adaptive Bitrate). Wie whep nur an Roster-Adressen - kein offenes Relay.
 // Die HTTPS-Seite darf nicht direkt an http://<streamer> posten (Mixed Content).
+// Nur ein kleines JSON-Objekt wird weitergegeben.
 if ($a === 'qos') {
+  limit_or_die('qos', RL_QOS);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $mid = isset($_GET['id']) ? $_GET['id'] : '';
-  $j = room_load($code);
-  if ($j === null || !isset($j['members'][$mid])) jout(array('ok' => false, 'error' => 'no-member'));
-  $body = read_body();
-  if ($body) {
+  $mid = clean_id(gstr('id'));
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  $j = $g === 'ok' ? room_load($code) : null;
+  if ($j === null || $mid === '' || !isset($j['members'][$mid]) || !is_array($j['members'][$mid])) jout(array('ok' => false, 'error' => 'no-member'));
+  $body = read_body(4096);
+  $bj = $body !== '' ? json_decode($body, true) : null;
+  if (is_array($bj)) {
     foreach (member_addrs($j['members'][$mid]) as $base) {
-      $r = relay($base . '/qos', 'POST', $body, 'application/json');
+      $r = relay($base . '/qos', 'POST', $body, 'application/json', 4096);
       if ($r && ($r['status'] === 204 || $r['status'] === 200)) break;
     }
   }
@@ -344,25 +704,32 @@ if ($a === 'qos') {
 // registrierten Adressen des Mitglieds an (GET /instanz, parallel) und meldet je Weg, ob
 // der Streamer dort antwortet. Die App ersetzt damit ihr bisheriges "Portfreigabe ok" (das
 // nur den Router fragte und hinter Carrier-NAT falsch war) durch eine echte Messung.
-// Kein offener Proxy: nur Adressen aus dem Raum (link_ok-geprueft), fester Pfad, und die
-// Antwort wird nicht durchgereicht - nur die Frage "antwortet DIESES Mitglied dort?".
+// Kein offener Proxy: nur Adressen aus dem Raum (link_ok-geprueft), fester Pfad, Antwort
+// hoechstens 8 KB gelesen und nicht durchgereicht - nur "antwortet DIESES Mitglied dort?".
 if ($a === 'probe') {
+  limit_or_die('probe', RL_PROBE);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $mid = isset($_GET['id']) ? substr(preg_replace('/[^a-zA-Z0-9]/', '', $_GET['id']), 0, 32) : '';
-  $j = room_load($code);
-  if ($j === null || !isset($j['members'][$mid])) jout(array('ok' => false, 'error' => 'no-member'));
+  $mid = clean_id(gstr('id'));
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  $j = $g === 'ok' ? room_load($code) : null;
+  if ($j === null || $mid === '' || !isset($j['members'][$mid]) || !is_array($j['members'][$mid])) jout(array('ok' => false, 'error' => 'no-member'));
   $m = $j['members'][$mid];
   $out = array('ok' => true, 'v4' => null, 'v6' => null);
   $mh = curl_multi_init();
   $map = array();
+  $bufs = array();
   foreach (array('v4' => 'linkV4', 'v6' => 'linkV6') as $k => $lk) {
     if (empty($m[$lk]) || !link_ok($m[$lk])) continue;
     $out[$k] = false;
     $ch = curl_init(rtrim($m[$lk], '/') . '/instanz');
+    if (!$ch) continue;
+    $bufs[$k] = '';
     // 2 s wie relay(): ein toter Weg soll die Antwort (und damit den Hinweis beim Streamer) nicht laenger aufhalten
-    curl_setopt_array($ch, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 2, CURLOPT_TIMEOUT => 4, CURLOPT_FOLLOWLOCATION => false));
+    curl_setopt_array($ch, array(CURLOPT_CONNECTTIMEOUT => 2, CURLOPT_TIMEOUT => 4, CURLOPT_FOLLOWLOCATION => false,
+      CURLOPT_PROTOCOLS => CURLPROTO_HTTP, CURLOPT_WRITEFUNCTION => cap_writer($bufs[$k], 8192)));
     curl_multi_add_handle($mh, $ch);
-    $map[(int)$ch] = array($ch, $k);
+    $map[hid($ch)] = array($ch, $k);
   }
   do {
     $mrc = curl_multi_exec($mh, $running);
@@ -370,8 +737,7 @@ if ($a === 'probe') {
   } while ($running && $mrc === CURLM_OK);
   foreach ($map as $entry) {
     $ch = $entry[0];
-    $body = curl_multi_getcontent($ch);
-    $r = json_decode((string)$body, true);
+    $r = json_decode($bufs[$entry[1]], true);
     // Erreichbar heisst: GENAU dieses Mitglied antwortet dort (id-Abgleich), nicht irgendein Host.
     if (curl_getinfo($ch, CURLINFO_RESPONSE_CODE) === 200 && is_array($r) && isset($r['id']) && $r['id'] === $mid) $out[$entry[1]] = true;
     curl_multi_remove_handle($mh, $ch);
@@ -383,7 +749,7 @@ if ($a === 'probe') {
   if ($good !== null && (empty($m['goodAddr']) || $m['goodAddr'] !== $good)) {
     $lk = room_lock($code);
     $j2 = room_load($code);
-    if ($j2 !== null && isset($j2['members'][$mid])) { $j2['members'][$mid]['goodAddr'] = $good; room_save($code, $j2); }
+    if ($j2 !== null && isset($j2['members'][$mid]) && is_array($j2['members'][$mid])) { $j2['members'][$mid]['goodAddr'] = $good; room_save($code, $j2); }
     room_unlock($lk);
   }
   jout($out);
@@ -392,21 +758,26 @@ if ($a === 'probe') {
 // PARALLEL an alle Adress-Kandidaten (nebenwirkungsfrei, GET) - der Gewinner wird
 // als goodAddr im Raum gemerkt, damit der direkt folgende WHEP-Handshake sofort
 // den funktionierenden Weg nimmt statt am toten Kandidaten zu haengen.
+// Nur fester Pfad /cfg an Roster-Adressen, Antwort hoechstens 64 KB und nur, wenn
+// sie ein JSON-Objekt ist (kein Durchreichen beliebiger Inhalte).
 if ($a === 'cfg') {
+  limit_or_die('cfg', RL_CFG);
   if (!code_ok($code)) jout(array('ok' => false, 'error' => 'bad-code'));
-  $mid = isset($_GET['id']) ? $_GET['id'] : '';
-  $j = room_load($code);
-  if ($j !== null && isset($j['members'][$mid])) {
+  $mid = clean_id(gstr('id'));
+  $g = room_gate($code);
+  if ($g === 'limited') rate_limited();
+  $j = $g === 'ok' ? room_load($code) : null;
+  if ($j !== null && $mid !== '' && isset($j['members'][$mid]) && is_array($j['members'][$mid])) {
     $pairs = array();
     foreach (member_addrs($j['members'][$mid]) as $base) $pairs[] = array($base . '/cfg', $base);
-    $r = relay_multi($pairs, 200);
-    if ($r) {
+    $r = relay_multi($pairs, 200, 65536);
+    if ($r && is_array(json_decode($r['body'], true))) {
       if (empty($j['members'][$mid]['goodAddr']) || $j['members'][$mid]['goodAddr'] !== $r['base']) {
         // Unter der Raum-Sperre FRISCH laden statt den alten $j zurueckzuschreiben -
         // sonst wuerde ein parallel gelaufener Heartbeat/Leave hier ueberschrieben.
         $lk = room_lock($code);
         $j2 = room_load($code);
-        if ($j2 !== null && isset($j2['members'][$mid])) { $j2['members'][$mid]['goodAddr'] = $r['base']; room_save($code, $j2); }
+        if ($j2 !== null && isset($j2['members'][$mid]) && is_array($j2['members'][$mid])) { $j2['members'][$mid]['goodAddr'] = $r['base']; room_save($code, $j2); }
         room_unlock($lk);
       }
       header('Content-Type: application/json'); echo $r['body']; exit;
@@ -417,18 +788,23 @@ if ($a === 'cfg') {
 
 // ---- Einzelstream-Zuschauerlink (?s=<CODE>) ------------------------------------
 // K-Toolz registriert jeden Einzelstream als Ein-Personen-"Schattenraum" und teilt
-// DIESE URL statt der nackten IP (Privatsphaere + iPhone-tauglich + ueberlebt
-// IP-Wechsel). Die Seite entscheidet CLIENTSEITIG (robuster als Server-UA, iPads
-// melden sich als Macintosh): iOS -> Grid ueber HTTPS (Relay-Handshake, laeuft
-// nachweislich auf dem iPhone); alle anderen -> Weiterleitung auf den direkten
-// IP-Player des Streamers (voller Funktionsumfang, Video bleibt P2P).
-$s = isset($_GET['s']) ? strtoupper(trim($_GET['s'])) : '';
+// DIESE URL statt der nackten IP (iPhone-tauglich + ueberlebt IP-Wechsel). Die Seite
+// entscheidet CLIENTSEITIG (robuster als Server-UA, iPads melden sich als Macintosh):
+// iOS -> Grid ueber HTTPS (Relay-Handshake, laeuft nachweislich auf dem iPhone); alle
+// anderen -> Domain-Player (?p=, Signalisierung ueber diesen Server, Video P2P).
+// Privatsphaere, wie es tatsaechlich ist: Die Adresszeile des Zuschauers zeigt keine
+// IP, und diese Seite bettet die Streamer-IP nur noch ein, wenn player.html fehlt
+// (dann ist die direkte IP-Weiterleitung der einzige Weg). Verborgen ist die IP damit
+// aber NICHT: Das Video laeuft direkt per WebRTC, jeder Zuschauer sieht die Adresse
+// des Streamers in den ICE-Kandidaten bzw. in seinen Verbindungsdaten.
+$s = strtoupper(trim(gstr('s')));
 if ($s !== '' && code_ok($s)) {
-  $j = room_load($s);
+  $g = room_gate($s);
+  $j = $g === 'ok' ? room_load($s) : null;
   $t4 = null; $t6 = null; $found = false;
   if ($j !== null) {
     foreach ($j['members'] as $mid => $m) {
-      if ($mid === '_') continue;
+      if ((string)$mid === '_' || !is_array($m)) continue;
       if ((!empty($m['linkV4']) || !empty($m['linkV6'])) && (!isset($m['streaming']) || $m['streaming'] !== false)) {
         $found = true;
         $t4 = !empty($m['linkV4']) ? (string)$m['linkV4'] : null;
@@ -442,6 +818,8 @@ if ($s !== '' && code_ok($s)) {
   if (!$found) {
     // Stream (noch) nicht da: freundliche Offline-Seite, die alle 6 s selbst
     // nachschaut - wer den Link kurz vor dem Streamstart oeffnet, landet automatisch.
+    // (Bei Ratenbegrenzung dieselbe Seite mit 429 - sie verraet nichts ueber den Code.)
+    if ($g === 'limited') http_response_code(429);
     echo '<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="6"><title>K-Toolz Stream</title></head>'
        . '<body style="background:#0b0d12;color:#e8e8ea;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">'
        . '<div style="text-align:center"><div style="font-size:20px;font-weight:600" id="t1">Der Stream ist gerade offline</div>'
@@ -450,11 +828,12 @@ if ($s !== '' && code_ok($s)) {
        . '</body></html>';
     exit;
   }
-  $T4 = json_encode($t4); $T6 = json_encode($t6); $SC = json_encode($s);
   // Desktop-Ziel: der Domain-Player (?p=..., IP bleibt aus der Adresszeile) -
   // nur wenn player.html neben diesem Skript deployt ist; sonst wie frueher
   // die direkte IP-Weiterleitung (Sicherheitsnetz, kein Redirect-Kreis moeglich).
-  $desktopTarget = is_file(__DIR__ . '/player.html') ? '("?p=" + encodeURIComponent(code))' : '(v4 || v6)';
+  $hasPlayer = is_file(__DIR__ . '/player.html');
+  $T4 = json_encode($hasPlayer ? null : $t4); $T6 = json_encode($hasPlayer ? null : $t6); $SC = json_encode($s);
+  $desktopTarget = $hasPlayer ? '("?p=" + encodeURIComponent(code))' : '(v4 || v6)';
   echo '<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>K-Toolz Stream</title></head>'
      . '<body style="background:#0b0d12;color:#e8e8ea;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">'
      . '<div style="text-align:center"><div style="font-size:16px;color:#888" id="msg">Stream wird geöffnet…</div>'
@@ -478,16 +857,18 @@ if ($s !== '' && code_ok($s)) {
 // die App an lokale Zuschauer ausliefert) ueber HTTPS aus und injiziert
 // window.RELAY: Die Signalisierung (cfg/whep/qos/unwhep) laeuft dann ueber diesen
 // Vermittlungsserver, das Video bleibt direkt P2P. Ergebnis: In der Adresszeile
-// des Zuschauers steht nie die IP des Streamers. Die Member-ID ist nur ein
+// des Zuschauers steht nie die IP des Streamers (in den WebRTC-Verbindungsdaten
+// sieht er sie trotzdem, siehe ?s=). Die Member-ID ist nur ein
 // Startwert - der Player loest sie bei jedem Verbindungsaufbau frisch per a=list
 // auf (App-Neustart vergibt eine neue ID).
-$p = isset($_GET['p']) ? strtoupper(trim($_GET['p'])) : '';
+$p = strtoupper(trim(gstr('p')));
 if ($p !== '' && code_ok($p)) {
-  $j = room_load($p);
+  $j = room_gate($p) === 'ok' ? room_load($p) : null;
   $mid = null; $midAny = null;
   if ($j !== null) {
     foreach ($j['members'] as $id => $m) {
-      if ($id === '_') continue;
+      if ((string)$id === '_' || !is_array($m)) continue;
+      $id = (string)$id;
       if ($midAny === null) $midAny = $id;
       if (!isset($m['streaming']) || $m['streaming'] !== false) { $mid = $id; break; }
     }
@@ -851,11 +1232,17 @@ echo <<<'HTMLJS'
   document.addEventListener('touchstart', activity, { passive: true })
   activity()
 
+  // Raum weg (no-room) oder Ratenbegrenzung: 20 s Pause statt 4-s-Takt - eine vergessene
+  // Grid-Seite haemmert sonst endlos auf den Server und verbraucht das Fehlgriff-Kontingent
+  // aller Zuschauer hinter derselben Adresse.
+  var listPauseUntil = 0
   async function pollList() {
+    if (Date.now() < listPauseUntil) return
     try {
       var r = await fetch(API + '&a=list', { cache: 'no-store' })
       var j = await r.json()
       if (j && j.ok) applyRoster(j)
+      else if (j && (j.error === 'no-room' || j.error === 'rate-limit')) listPauseUntil = Date.now() + 20000
     } catch (e) {}
   }
 
@@ -864,7 +1251,8 @@ echo <<<'HTMLJS'
     var seen = new Set()
     members.forEach(function (m) {
       seen.add(m.id)
-      if (!m.linkV4 && !m.linkV6) return
+      // hasLink: der Server gibt die Links (IPs) nicht mehr aus; linkV4/V6 nur fuer aeltere Server
+      if (!m.hasLink && !m.linkV4 && !m.linkV6) return
       var t = tiles.get(m.id)
       var isNew = !t
       if (!t) { t = createTile(m.id); tiles.set(m.id, t) }

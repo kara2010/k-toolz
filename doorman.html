@@ -56,6 +56,7 @@
   let queue = [], de = true
   const $ = (id) => document.getElementById(id)
   function applyLang() {
+    document.documentElement.lang = de ? 'de' : 'en'
     $('title').textContent = de ? 'Zuschauer möchte beitreten' : 'A viewer wants to join'
     $('wants').textContent = de ? 'möchte zuschauen' : 'wants to watch'
     $('ok').textContent = de ? 'Zulassen' : 'Allow'
@@ -67,7 +68,9 @@
   function render() {
     if (!queue.length) { $('wait').style.display = 'none'; $('idle').style.display = 'block'; return }
     $('idle').style.display = 'none'; $('wait').style.display = 'block'
-    const cur = queue[0], nm = cur.name || 'Gast'
+    // Ersatzname in der UI-Sprache; Namen kommen von der Shell bereits dekodiert und
+    // laufen nur ueber textContent (kein HTML, kein erneutes Dekodieren).
+    const cur = queue[0], nm = (!cur.name || cur.name === 'Gast') ? (de ? 'Gast' : 'Guest') : String(cur.name)
     $('name').textContent = nm
     $('avatar').textContent = (nm.trim()[0] || '?').toUpperCase()
     $('more').textContent = queue.length > 1
@@ -82,7 +85,11 @@
   // Nach dem Rendern die ECHTE Kartengroesse melden: die Shell schneidet das Fenster
   // passgenau zu (sonst schwarzer Rahmen drumherum), zentriert es oben und zeigt es
   // erst jetzt an. Doppelt per rAF, damit das Layout (Schriften/Umbruch) steht.
-  ipcRenderer.on('doorman-list', (e, list, isDe) => { queue = Array.isArray(list) ? list : []; de = !!isDe; applyLang(); render() })
+  ipcRenderer.on('doorman-list', (e, list, isDe) => { // Sprache: Feld 'de' (bool) der Shell = echte UI-Sprache; fehlt es (aelterer Stand), bleibt die bisherige.
+    queue = Array.isArray(list) ? list.slice() : []; if (typeof isDe === 'boolean') de = isDe
+    // Nach Ankunft ('at') ordnen statt nach vid: so bleibt die angezeigte Anfrage stehen, wenn eine
+    // neue dazukommt - ein Klick trifft nie versehentlich eine andere Person.
+    queue.sort((x, y) => (Number(x && x.at) || 0) - (Number(y && y.at) || 0)); applyLang(); render() })
   applyLang(); render()
 </script>
 </body>

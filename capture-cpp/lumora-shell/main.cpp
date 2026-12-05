@@ -265,13 +265,19 @@ static json loadSettings() {
     }
     return json::object();   // Erststart: Datei existiert wirklich noch nicht
 }
+// json -> Text OHNE Ausnahme bei ungueltigem UTF-8 (ersetzt durch U+FFFD). nlohmann 3.12 wirft in
+// dump() standardmaessig (error_handler strict) - in einem Worker-Thread ohne try war das ein
+// std::terminate der ganzen App (Pruefbericht 05.12.2026: abgeschnittene Namen, Zuschauer-Texte).
+static std::string jdump(const json& j, int indent = -1) {
+    return j.dump(indent, ' ', false, json::error_handler_t::replace);
+}
 // Lesen-Aendern-Schreiben von app-settings.json serialisieren. Die Schreibstellen liegen in UI- UND
 // Worker-Threads (Streaming, Einrichtung, Komponenten-Update); ohne Sperre konnte ein Thread den
 // Stand des anderen mit seiner aelteren Kopie ueberschreiben (verlorene Aenderung).
 static std::recursive_mutex g_settingsRmwMx;
 template<class F> static json settingsAendern(F&& f) {
     std::lock_guard<std::recursive_mutex> lk(g_settingsRmwMx);
-    json s = loadSettings(); f(s); writeFile(settingsPath(), s.dump(2)); return s;
+    json s = loadSettings(); f(s); writeFile(settingsPath(), jdump(s, 2)); return s;
 }
 // Produkt-Version aus der eigenen VersionInfo (fuer get-version-sync im Shim).
 static std::string shellVersion() {
@@ -429,13 +435,13 @@ static void drainWStrMsgs(HWND h, UINT msg) {
 // damit koennen auch Worker-Threads (launch-Monitor, Netz) direkt pushen.
 static void sendToUi(const std::string& channel, const json& payload) {
     json m = { {"channel", channel}, {"payload", payload} };
-    PostMessageW(g_hwnd, WM_SHELL_REPLY, 0, (LPARAM)new std::wstring(widen(m.dump())));
+    postWStr(g_hwnd, WM_SHELL_REPLY, jdump(m));
 }
 // Push mit MEHREREN Argumenten: Shim ruft dann f(event, a, b, ...). Fuer
 // Electron-kompatible Renderer-Handler wie osd-setup-status (e, msg, done).
 static void sendToUiMulti(const std::string& channel, const json& payloadsArr) {
     json m = { {"channel", channel}, {"payloads", payloadsArr} };
-    PostMessageW(g_hwnd, WM_SHELL_REPLY, 0, (LPARAM)new std::wstring(widen(m.dump())));
+    postWStr(g_hwnd, WM_SHELL_REPLY, jdump(m));
 }
 
 // --- Modul: Datei-/Ordner-Dialoge (IFileOpenDialog, modal wie in Electron) ---
@@ -1107,58 +1113,154 @@ static const int MTX_RTSP_PORT = 8554, MTX_API_PORT = 9997, MTX_ICE_UDP = 8189;
 static const int MTX_RTP_UDP = 8556, MTX_RTCP_UDP = 8557, MTX_TS_UDP = 8558;
 static lusrv::HttpServer g_streamSrv;
 static bool g_streamSrvUp = false;
+// ---- Sperren des Stream-Moduls (Pruefbericht 05.12.2026, "kritisch": g_bcState wurde aus
+// Router-Phase, IP-Waechter, Capture-Lese-Thread, HTTP-Threads und UI ungesperrt gelesen und
+// neu zugewiesen -> undefiniertes Verhalten im JSON-Baum bis zum Absturz).
+// g_bcMx schuetzt g_bcState und die Stream-Globalen (g_bcPinholeIds, g_bcSessionIds,
+// g_bcCopyPending, g_bcV4Mapped, g_capAv1, g_accessKey, g_blockedIps/-Vids, g_playerHtmlCache,
+// g_watchCode, Codec-Bedarf). Regeln:
+//  - unter g_bcMx NUR Speicherzugriffe: kein Netz, kein Prozessstart, kein PostMessage/
+//    SendMessage (auch kein sendToUi/bcPushState), keine Dateizugriffe, kein loadSettings/
+//    settingsAendern (Sperre der Einstellungen wird nie unter g_bcMx genommen);
+//  - g_bcMx und g_groupMx (Gruppen-Modul) werden NIE verschachtelt gehalten;
+//  - Muster: Kopie ziehen -> freigeben -> arbeiten -> kurz sperren und zurueckschreiben.
+// Start/Stopp serialisiert g_bcLifeRMx (ganzer Ablauf, ausserhalb von g_bcMx); g_bcGen zaehlt
+// Stream-Sitzungen, damit Router-Phase, IP-Waechter und Watchdogs einer ALTEN Sitzung nach
+// Stopp/Neustart nichts mehr anfassen.
+static std::recursive_mutex g_bcMx;
+static std::atomic<unsigned> g_bcGen{ 0 };
+static json g_bcState = { {"active", false} };
+#define BC_LOCK std::lock_guard<std::recursive_mutex> bcLk_(g_bcMx)
+static json bcSnapshot() { BC_LOCK; return g_bcState; }
+static bool bcBool(const char* k, bool def) { BC_LOCK; auto it = g_bcState.find(k); return (it != g_bcState.end() && it->is_boolean()) ? it->get<bool>() : def; }
+static int bcInt(const char* k, int def) { BC_LOCK; auto it = g_bcState.find(k); return (it != g_bcState.end() && it->is_number()) ? it->get<int>() : def; }
+static std::string bcStr(const char* k) { BC_LOCK; auto it = g_bcState.find(k); return (it != g_bcState.end() && it->is_string()) ? it->get<std::string>() : std::string(); }
+static void bcSet(const char* k, const json& v) { BC_LOCK; g_bcState[k] = v; }
+static bool bcActive() { return bcBool("active", false); }
+// Schreibt nur, wenn die Sitzung noch dieselbe ist (Router-Phase/IP-Waechter nach Stopp+Start).
+static bool bcSetIfGen(unsigned gen, const json& patch) {
+    BC_LOCK;
+    if (g_bcGen.load() != gen || !g_bcState.value("active", false)) return false;
+    for (auto& [k, v] : patch.items()) g_bcState[k] = v;
+    return true;
+}
+static std::vector<std::string> g_bcPinholeIds;   // IPv6-Pinholes der Sitzung (Teardown beim Stopp), unter g_bcMx
+static bool g_bcV4Mapped = false;                 // IPv4-Portfreigaben stehen (Teardown/Erneuerung), unter g_bcMx
+static ULONGLONG g_bcV4MappedAt = 0;              // Zeitpunkt der letzten (Neu-)Freigabe fuer die Lease-Erneuerung
 static std::string g_playerHtmlCache;
+static std::set<std::string> g_blockedIps;    // kick mit Sperre (bis App-Ende), unter g_bcMx
+static std::set<std::string> g_blockedVids;   // dito ueber die Zuschauer-Kennung - wirkt auch ueber die Vermittlung
+static std::set<std::string> g_grantedIps;    // Quelladressen, die den Tuersteher bestanden haben (fuer /cfg-TURN-Daten)
 static std::mutex g_qosMx;
-struct QosEntry { ULONGLONG t; bool bad; double lossRate; int badStreak; ULONGLONG first; long long pkts; };
+struct QosEntry { ULONGLONG t; bool bad; double lossRate; int badStreak; ULONGLONG first; long long pkts; std::string ip; };
 static std::map<std::string, QosEntry> g_qosMap;   // Zuschauer-QoS fuer die adaptive Bitrate
 
-static void bcLogStream(const std::string& msg) {   // gleiches Log wie die Electron-App
-    wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
-    FILE* f = nullptr; _wfopen_s(&f, (std::wstring(tmp) + L"\\k-toolz-stream.log").c_str(), L"ab");
+// Kurzlebige Prozess-weite Log-Sperre: Rotation (Umbenennen) und Anhaengen duerfen sich nicht kreuzen.
+static std::mutex g_logMx;
+static void bcLogStream(const std::string& msgIn) {   // gleiches Log wie die Electron-App
+    // Zeilenumbrueche aus (teils fremdbestimmten) Texten entfernen - sonst liessen sich ueber
+    // /freeze-log oder Zuschauer-Angaben gefaelschte Logzeilen einschleusen.
+    std::string msg = msgIn;
+    for (auto& ch : msg) if (ch == '\r' || ch == '\n') ch = ' ';
+    if (msg.size() > 2000) msg.resize(2000);
+    wchar_t tmp[MAX_PATH] = {}; DWORD tl = GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+    if (!tl || tl >= MAX_PATH) { tmp[0] = 0; GetTempPathW(MAX_PATH, tmp); size_t l = wcslen(tmp); if (l && tmp[l - 1] == L'\\') tmp[l - 1] = 0; }
+    std::wstring path = std::wstring(tmp) + L"\\k-toolz-stream.log";
+    std::lock_guard<std::mutex> lk(g_logMx);
+    // Rotation ab 5 MB: vorher wuchs das Log unbegrenzt (bis 300 KB je /freeze-log-Anfrage).
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 5u * 1024 * 1024))
+        MoveFileExW(path.c_str(), (path + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+    FILE* f = nullptr; _wfopen_s(&f, path.c_str(), L"ab");
     if (!f) return;
     SYSTEMTIME st; GetLocalTime(&st);
     fprintf(f, "%02d:%02d:%02d  %s\n", st.wHour, st.wMinute, st.wSecond, msg.c_str());
     fclose(f);
 }
+// ---- Text-Helfer fuer fremde Eingaben (Query-Parameter von Zuschauern/Vermittlung) ----
+static std::string utf8Kuerzen(const std::string& s, size_t maxChars) { return lulan::utf8Kuerzen(s, maxChars, true); }
+// Prozent-Dekodierung wie PHP rawurldecode: NUR %XX, '+' bleibt '+' (rawurlencode kodiert das
+// Leerzeichen als %20). Ungueltige %-Folgen bleiben woertlich stehen.
+static std::string urlDecode(const std::string& s) {
+    auto hv = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    std::string o; o.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && hv(s[i + 1]) >= 0 && hv(s[i + 2]) >= 0) { o.push_back((char)(hv(s[i + 1]) * 16 + hv(s[i + 2]))); i += 2; }
+        else o.push_back(s[i]);
+    }
+    return o;
+}
+// Rohwert eines Query-Parameters (exakter Schluessel am Anfang oder nach '&').
+static std::string queryRaw(const std::string& query, const char* key) {
+    std::string pat = std::string(key) + "=";
+    size_t p = 0;
+    while ((p = query.find(pat, p)) != std::string::npos) {
+        if (p == 0 || query[p - 1] == '&') { std::string v = query.substr(p + pat.size()); size_t amp = v.find('&'); return amp == std::string::npos ? v : v.substr(0, amp); }
+        p += pat.size();
+    }
+    return std::string();
+}
+// Zuschauer-Kennung: nur [a-zA-Z0-9], 1..32 (Schnittstelle zur Vermittlung, Signatur v2).
+static bool vidGueltig(const std::string& v) {
+    if (v.empty() || v.size() > 32) return false;
+    for (unsigned char c : v) if (!isalnum(c)) return false;
+    return true;
+}
 // Zuschauer transparent informieren (Freeze-Frame/Bitrate-Toast) - wie bcBroadcastSwitch.
 static void bcBroadcastSwitch(const std::string& kind, int kbit) {
     json d = { {"kind", kind}, {"kbit", kbit} };
-    g_streamSrv.sse.broadcast("data: " + d.dump() + "\n\n");
+    g_streamSrv.sse.broadcast("data: " + jdump(d) + "\n\n");
 }
 // QoS-Bericht eines Players (Logik 1:1 inkl. der Render-Metrik-Lehren: frz/drop
 // zaehlen nur bei echtem Paketverlust; badStreak gegen Einzel-Ruckler).
 static void bcQosReport(const std::string& ip, const json& q) {
     if (!q.is_object()) return;
     if (ip == "::1" || ip.rfind("127.", 0) == 0) return;   // eigene Vorschau
-    long long recv = (std::max)(0ll, q.value("recv", 0ll)), lost = (std::max)(0ll, q.value("lost", 0ll));
-    long long drop = (std::max)(0ll, q.value("drop", 0ll)), frz = (std::max)(0ll, q.value("frz", 0ll));
+    // Ungeschuetzte Route (Pruefbericht: erfundene Verlustmeldungen hielten den Stream dauerhaft auf
+    // Mindestbitrate). Die Meldung traegt keine Sitzungskennung des Relays (player.html schickt eine
+    // Zufalls-id), eine harte Bindung an eine Relay-Session geht daher nur mit Player-Aenderung.
+    // Hier: nur bei tatsaechlich verbundenen Zuschauern, je Kennung hoechstens alle 3 s (Player
+    // meldet alle 5 s), je Quelladresse hoechstens 16 Kennungen (Vermittlung buendelt alle Grid-
+    // Zuschauer unter ihrer Adresse), insgesamt 64; gesperrte Adressen zaehlen nicht.
+    if (bcInt("viewers", 0) <= 0) return;
+    { BC_LOCK; if (g_blockedIps.count(ip)) return; }
+    auto num = [&](const char* k) -> long long { auto it = q.find(k); return (it != q.end() && it->is_number()) ? (std::max)(0ll, it->get<long long>()) : 0ll; };
+    long long recv = num("recv"), lost = num("lost"), drop = num("drop"), frz = num("frz");
     double lossRate = (lost + recv) > 0 ? (double)lost / (double)(lost + recv) : 0.0;
     bool bad = lossRate > 0.02 || ((frz > 0 || drop > 15) && lossRate > 0.005);
-    std::string key = q.contains("id") && q["id"].is_string() ? q["id"].get<std::string>().substr(0, 40) : ip;
+    std::string key;
+    if (q.contains("id") && q["id"].is_string()) for (unsigned char c : q["id"].get<std::string>()) { if (isalnum(c) && key.size() < 40) key.push_back((char)c); }
+    key = ip + "#" + key;   // Kennung je Quelladresse (fremde Adresse kann keine fremde Kennung ueberschreiben)
     std::lock_guard<std::mutex> lk(g_qosMx);
     auto prev = g_qosMap.find(key);
+    ULONGLONG nowT = GetTickCount64();
+    if (prev != g_qosMap.end() && nowT - prev->second.t < 3000) return;   // zu schnell nacheinander
+    if (prev == g_qosMap.end()) {
+        int perIp = 0; for (auto& [k, e] : g_qosMap) if (e.ip == ip) perIp++;
+        if (perIp >= 16 || g_qosMap.size() >= 64) return;
+    }
     int streak = bad ? ((prev != g_qosMap.end() ? prev->second.badStreak : 0) + 1) : 0;
     // first = Beitrittszeit dieses Zuschauers (bleibt ueber Meldungen erhalten): seine ersten
     // Messfenster sind konstruktionsbedingt Muell (Decoder-Anlauf, Puffer-Fuellung, Wi-Fi-
     // Ratenanpassung) und duerfen die Regelung nicht ausloesen. pkts = Fenstergroesse fuer
     // die statistische Untergrenze.
-    ULONGLONG first = prev != g_qosMap.end() ? prev->second.first : GetTickCount64();
-    g_qosMap[key] = { GetTickCount64(), bad, lossRate, streak, first, lost + recv };
+    ULONGLONG first = prev != g_qosMap.end() ? prev->second.first : nowT;
+    g_qosMap[key] = { nowT, bad, lossRate, streak, first, lost + recv, ip };
     if (bad) bcLogStream("qos: " + key + " lost=" + std::to_string(lost) + "/" + std::to_string(lost + recv) + " !");
     // Diagnosezeile JEDER Meldung (alle 5 s je Zuschauer): vorher nur schlechte Fenster und nur der
     // Verlust - Bildrate, verworfene/eingefrorene Frames und Decoder des Zuschauers gingen verloren,
     // Schwankungen ohne Paketverlust waren im Log unsichtbar.
-    auto num = [&](const char* k) -> std::string {
+    auto numS = [&](const char* k) -> std::string {
         if (!q.contains(k) || q[k].is_null()) return "-";
         if (q[k].is_number_float()) { char b[32]; snprintf(b, sizeof(b), "%.1f", q[k].get<double>()); return b; }
         if (q[k].is_number()) return std::to_string(q[k].get<long long>());
         if (q[k].is_boolean()) return q[k].get<bool>() ? "ja" : "nein";
         return "-";
     };
-    std::string dec = q.contains("dec") && q["dec"].is_string() ? q["dec"].get<std::string>().substr(0, 40) : "-";
-    bcLogStream("qos-diag: " + key + " fps=" + num("fps") + " recv=" + std::to_string(recv) + " lost=" + std::to_string(lost)
-        + " drop=" + std::to_string(drop) + " frz=" + std::to_string(frz) + " jit=" + num("jit") + "ms rtt=" + num("rtt")
-        + "ms dec=" + (dec.empty() ? "-" : dec) + " hw=" + num("hw") + " res=" + num("w") + "x" + num("h"));
+    std::string dec = q.contains("dec") && q["dec"].is_string() ? utf8Kuerzen(q["dec"].get<std::string>(), 40) : "-";
+    bcLogStream("qos-diag: " + key + " fps=" + numS("fps") + " recv=" + std::to_string(recv) + " lost=" + std::to_string(lost)
+        + " drop=" + std::to_string(drop) + " frz=" + std::to_string(frz) + " jit=" + numS("jit") + "ms rtt=" + numS("rtt")
+        + "ms dec=" + (dec.empty() ? "-" : dec) + " hw=" + numS("hw") + " res=" + numS("w") + "x" + numS("h"));
 }
 // --- Verbindungstest (STUN-NAT-Erkennung + UPnP-/IPv6-Proben, 1:1 aus main.js) ---
 struct StunResult { std::string ip; int port = 0; };
@@ -1266,7 +1368,14 @@ static json runConnectivityTest() {
     bool cgn = nat.value("cgn", false) || nat.value("priv", false) || bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != ip);
     std::string v6 = luupnp::publicIPv6();
     bool v6Ok = false;
-    if (!v6.empty()) { std::string id = luupnp::addPinhole(v6, MTX_ICE_UDP, "UDP"); if (!id.empty()) { v6Ok = true; luupnp::deletePinhole(id); } }
+    // Laeuft gerade ein Stream, belegt er dieselben Ports: eine Probe-Freigabe mit anschliessendem
+    // Loeschen (DeletePortMapping kennt nur Port+Protokoll) entfernte bis 05.12.2026 die AKTIVEN
+    // Freigaben des Streams. Dann gilt das Ergebnis des laufenden Streams statt einer Probe.
+    bool streamLaeuft = false, streamV4 = false, streamV6 = false;
+    { BC_LOCK;
+      streamLaeuft = g_bcState.value("active", false); streamV4 = g_bcV4Mapped; streamV6 = !g_bcPinholeIds.empty(); }
+    if (streamLaeuft) v6Ok = !v6.empty() && streamV6;
+    else if (!v6.empty()) { std::string id = luupnp::addPinhole(v6, MTX_ICE_UDP, "UDP"); if (!id.empty()) { v6Ok = true; luupnp::deletePinhole(id); } }
     if (cgn) {
         if (v6Ok) steps.push_back({ {"key","ip"},{"state","warn"},{"label","\xC3\x96""ffentliche IPv4"},{"detail","Kein eigenes \xC3\xB6""ffentliches IPv4 (DS-Lite / Carrier-NAT: Router " + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + "). Das ist aber ok \xE2\x80\x93 \xC3\xBC""ber IPv6 (siehe unten) bist du trotzdem direkt erreichbar."} });
         else steps.push_back({ {"key","ip"},{"state","error"},{"label","\xC3\x96""ffentliche IPv4"},{"detail","Dein Anschluss hat keine eigene \xC3\xB6""ffentliche IPv4 (DS-Lite / Carrier-NAT: Router " + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + ") und auch kein nutzbares IPv6. Direktes Streaming ist so nicht m\xC3\xB6glich \xE2\x80\x93 ein Relay-Server w\xC3\xA4re n\xC3\xB6tig, oder beim Provider echtes IPv4 anfragen (oft kostenlos)."} });
@@ -1274,8 +1383,12 @@ static json runConnectivityTest() {
     if (nat.value("symmetric", false))
         steps.push_back({ {"key","nat"},{"state","warn"},{"label","NAT-Typ"},{"detail","Symmetrisches NAT \xE2\x80\x93 manche Zuschauer erreichen dich evtl. nur \xC3\xBC""ber eine feste Portfreigabe oder einen Relay."} });
     else steps.push_back({ {"key","nat"},{"state","ok"},{"label","NAT-Typ"},{"detail","Cone-NAT \xE2\x80\x93 direkte Verbindung m\xC3\xB6glich."} });
-    bool tcpOk = luupnp::mapPort(BROADCAST_PORT, "TCP", "StreamToFriend Verbindungstest"); if (tcpOk) luupnp::unmapPort(BROADCAST_PORT, "TCP");
-    bool udpOk = luupnp::mapPort(MTX_ICE_UDP, "UDP", "StreamToFriend Verbindungstest"); if (udpOk) luupnp::unmapPort(MTX_ICE_UDP, "UDP");
+    bool tcpOk = false, udpOk = false;
+    if (streamLaeuft) tcpOk = udpOk = streamV4;   // Ergebnis des laufenden Streams (s.o.)
+    else {
+        tcpOk = luupnp::mapPort(BROADCAST_PORT, "TCP", "StreamToFriend Verbindungstest", 120); if (tcpOk) luupnp::unmapPort(BROADCAST_PORT, "TCP");
+        udpOk = luupnp::mapPort(MTX_ICE_UDP, "UDP", "StreamToFriend Verbindungstest", 120); if (udpOk) luupnp::unmapPort(MTX_ICE_UDP, "UDP");
+    }
     if (tcpOk && udpOk)
         steps.push_back({ {"key","upnp"},{"state","ok"},{"label","Router-Portfreigabe (UPnP)"},{"detail","StreamToFriend kann die n\xC3\xB6tigen IPv4-Ports beim Streamstart automatisch \xC3\xB6""ffnen."} });
     else {
@@ -1299,7 +1412,6 @@ struct Knock { std::string name; ULONGLONG at = 0, deniedAt = 0; std::string sta
 static std::mutex g_doorMx;
 static std::map<std::string, Knock> g_knocks;              // vid -> Anfrage
 static std::map<std::string, ULONGLONG> g_prevGrants;      // 15-Min-Karenz nach Stream-Neustart
-static std::set<std::string> g_blockedIps;                 // kick mit Sperre (bis App-Ende)
 // HMAC-SHA256 (BCrypt) als Hex - fuer den Vermittlungs-Nachweis ueber (SDP + '|' + ts).
 static std::string hmacSha256Hex(const std::string& key, const std::string& data) {
     BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_HASH_HANDLE h = nullptr;
@@ -1317,12 +1429,23 @@ static std::string hmacSha256Hex(const std::string& key, const std::string& data
     }
     return out;
 }
-static bool bcVerifyDoormanSig(const std::string& body, const std::string& sig, const std::string& ts) {
+// Uhrzeit der Vermittlung: Die Signatur traegt den Zeitstempel des SERVERS (PHP time()). Weicht die
+// PC-Uhr mehr als 60 s ab, scheiterte bis 05.12.2026 jeder Zuschauer ueber die Vermittlung mit
+// "nicht freigegeben". Der Versatz wird aus der Date-Antwortzeile jeder gruppe.php-Antwort gelernt
+// (WinHTTP WINHTTP_QUERY_DATE | WINHTTP_QUERY_FLAG_SYSTEMTIME, s. groupHttp) und hier beruecksichtigt.
+static std::atomic<long long> g_srvTimeOffset{ 0 };   // Serverzeit - PC-Zeit (Sekunden)
+static std::atomic<bool> g_srvTimeKnown{ false };
+// Signatur v2 (Schnittstelle zu gruppe.php): sig2 = HMAC_SHA256_hex(vk, sdp|ts|vid|name), vid und name
+// in DEKODIERTER Form. v1 deckte nur sdp|ts ab - vid/name liessen sich zu einer gueltigen Signatur
+// beliebig austauschen (XSS-Kette ueber die Stammgast-Liste). KEIN Rueckfall auf v1.
+static bool bcVerifyDoormanSig(const std::string& body, const std::string& sig, const std::string& ts,
+                               const std::string& vid, const std::string& name) {
     std::string key = doormanAccessKey();
     if (key.empty() || sig.empty() || ts.empty()) return false;
     long long t = atoll(ts.c_str());
-    if (!t || llabs((long long)time(nullptr) - t) > 60) return false;   // Replay-Schutz
-    std::string expect = hmacSha256Hex(key, body + "|" + ts);
+    long long jetzt = (long long)time(nullptr) + (g_srvTimeKnown ? g_srvTimeOffset.load() : 0);
+    if (!t || llabs(jetzt - t) > 60) return false;   // Replay-Schutz (gegen die Serveruhr)
+    std::string expect = hmacSha256Hex(key, body + "|" + ts + "|" + vid + "|" + name);
     if (expect.size() != sig.size()) return false;
     unsigned char diff = 0;                                             // zeitkonstanter Vergleich
     for (size_t i = 0; i < expect.size(); ++i) diff |= (unsigned char)(expect[i] ^ sig[i]);
@@ -1433,11 +1556,16 @@ static void createDoormanWindow() {
 static void bcSyncDoorman() {   // pending-Anfragen ans Freigabefenster; zeigen OHNE Fokus, leer -> verstecken
     json pend = json::array();
     { std::lock_guard<std::mutex> lk(g_doorMx);
-      for (auto& [vid, k] : g_knocks) if (k.status == "pending") pend.push_back({ {"vid", vid}, {"name", k.name}, {"at", (long long)k.at} }); }
-    bool de = true;   // Sprachwahl wie mainLang (V1: de; language-Setting folgt)
+      // Nach ANKUNFT sortiert (vorher Map-Reihenfolge = nach vid): das Freigabefenster zeigt den ersten
+      // Eintrag - "Zulassen" traf sonst womoeglich nicht den, der zuerst angeklopft hat.
+      std::vector<std::pair<ULONGLONG, std::string>> ord;
+      for (auto& [vid, k] : g_knocks) if (k.status == "pending") ord.push_back({ k.at, vid });
+      std::sort(ord.begin(), ord.end());
+      for (auto& [at, vid] : ord) pend.push_back({ {"vid", vid}, {"name", g_knocks[vid].name}, {"at", (long long)at} }); }
+    bool de = uiLang() == L"de";   // echte UI-Sprache (Setting language bzw. Windows-Anzeigesprache)
     if (g_doorHwnd) {
         json m = { {"channel", "doorman-list"}, {"payloads", json::array({ pend, de })} };
-        PostMessageW(g_doorHwnd, WM_SHELL_DOORMSG, 0, (LPARAM)new std::wstring(widen(m.dump())));
+        postWStr(g_doorHwnd, WM_SHELL_DOORMSG, jdump(m));
         // Groesse deterministisch aus der Anzahl ableiten (Karte ~182px + 8px Rand oben/unten;
         // mehrere Anfragen fuegen die "+N weitere warten"-Zeile hinzu) - kein Round-Trip zur
         // Seite noetig, damit kann die Anzeige nicht mehr haengen bleiben.
@@ -1461,7 +1589,7 @@ static void bcSyncDoorman() {   // pending-Anfragen ans Freigabefenster; zeigen 
     sendToUi("doorman-list", pend);   // Haupt-UI weiter mitinformieren
 }
 static std::string bcApproveGate(const std::string& vid, const std::string& nameRaw) {
-    if (vid.empty()) return "denied";
+    if (!vidGueltig(vid)) return "denied";   // nur [a-zA-Z0-9]{1,32} - landet in Einstellungen und UI-Listen
     json s = loadSettings();
     if (s.value("streamBanned", json::object()).contains(vid)) return "banned";     // dauerhaft gesperrt
     if (s.value("streamRegulars", json::object()).contains(vid)) return "granted";  // Stammgast
@@ -1470,14 +1598,15 @@ static std::string bcApproveGate(const std::string& vid, const std::string& name
     if (it != g_knocks.end() && it->second.status == "granted") return "granted";
     auto pg = g_prevGrants.find(vid);                                   // 15-Min-Karenz
     if (pg != g_prevGrants.end() && GetTickCount64() - pg->second < 15 * 60 * 1000ull) {
-        g_knocks[vid] = { nameRaw.empty() ? "Gast" : nameRaw.substr(0, 24), GetTickCount64(), 0, "granted" };
+        std::string gn = utf8Kuerzen(nameRaw, 24);
+        g_knocks[vid] = { gn.empty() ? "Gast" : gn, GetTickCount64(), 0, "granted" };
         return "granted";
     }
     if (it != g_knocks.end() && it->second.status == "denied") {        // 60s-Ablehnungs-Cooldown
         if (GetTickCount64() - it->second.deniedAt < 60000) return "denied";
         g_knocks.erase(it); it = g_knocks.end();
     }
-    std::string nm = nameRaw.substr(0, 24);
+    std::string nm = utf8Kuerzen(nameRaw, 24);   // Zeichen statt Bytes, ungueltiges UTF-8/Steuerzeichen raus
     size_t a = nm.find_first_not_of(' '); if (a == std::string::npos) nm.clear(); else { size_t b = nm.find_last_not_of(' '); nm = nm.substr(a, b - a + 1); }
     if (nm.empty()) return "pending";                                   // ohne Namen KEIN Popup (nur Link geoeffnet)
     if (it == g_knocks.end()) { g_knocks[vid] = { nm, GetTickCount64(), 0, "pending" }; }
@@ -1486,71 +1615,166 @@ static std::string bcApproveGate(const std::string& vid, const std::string& name
     return "pending";
 }
 
-// Die 8 Routen des Streaming-Servers (CORS/OPTIONS erledigt der Transport).
+// TURN-URL aus den Einstellungen pruefen und normalisieren, BEVOR sie an Relay, YAML oder Player geht.
+// Eine IPv6-Adresse (turn:2001:db8::1) legte im Relay jede neue Zuschauer-Session lahm
+// (rtc::IceServer wirft, HTTP 500), mehrzeilige/gequotete Eingaben brachen das YAML.
+// Rueckgabe "" = TURN aus oder Eingabe unbrauchbar (dann wird gar kein TURN-Server gemeldet).
+static std::string bcTurnUrl(const json& s) {
+    std::string u = s.value("streamTurnUrl", "");
+    if (!s.value("streamTurnEnabled", false)) return "";
+    while (!u.empty() && isspace((unsigned char)u.back())) u.pop_back();
+    while (!u.empty() && isspace((unsigned char)u.front())) u.erase(u.begin());
+    if (u.empty()) return "";
+    std::string scheme = "turn:";
+    if (u.rfind("turns:", 0) == 0) { scheme = "turns:"; u = u.substr(6); }
+    else if (u.rfind("turn:", 0) == 0) u = u.substr(5);
+    std::string query; size_t qm = u.find('?');
+    if (qm != std::string::npos) { query = u.substr(qm); u = u.substr(0, qm); }
+    if (!query.empty() && query != "?transport=udp" && query != "?transport=tcp") return "";
+    for (unsigned char c : u) if (!(isalnum(c) || c == '.' || c == '-' || c == ':' || c == '[' || c == ']' || c == '_')) return "";
+    if (u.empty()) return "";
+    // IPv6-Literal (mit oder ohne Klammern) verwerfen: libdatachannel lehnt turn:[v6]:port grundsaetzlich
+    // ab ("Invalid ICE server port", vom Relay gemessen) - nur DNS-Namen oder IPv4 sind nutzbar.
+    if (u.find('[') != std::string::npos || std::count(u.begin(), u.end(), ':') > 1) return "";
+    return scheme + u + query;
+}
+// Quelladresse aus dem eigenen Netz (RFC 1918, Loopback, IPv6 link-local fe80::/10, ULA fc00::/7)?
+// Ein Zugriff aus dem Internet erreicht 8787 nur ueber die Portfreigabe/das Pinhole und behaelt
+// dabei seine oeffentliche Quelladresse; ein Hairpin-Zugriff aus dem eigenen LAN (zweiter PC ueber
+// die eigene oeffentliche IPv4) kommt mit LAN- bzw. Router-LAN-Adresse an.
+static bool ipAusEigenemNetz(const std::string& ip) {
+    if (ip == "::1" || ip.rfind("127.", 0) == 0) return true;
+    if (ip.find(':') != std::string::npos) {
+        std::string l = ip; for (auto& c : l) c = (char)tolower((unsigned char)c);
+        return l.rfind("fe8", 0) == 0 || l.rfind("fe9", 0) == 0 || l.rfind("fea", 0) == 0 || l.rfind("feb", 0) == 0 || l.rfind("fc", 0) == 0 || l.rfind("fd", 0) == 0;
+    }
+    size_t d = ip.find('.'); if (d == std::string::npos) return false;
+    int o0 = atoi(ip.c_str()), o1 = atoi(ip.c_str() + d + 1);
+    return o0 == 10 || (o0 == 172 && o1 >= 16 && o1 <= 31) || (o0 == 192 && o1 == 168);
+}
+// Herkunftspruefung (Pruefbericht 05.12.2026, "hoch": jede Webseite im Browser des Streamers konnte
+// per fetch('http://127.0.0.1:8787/whep') den Stream abgreifen - Loopback umging Tuersteher und
+// Sperre, CORS '*' gab die Antwort frei).
+//  - Origin-Header vorhanden (Browser-Anfrage): muss exakt der eigene Ursprung http://<Host> sein -
+//    der Player wird same-origin von hier ausgeliefert (LAN-IP, oeffentliche IPv4/IPv6, Hairpin);
+//    Vermittlung und App senden Server-zu-Server bzw. per WinHTTP und haben keinen Origin.
+//  - Quelle Loopback: zusaetzlich Host-Header nur 127.0.0.1/localhost/[::1] (DNS-Rebinding: eine
+//    fremde Domain, die auf 127.0.0.1 zeigt, schickt ihren eigenen Namen als Host).
+static bool bcHerkunftOk(const lusrv::Request& rq, bool loopSrc) {
+    auto hget = [&](const char* k) { auto it = rq.headers.find(k); return it == rq.headers.end() ? std::string() : it->second; };
+    std::string host = hget("host"); for (auto& c : host) c = (char)tolower((unsigned char)c);
+    if (loopSrc) {
+        std::string h = host;
+        std::string port = ":" + std::to_string(BROADCAST_PORT);
+        if (h.size() > port.size() && h.compare(h.size() - port.size(), port.size(), port) == 0) h.resize(h.size() - port.size());
+        if (!(h.empty() || h == "127.0.0.1" || h == "localhost" || h == "[::1]")) return false;
+    }
+    auto it = rq.headers.find("origin");
+    if (it == rq.headers.end()) return true;
+    std::string origin = it->second; for (auto& c : origin) c = (char)tolower((unsigned char)c);
+    return !host.empty() && origin == "http://" + host;
+}
+// Kleine Ratenbegrenzung je Quelladresse (fuer Diagnose-Routen ohne Nachweis).
+static bool bcRateOk(std::map<std::string, ULONGLONG>& m, std::mutex& mx, const std::string& key, ULONGLONG minGapMs) {
+    std::lock_guard<std::mutex> lk(mx);
+    ULONGLONG now = GetTickCount64();
+    if (m.size() > 512) m.clear();
+    auto it = m.find(key);
+    if (it != m.end() && now - it->second < minGapMs) return false;
+    m[key] = now;
+    return true;
+}
+static std::map<std::string, ULONGLONG> g_freezeRate; static std::mutex g_freezeRateMx;
+
+// Die Routen des Streaming-Servers (OPTIONS erledigt der Transport, ohne CORS-Freigabe).
 static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
     lusrv::Response rs;
+    bool loopSrc = rq.clientIp == "::1" || rq.clientIp.rfind("127.", 0) == 0 || rq.clientIp.empty();
+    if (!bcHerkunftOk(rq, loopSrc)) { rs.status = 403; rs.body = "forbidden"; return rs; }
     if (rq.method == "GET" && (rq.path == "/" || rq.path == "/index.html")) {
-        if (g_playerHtmlCache.empty()) g_playerHtmlCache = readFile(g_appDir + L"\\player.html");
-        rs.status = 200; rs.body = g_playerHtmlCache.empty() ? "<!doctype html><meta charset=utf-8>Player nicht gefunden." : g_playerHtmlCache;
+        std::string html;
+        { BC_LOCK; html = g_playerHtmlCache; }
+        if (html.empty()) { html = readFile(g_appDir + L"\\player.html"); if (!html.empty()) { BC_LOCK; g_playerHtmlCache = html; } }
+        rs.status = 200; rs.body = html.empty() ? "<!doctype html><meta charset=utf-8>Player nicht gefunden." : html;
         rs.headers["Content-Type"] = "text/html; charset=utf-8"; rs.headers["Cache-Control"] = "no-store";
         return rs;
     }
     if (rq.method == "GET" && rq.path == "/cfg") {
         json s = loadSettings();
         json ice = json::array({ { {"urls","stun:stun.l.google.com:19302"} }, { {"urls","stun:stun.cloudflare.com:3478"} } });
-        std::string turl = s.value("streamTurnUrl", ""); bool turnOn = s.value("streamTurnEnabled", false) && !turl.empty();
-        if (turnOn) {   // WebRTC verlangt bei turn: IMMER username+credential (Platzhalter bei auth-los)
-            if (turl.rfind("turn:", 0) != 0 && turl.rfind("turns:", 0) != 0) turl = "turn:" + turl;
+        std::string turl = bcTurnUrl(s);
+        // Zugangsdaten des eigenen TURN-Servers bei eingeschaltetem Tuersteher nur an Quellen, die ihn
+        // bestanden haben (bzw. lokal) - vorher bekam sie jeder, der 8787 erreichte.
+        bool turnErlaubt = !turl.empty();
+        if (turnErlaubt && !loopSrc && s.value("streamDoorman", false)) { BC_LOCK; turnErlaubt = g_grantedIps.count(rq.clientIp) > 0; }
+        if (turnErlaubt) {   // WebRTC verlangt bei turn: IMMER username+credential (Platzhalter bei auth-los)
             std::string tu = s.value("streamTurnUser", ""), tp = s.value("streamTurnPass", "");
             ice.push_back({ {"urls", turl}, {"username", tu.empty() ? "k-toolz" : tu}, {"credential", tp.empty() ? "k-toolz" : tp} });
         }
-        json reach = bcReachInfo(); reach["turn"] = turnOn;
+        json reach = bcReachInfo(); reach["turn"] = turnErlaubt;
         json cfg = { {"buffer", (std::max)(0, s.value("streamBufferMs", 120))}, {"iceServers", ice},
-                     {"forceRelay", turnOn && s.value("streamTurnForce", false)},
+                     {"forceRelay", turnErlaubt && s.value("streamTurnForce", false)},
                      // Erreichbarkeit des Streamers (gemessen, s. Router-Phase): der Player erklaert damit einem
                      // Zuschauer ohne IPv6 ehrlich, warum nichts kommt, statt endlos "Verbinde..." zu zeigen.
                      {"reach", reach} };
-        rs.status = 200; rs.body = cfg.dump();
+        rs.status = 200; rs.body = jdump(cfg);
         rs.headers["Content-Type"] = "application/json"; rs.headers["Cache-Control"] = "no-store";
         return rs;
     }
     if (rq.method == "GET" && rq.path == "/instanz") {
+        // Identitaet fuer Hairpin-Check (eigene Router-Phase) und Erreichbarkeits-Probe der Vermittlung.
+        // Den Gruppencode gibt es NUR an Quellen aus dem eigenen Netz (zweiter eigener PC per Hairpin,
+        // Auto-Beitritt) - aus dem Internet war er bis 05.12.2026 ohne jeden Nachweis abrufbar.
         extern std::string instanzId(); extern std::string instanzGroup();
-        json r = { {"ktoolz", true}, {"lumora", true}, {"id", instanzId()}, {"group", instanzGroup().empty() ? json(nullptr) : json(instanzGroup())} };
-        rs.status = 200; rs.body = r.dump();
+        std::string grp = ipAusEigenemNetz(rq.clientIp) ? instanzGroup() : std::string();
+        json r = { {"ktoolz", true}, {"lumora", true}, {"id", instanzId()}, {"group", grp.empty() ? json(nullptr) : json(grp)} };
+        rs.status = 200; rs.body = jdump(r);
         rs.headers["Content-Type"] = "application/json"; rs.headers["Cache-Control"] = "no-store";
         return rs;
     }
     if (rq.path == "/whep" || rq.path.rfind("/whep/", 0) == 0) {
-        bool local = rq.clientIp == "::1" || rq.clientIp.rfind("127.", 0) == 0 || rq.clientIp.empty();
-        if (rq.method == "POST" && g_blockedIps.count(rq.clientIp)) { rs.status = 403; rs.body = "blocked"; return rs; }
-        // Tuersteher (1:1): POST braucht HMAC-Nachweis der Vermittlung (?sig=&ts=) + individuelle Freigabe (?vid=).
-        if (rq.method == "POST" && !local && loadSettings().value("streamDoorman", false)) {
-            auto qget = [&](const char* k) { std::string pat = std::string(k) + "="; size_t p = rq.query.find(pat);
-                if (p != std::string::npos && (p == 0 || rq.query[p - 1] == '&')) { std::string v = rq.query.substr(p + pat.size()); size_t amp = v.find('&'); return amp == std::string::npos ? v : v.substr(0, amp); } return std::string(); };
-            if (!bcVerifyDoormanSig(rq.body, qget("sig"), qget("ts"))) { rs.status = 401; rs.body = "unauthorized"; return rs; }
-            std::string gate = bcApproveGate(qget("vid"), qget("name"));
-            if (gate != "granted") { rs.status = 403; rs.body = gate; return rs; }
+        bool local = loopSrc;   // Herkunft oben geprueft: nur eigene Anfragen (WinHTTP/Selbsttest/eigener Browser same-origin)
+        bool isOffer = rq.method == "POST" && rq.path == "/whep";
+        std::string vid, nameDec;
+        if (isOffer) {
+            { BC_LOCK; if (g_blockedIps.count(rq.clientIp)) { rs.status = 403; rs.body = "blocked"; return rs; } }
+            // vid/name kommen rawurlencoded (gruppe.php) bzw. encodeURIComponent (player.html direkt) -
+            // beides dekodiert rawurldecode-gleich ('+' bleibt '+'). Signatur v2 gilt fuer die DEKODIERTEN Werte.
+            std::string vidRaw = queryRaw(rq.query, "vid");
+            vid = urlDecode(vidRaw);
+            nameDec = urlDecode(queryRaw(rq.query, "name"));
+            if (!vidRaw.empty() && !vidGueltig(vid)) { rs.status = 400; rs.body = "bad-vid"; return rs; }
+            if (!vid.empty()) { BC_LOCK; if (g_blockedVids.count(vid)) { rs.status = 403; rs.body = "blocked"; return rs; } }
         }
-        if (rq.method == "POST" && rq.path == "/whep" && !local) {   // Diagnose: welche Adressfamilien bietet der Zuschauer an?
+        // Tuersteher: POST braucht HMAC-Nachweis der Vermittlung (?sig2=&ts=) + individuelle Freigabe (?vid=).
+        if (isOffer && !local && loadSettings().value("streamDoorman", false)) {
+            if (!bcVerifyDoormanSig(rq.body, queryRaw(rq.query, "sig2"), queryRaw(rq.query, "ts"), vid, nameDec)) { rs.status = 401; rs.body = "unauthorized"; return rs; }
+            std::string gate = bcApproveGate(vid, nameDec);
+            if (gate != "granted") { rs.status = 403; rs.body = gate; return rs; }
+            BC_LOCK; if (g_grantedIps.size() < 256) g_grantedIps.insert(rq.clientIp);
+        }
+        if (isOffer && !local) {   // Diagnose: welche Adressfamilien bietet der Zuschauer an?
             bool hasV4 = false, hasV6 = false;
             std::string sum = bcSdpCandidateSummary(rq.body, hasV4, hasV6);
             json ri = bcReachInfo(); bool onlyV6 = ri.value("v6", false) && !ri.value("v4", false);
             bcLogStream("whep: zuschauer " + rq.clientIp + " (" + bcUaShort(rq.headers.count("user-agent") ? rq.headers.at("user-agent") : "") + ") kandidaten " + sum
-                + ((onlyV6 && !hasV6 && !loadSettings().value("streamTurnEnabled", false)) ? " -> KEIN GEMEINSAMER WEG: Streamer nur per IPv6 erreichbar, Zuschauer ohne IPv6-Kandidat" : ""));
+                + ((onlyV6 && !hasV6 && bcTurnUrl(loadSettings()).empty()) ? " -> KEIN GEMEINSAMER WEG: Streamer nur per IPv6 erreichbar, Zuschauer ohne IPv6-Kandidat" : ""));
         }
-        // Zuschauer-Name aus der Query (fuer "Wer schaut zu"); Auth-Query NICHT durchreichen.
-        std::string reqName;
-        size_t np = rq.query.find("name=");
-        if (np != std::string::npos) { reqName = rq.query.substr(np + 5); size_t amp = reqName.find('&'); if (amp != std::string::npos) reqName = reqName.substr(0, amp); if (reqName.size() > 72) reqName = reqName.substr(0, 72); }
+        // Zuschauer-Name + Kennung fuer "Wer schaut zu" (geprueft/gekuerzt, neu kodiert); Auth-Query NICHT durchreichen.
         std::string rest = rq.path.substr(5);   // '' oder '/<session>'
         std::string target = std::string("/") + MTX_PATH + "/whep" + rest;
-        if (rq.method == "POST" && rest.empty() && !reqName.empty()) target += "?name=" + reqName;
+        if (isOffer) {
+            std::string nm = utf8Kuerzen(nameDec, 24);
+            std::string qs;
+            if (!nm.empty()) qs += "name=" + luart::urlEnc(nm);
+            if (!vid.empty()) qs += std::string(qs.empty() ? "" : "&") + "vid=" + vid;
+            if (!qs.empty()) target += "?" + qs;
+        }
         auto pr = lusrv::proxyLocal(MTX_WHEP_PORT, rq.method, target,
             rq.headers.count("content-type") ? rq.headers.at("content-type") : "",
             rq.headers.count("user-agent") ? rq.headers.at("user-agent") : "", rq.body);
         if (pr.status == 0) { rs.status = 502; rs.body = "mediamtx nicht erreichbar"; return rs; }
-        if (rq.method == "POST" && rest.empty() && pr.status == 201 && !local) {
+        if (isOffer && pr.status == 201 && !local) {
             // Tote Kandidaten (s. g_bcDeadCandidates) aus der Antwort streichen, Rest protokollieren -
             // damit ein Fehlschlag spaeter aus dem Log erklaerbar ist.
             std::string out, list, weg; size_t p = 0;
@@ -1582,12 +1806,20 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
     }
     if (rq.method == "GET" && rq.path == "/switch-events") { rs.status = 200; rs.takeoverSse = true; return rs; }
     if (rq.method == "POST" && rq.path == "/freeze-log") {
-        json d = json::parse(rq.body, nullptr, false);
-        if (d.is_object()) bcLogStream("freeze-client: kind=" + d.value("kind", "") + " reason=" + d.value("reason", "") + " ms=" + std::to_string(d.value("ms", 0)) + " von=" + rq.clientIp);
+        // Diagnose-Kanal des direkt ausgelieferten Players: begrenzt (1 Eintrag je 2 s und Quelle,
+        // gekuerzte Felder ohne Zeilenumbrueche) - vorher bis 300 KB je Anfrage ins Log.
+        if (rq.body.size() <= 4096 && bcRateOk(g_freezeRate, g_freezeRateMx, rq.clientIp, 2000)) {
+            json d = json::parse(rq.body, nullptr, false);
+            if (d.is_object()) {
+                auto sv = [&](const char* k, size_t n) { auto it = d.find(k); return (it != d.end() && it->is_string()) ? utf8Kuerzen(it->get<std::string>(), n) : std::string(); };
+                long long ms = 0; { auto it = d.find("ms"); if (it != d.end() && it->is_number()) ms = it->get<long long>(); }
+                bcLogStream("freeze-client: kind=" + sv("kind", 24) + " reason=" + sv("reason", 80) + " ms=" + std::to_string(ms) + " von=" + rq.clientIp);
+            }
+        }
         rs.status = 204; return rs;
     }
     if (rq.method == "POST" && rq.path == "/qos") {
-        bcQosReport(rq.clientIp, json::parse(rq.body, nullptr, false));
+        if (rq.body.size() <= 8192) bcQosReport(rq.clientIp, json::parse(rq.body, nullptr, false));
         rs.status = 204; return rs;
     }
     rs.status = 404; rs.body = "not found";
@@ -1602,14 +1834,20 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
 #define TIMER_BCAPPLY 104   // debounced: Stream-Settings-Aenderung live anwenden
 // (MTX_*-Portkonstanten stehen beim Streaming-HTTP-Server weiter oben)
 static const int BC_ADAPT_F[] = { 100, 70, 50, 35, 24, 16 };   // Stufen-Faktoren (25 Mbit -> 17,5/12,5/8,8/6,0/4,0)
-static json g_bcState = { {"active", false} };
 // Gemessene Erreichbarkeit des Streamers fuer /cfg und das Zuschauer-Protokoll (Router-Phase setzt sie).
 static json bcReachInfo() {
+    BC_LOCK;
     return { {"known", !g_bcState.value("opening", true)}, {"v4", g_bcState.value("reachV4", false)},
              {"v6", g_bcState.value("reachV6", false)}, {"cgn", g_bcState.value("cgn", false)} };
 }
-struct ChildProc { HANDLE proc = nullptr; HANDLE outRd = nullptr; DWORD pid = 0; bool intentional = false; };
-static ChildProc g_mtx, g_cap;
+// serial: eindeutige Nummer je Start. Watch-Threads arbeiten mit einem EIGENEN Duplikat des
+// Prozess-Handles (DuplicateHandle) und erkennen "ihren" Prozess an serial - vorher schlossen
+// killChild UND der Watch-Thread dasselbe Handle (doppeltes CloseHandle; laut Microsoft-Doku
+// undefiniert, waehrend ein anderer Thread darauf wartet; der frei gewordene Handle-Wert konnte
+// schon der neuen Pipe/dem neuen Prozess gehoeren).
+struct ChildProc { HANDLE proc = nullptr; HANDLE outRd = nullptr; DWORD pid = 0; bool intentional = false; unsigned serial = 0; };
+static ChildProc g_mtx, g_cap;   // unter g_launchMx
+static std::atomic<unsigned> g_childSerial{ 0 };
 // Job-Objekt fuer ALLE Stream-Helfer. Bisher raeumte nur der regulaere Weg auf
 // (killChild beim Stoppen/Beenden) - stuerzte die Shell ab oder wurde sie im
 // Task-Manager abgeschossen, LIEFEN Relay und Capture WEITER: Ports 8558/8889/9997/8189
@@ -1634,14 +1872,14 @@ static void childJobAdd(HANDLE proc) {
     // weiter nur der regulaere Aufraeumweg - das ist der Stand von vorher.
     if (g_childJob && proc) AssignProcessToJobObject(g_childJob, proc);
 }
-static bool g_bcStopping = false;
-static std::string g_bcCapKey; static int g_bcNatKbit = 0; static int g_capFastFails = 0;
+static std::atomic<bool> g_bcStopping{ false };
+static std::string g_bcCapKey; static int g_bcNatKbit = 0; static std::atomic<int> g_capFastFails{ 0 };
 static int g_adaptLevel = 0; static ULONGLONG g_adaptLastChange = 0, g_adaptBadSince = 0, g_adaptGoodSince = 0, g_adaptUpAt = 0, g_adaptUpHold = 0;
-static ULONGLONG g_bcSince = 0; static int g_bcPeakViewers = 0, g_bcSwitches = 0; static std::set<std::string> g_bcSessionIds;
-static std::vector<std::string> g_bcPinholeIds; static bool g_bcV4Mapped = false;   // Router-Phase (Teardown beim Stopp)
-static ULONGLONG g_bcPinholeSetAt = 0;   // fuer die 12h-IPv6-Pinhole-Erneuerung (24h-Lease)
+static ULONGLONG g_bcSince = 0; static int g_bcPeakViewers = 0, g_bcSwitches = 0; static std::set<std::string> g_bcSessionIds;   // unter g_bcMx
+static std::map<std::string, long long> g_viewerSince;   // Relay-Session -> erster Sichtzeitpunkt (ms, Epoche), unter g_bcMx
+static ULONGLONG g_bcPinholeSetAt = 0;   // fuer die 12h-IPv6-Pinhole-Erneuerung (24h-Lease), unter g_bcMx
 // Adressen, die ein Zuschauer von aussen nachweislich NICHT erreichen kann: IPv6-Adressen, fuer die der
-// Router das Pinhole abgelehnt hat (FRITZ!Box: UPnP 606 fuer die SLAAC-Adresse, 31.10.2026), und die
+// Router das Pinhole abgelehnt hat (verbreitetes Verhalten: UPnP 606 fuer die SLAAC-Adresse), und die
 // IPv4 hinter Carrier-NAT. libjuice bietet sie trotzdem als Host-Kandidaten an; der WHEP-Proxy streicht
 // sie aus der Antwort, damit kein Zuschauer Zeit an toten Kandidatenpaaren verliert.
 static std::mutex g_bcDeadMx; static std::set<std::string> g_bcDeadCandidates;
@@ -1651,12 +1889,13 @@ static bool bcIsDead(const std::string& ip) { std::lock_guard<std::mutex> lk(g_b
 // IPv6-Pinholes (Signalisierung 8787/TCP + Medien 8189/UDP) fuer die Hauptadresse (ausgehende Quell-
 // adresse, steht als Zuschauer-Link und Push-Kandidat) UND fuer jede weitere globale IPv6-Adresse der
 // Schnittstelle - libjuice bietet die SLAAC-Adresse als Host-Kandidat an (s. luupnp::globalIPv6All).
-// Rueckgabe: beide Pinholes der Hauptadresse stehen. IDs sammeln sich in g_bcPinholeIds (Teardown).
-static bool bcAddPinholes(const std::string& primary) {
+// Rueckgabe: beide Pinholes der Hauptadresse stehen. Die IDs gehen an den Aufrufer (ids), der sie
+// nur dann in g_bcPinholeIds uebernimmt, wenn seine Stream-Sitzung noch laeuft (bcAdoptPinholes).
+static bool bcAddPinholes(const std::string& primary, std::vector<std::string>& ids) {
     std::vector<std::string> others;
     for (auto& ip : luupnp::globalIPv6All()) if (ip != primary) others.push_back(ip);
     // Erstes Pinhole seriell (waermt die IGDv2-Aufloesung), die weiteren Adressen danach PARALLEL -
-    // die FRITZ!Box braucht je Pinhole rund eine Sekunde, nacheinander summierte sich das.
+    // verbreitete Router brauchen je Pinhole rund eine Sekunde, nacheinander summierte sich das.
     std::string t6 = luupnp::addPinhole(primary, BROADCAST_PORT, "TCP");
     struct Erg { std::string a, b, err; };
     std::vector<Erg> ergs(others.size());
@@ -1667,30 +1906,61 @@ static bool bcAddPinholes(const std::string& primary) {
     });
     std::string u6 = luupnp::addPinhole(primary, MTX_ICE_UDP, "UDP");
     for (auto& t : th) t.join();
-    if (!t6.empty()) g_bcPinholeIds.push_back(t6);
-    if (!u6.empty()) g_bcPinholeIds.push_back(u6);
+    if (!t6.empty()) ids.push_back(t6);
+    if (!u6.empty()) ids.push_back(u6);
     int weitere = 0, fehl = 0;
     for (size_t i = 0; i < others.size(); ++i) {
-        if (!ergs[i].a.empty()) g_bcPinholeIds.push_back(ergs[i].a);
-        if (!ergs[i].b.empty()) g_bcPinholeIds.push_back(ergs[i].b);
+        if (!ergs[i].a.empty()) ids.push_back(ergs[i].a);
+        if (!ergs[i].b.empty()) ids.push_back(ergs[i].b);
         if (!ergs[i].a.empty() && !ergs[i].b.empty()) weitere++; else { fehl++; bcDeadAdd(others[i]); bcLogStream("pinholes: abgelehnt fuer " + others[i] + " (" + ergs[i].err + ")"); }
     }
     bool ok = !t6.empty() && !u6.empty();
     bcLogStream("pinholes: hauptadresse " + std::string(ok ? "ok" : "FEHLT") + ", weitere globale IPv6: " + std::to_string(weitere) + " ok" + (fehl ? ", " + std::to_string(fehl) + " fehlgeschlagen" : ""));
     return ok;
 }
-#define TIMER_IPWATCH 109   // IP-Wechsel-Watcher (5 min): Zwangstrennung/IP-Wechsel nachziehen
-static void bcRegisterWatchLink(); static void bcUnregisterWatchLink();   // (Gruppen-Modul weiter unten)
+// Pinhole-IDs in die Sitzung uebernehmen - oder, wenn die Sitzung inzwischen gestoppt/neu gestartet
+// wurde, sofort wieder loeschen (vorher blieben Freigaben aus einer Router-Phase, die den Stopp
+// ueberlebte, im Router stehen). Netzaufrufe ausserhalb der Sperre.
+static bool bcAdoptPinholes(unsigned gen, const std::vector<std::string>& ids, bool setAt) {
+    bool ok;
+    { BC_LOCK; ok = g_bcGen.load() == gen && g_bcState.value("active", false);
+      if (ok) { g_bcPinholeIds.insert(g_bcPinholeIds.end(), ids.begin(), ids.end()); if (setAt) g_bcPinholeSetAt = GetTickCount64(); } }
+    if (!ok) for (auto& id : ids) luupnp::deletePinhole(id);
+    return ok;
+}
+// IPv4-Portfreigaben (TCP 8787 + UDP 8189) mit Lease setzen und in die Sitzung uebernehmen; wurde
+// waehrend des SOAP-Aufrufs gestoppt, sofort wieder abbauen (Merkzeichen wurde frueher erst
+// danach gesetzt -> beim Stopp blieb die Freigabe stehen).
+static void bcMapV4(unsigned gen, bool& tcpOk, bool& udpOk) {
+    std::thread tudp([&]() { udpOk = luupnp::mapPort(MTX_ICE_UDP, "UDP", "StreamToFriend Medien"); });
+    tcpOk = luupnp::mapPort(BROADCAST_PORT, "TCP", "StreamToFriend");
+    tudp.join();
+    if (!tcpOk && !udpOk) return;
+    bool ok;
+    { BC_LOCK; ok = g_bcGen.load() == gen && g_bcState.value("active", false); if (ok) { g_bcV4Mapped = true; g_bcV4MappedAt = GetTickCount64(); } }
+    if (!ok) { luupnp::unmapPort(BROADCAST_PORT, "TCP"); luupnp::unmapPort(MTX_ICE_UDP, "UDP"); }
+}
+#define TIMER_IPWATCH 109   // IP-Wechsel-Watcher (5 min): Zwangstrennung/IP-Wechsel nachziehen + Lease-Erneuerung
+#define WM_SHELL_STREAMTIMER (WM_APP + 11)   // Worker -> UI-Thread: Stream-/Gruppen-Timer setzen (wParam=Timer-ID, lParam=ms, 0 = aus)
+// SetTimer/KillTimer auf g_hwnd nur im UI-Thread (Doku: das Fenster muss dem aufrufenden Thread
+// gehoeren) - Worker posten den Wunsch, wndProc fuehrt ihn aus.
+static void uiTimer(UINT_PTR id, UINT ms) { if (g_hwnd) PostMessageW(g_hwnd, WM_SHELL_STREAMTIMER, (WPARAM)id, (LPARAM)ms); }
+static void bcRegisterWatchLink(); static void bcUnregisterWatchLink(bool synchron = false);   // (Gruppen-Modul weiter unten)
 static void bcProbeOutside(int& p4, int& p6); static std::string bcShareUrl();   // (ebenfalls Gruppen-Modul)
 static bool bcHasWatchCode(); static void bcRoomSyncSelf();
 static void notifyForwardIssue();   // Tray-Balloon "Portfreigabe noetig" (Definition nach dem Tray)
 static void bcMaybeCopyLink();      // Auto-Copy des Stream-Links nach der Router-Phase (Definition ebd.)
-extern std::string g_bcCopyPending; // "" | "ui" | "hotkey" (Definition bei bcMaybeCopyLink)
+static std::string g_bcCopyPending; // "" | "ui" | "hotkey" - unter g_bcMx (s. bcMaybeCopyLink)
+static void bcSetCopyPending(const std::string& v) { BC_LOCK; g_bcCopyPending = v; }
 static json groupJoinCode(const std::string& code);   // Gruppen-Beitritts-Kern (Definition im Gruppen-Modul)
-extern json g_group;                // aktive Gruppe oder null (Definition im Gruppen-Modul)
-static bool g_bcForwardNotified = false;   // Balloon nur einmal je Stream
+static bool groupIsActive();        // aktive Gruppe? (unter g_groupMx, Gruppen-Modul)
+static std::atomic<bool> g_bcForwardNotified{ false };   // Balloon nur einmal je Stream
 
-static void bcPushState() { sendToUi("broadcast-status", g_bcState); }
+// Zustand an die UI: Kopie unter g_bcMx, Versand ausserhalb. g_bcPushMx (eigene, nie mit anderen
+// Sperren verschachtelte Sperre) haelt nur die Reihenfolge Kopie->Versand zusammen, damit ein
+// aelterer Stand einen neueren nicht ueberholt; PostMessage wartet nie auf den Empfaenger.
+static std::mutex g_bcPushMx;
+static void bcPushState() { std::lock_guard<std::mutex> lk(g_bcPushMx); json st = bcSnapshot(); sendToUi("broadcast-status", st); }
 static std::wstring binDir() { return g_appDir + L"\\bin"; }
 // Mitgelieferte Treiber-Setups (drivers\ im Paket, seit 4.0.0): PawnIO 2.2.0, ViGEmBus 1.22.0. Leer, wenn die Datei
 // fehlt (Entwicklungsbaum ohne Staging) - dann greift der Download von der gepinnten offiziellen Quelle.
@@ -1698,7 +1968,13 @@ static std::wstring bundledSetup(const wchar_t* name) {
     std::wstring p = g_appDir + L"\\drivers\\" + name;
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES ? p : L"";
 }
-static std::wstring tempPath(const wchar_t* name) { wchar_t t[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", t, MAX_PATH); return std::wstring(t) + L"\\" + name; }
+// %TEMP% wie der Capture-Helfer (dessen Steuerdateien liegen dort); fehlt die Variable oder ist sie
+// zu lang, GetTempPathW als Rueckfall statt eines Pfads "\<name>" im Wurzelverzeichnis.
+static std::wstring tempPath(const wchar_t* name) {
+    wchar_t t[MAX_PATH] = {}; DWORD n = GetEnvironmentVariableW(L"TEMP", t, MAX_PATH);
+    if (!n || n >= MAX_PATH) { t[0] = 0; GetTempPathW(MAX_PATH, t); size_t l = wcslen(t); if (l && t[l - 1] == L'\\') t[l - 1] = 0; }
+    return std::wstring(t) + L"\\" + name;
+}
 static void bcWriteBitrateControl(int kbit) { writeFile(tempPath(L"k-toolz-bitrate.txt"), std::to_string((std::max)(500, kbit))); }
 static void bcWriteSourceControl(const json& cfg) {
     writeFile(tempPath(L"k-toolz-source.txt"), (cfg.value("mode", "") == "window" && cfg.value("hwnd", 0) != 0) ? ("hwnd " + std::to_string(cfg.value("hwnd", 0))) : ("monitor " + std::to_string(cfg.value("outputIdx", 0))));
@@ -1727,7 +2003,8 @@ static std::string bcLanIp() {
 static std::string runCaptureOutput(const std::wstring& cmdLine, DWORD timeoutMs) {
     SECURITY_ATTRIBUTES sa{ sizeof(sa) }; sa.bInheritHandle = TRUE;
     HANDLE rd = nullptr, wr = nullptr;
-    CreatePipe(&rd, &wr, &sa, 0); SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return std::string();   // ohne Pipe kein Lesen (vorher ungeprueft: CreateProcess mit NULL-Handles)
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{ sizeof(si) }; si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     si.hStdOutput = wr; si.hStdError = nullptr;
     PROCESS_INFORMATION pi{};
@@ -1775,13 +2052,24 @@ static std::string runCaptureOutput(const std::wstring& cmdLine, DWORD timeoutMs
 // beim naechsten App-/Stream-Start ist die Faehigkeit VOR dem Relay-Start bekannt und der
 // initiale Codec-Push sofort korrekt (keine Luecke, in der die Vorschau eine AV1-Session
 // bekommen koennte, die die Hardware nie bedienen kann).
-static bool g_capAv1 = false;
-static bool g_capAv1Loaded = false;
+static bool g_capAv1 = false;          // unter g_bcMx
+static bool g_capAv1Loaded = false;    // unter g_bcMx
 static void bcPushCodecConfig();
+// Eigene Sperre fuer g_mtx/g_cap (vorher g_launchMx des Spielstart-Moduls mitbenutzt). Unter ihr
+// nur Handle-/Feldzugriffe und TerminateProcess - kein CreateProcess, kein Warten.
+static std::mutex g_childMx;
+static void killChild(ChildProc& cp) {   // Aufrufer haelt g_childMx
+    if (!cp.proc) { cp.serial = 0; return; }
+    cp.intentional = true;
+    TerminateProcess(cp.proc, 0); CloseHandle(cp.proc); cp.proc = nullptr; cp.pid = 0; cp.serial = 0;
+}
+// Kindprozess mit stdout/stderr-Capture starten (in ein LOKALES ChildProc - der Aufrufer uebernimmt
+// es unter g_childMx); Reader-Thread schreibt ins Stream-Log.
 static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* logPrefix) {
     SECURITY_ATTRIBUTES sa{ sizeof(sa) }; sa.bInheritHandle = TRUE;
     HANDLE rd = nullptr, wr = nullptr;
-    CreatePipe(&rd, &wr, &sa, 0); SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { bcLogStream(std::string(logPrefix) + "CreatePipe fehlgeschlagen (" + std::to_string(GetLastError()) + ")"); return false; }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{ sizeof(si) }; si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = nullptr;
     PROCESS_INFORMATION pi{};
@@ -1791,38 +2079,75 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
     }
     CloseHandle(wr); CloseHandle(pi.hThread);
     childJobAdd(pi.hProcess);   // stirbt mit der Shell - auch bei Absturz/Task-Manager (s. childJobEnsure)
-    cp.proc = pi.hProcess; cp.outRd = rd; cp.pid = pi.dwProcessId; cp.intentional = false;
+    cp.proc = pi.hProcess; cp.outRd = rd; cp.pid = pi.dwProcessId; cp.intentional = false; cp.serial = ++g_childSerial;
     std::string pfx = logPrefix;
     std::thread([rd, pfx]() {   // Ausgaben zeilenweise ins Log (wie die on-data-Handler)
-        std::string acc; char buf[2048]; DWORD got = 0;
-        while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got) {
-            acc.append(buf, got);
-            size_t nl;
-            while ((nl = acc.find('\n')) != std::string::npos) {
-                std::string line = acc.substr(0, nl); acc = acc.substr(nl + 1);
-                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-                if (!line.empty()) bcLogStream(pfx + line);
-                // Quelle liefert kein Bild (Fenster minimiert) / wieder da: Hinweis im Stream-Tab (s. index.html sourceIdle)
-                if (pfx == "nat: " && line.rfind("SOURCE: kein Bild", 0) == 0) { g_bcState["sourceIdle"] = true; g_bcState["sourceMinimized"] = line.find("minimiert") != std::string::npos; bcPushState(); }
-                if (pfx == "nat: " && line.rfind("SOURCE: Bild wieder da", 0) == 0) { g_bcState["sourceIdle"] = false; bcPushState(); }
-                // Faehigkeitsmeldung des Capture-Helfers abgreifen (s. g_capAv1 oben).
-                if (pfx == "nat: " && line.rfind("codec=", 0) == 0) {
-                    bool cap = line.find("av1") != std::string::npos;
-                    if (cap != g_capAv1) {
-                        g_capAv1 = cap; bcPushCodecConfig();
-                        settingsAendern([&](json& s) { s["capAv1"] = cap; });   // persistieren (s.o.)
+        try {
+            std::string acc; char buf[2048]; DWORD got = 0;
+            while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got) {
+                acc.append(buf, got);
+                if (acc.size() > 1024 * 1024) acc.clear();   // Zeile ohne Umbruch: nicht unbegrenzt puffern
+                size_t nl;
+                while ((nl = acc.find('\n')) != std::string::npos) {
+                    std::string line = acc.substr(0, nl); acc = acc.substr(nl + 1);
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (!line.empty()) bcLogStream(pfx + line);
+                    // Quelle liefert kein Bild (Fenster minimiert) / wieder da: Hinweis im Stream-Tab (s. index.html sourceIdle)
+                    if (pfx == "nat: " && line.rfind("SOURCE: kein Bild", 0) == 0) {
+                        { BC_LOCK; if (!g_bcState.value("active", false)) continue; g_bcState["sourceIdle"] = true; g_bcState["sourceMinimized"] = line.find("minimiert") != std::string::npos; }
+                        bcPushState();
+                    }
+                    if (pfx == "nat: " && line.rfind("SOURCE: Bild wieder da", 0) == 0) {
+                        { BC_LOCK; if (!g_bcState.value("active", false)) continue; g_bcState["sourceIdle"] = false; }
+                        bcPushState();
+                    }
+                    // Faehigkeitsmeldung des Capture-Helfers abgreifen (s. g_capAv1 oben).
+                    if (pfx == "nat: " && line.rfind("codec=", 0) == 0) {
+                        bool cap = line.find("av1") != std::string::npos, neu = false;
+                        { BC_LOCK; if (cap != g_capAv1) { g_capAv1 = cap; g_capAv1Loaded = true; neu = true; } }
+                        if (neu) {
+                            settingsAendern([&](json& s) { s["capAv1"] = cap; });   // persistieren (s.o.) - ohne g_bcMx
+                            bcPushCodecConfig();
+                        }
                     }
                 }
             }
-        }
+        } catch (...) {}
         CloseHandle(rd);
     }).detach();
     return true;
 }
-static void killChild(ChildProc& cp) {
-    if (!cp.proc) return;
-    cp.intentional = true;
-    TerminateProcess(cp.proc, 0); CloseHandle(cp.proc); cp.proc = nullptr; cp.pid = 0;
+// Eigenes Duplikat des Prozess-Handles fuer einen Watch-Thread (der schliesst NUR dieses).
+static HANDLE dupHandle(HANDLE h) {
+    HANDLE d = nullptr;
+    if (!h || !DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) return nullptr;
+    return d;
+}
+// Bereitschaftsprobe: TCP-connect auf 127.0.0.1:<port> NICHT blockierend mit Zeitlimit (vorher
+// blockierendes connect - bei einem haengenden Port bis zum TCP-Timeout).
+static bool tcpProbe(int port, int timeoutMs) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port); inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    bool ok = false;
+    if (connect(s, (sockaddr*)&a, sizeof(a)) == 0) ok = true;
+    else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set w, e; FD_ZERO(&w); FD_ZERO(&e); FD_SET(s, &w); FD_SET(s, &e);
+        timeval tv{ timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+        if (select(0, nullptr, &w, &e, &tv) > 0 && FD_ISSET(s, &w)) {
+            int err = 0, len = sizeof(err); getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len); ok = err == 0;
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+// Wert fuer das mediamtx-YAML in einfache Anfuehrungszeichen (YAML: ' wird zu ''), ohne Zeilenumbrueche -
+// vorher gingen TURN-Benutzer/-Passwort roh hinein (ein ':' oder '#' oder Zeilenumbruch brach die Datei).
+static std::string yamlQ(std::string v) {
+    std::string o = "'";
+    for (char c : v) { if (c == '\r' || c == '\n') continue; if (c == '\'') o += "''"; else o += c; }
+    return o + "'";
 }
 // mediamtx-Config (nativer Zweig 1:1: UDP/MPEG-TS-Ingest + alwaysAvailable-Ueberbrueckung).
 static std::wstring bcWriteMtxConfig(const std::vector<std::string>& hosts) {
@@ -1840,16 +2165,15 @@ static std::wstring bcWriteMtxConfig(const std::vector<std::string>& hosts) {
     y += "writeQueueSize: 2048\n";
     if (!hosts.empty()) {   // IPv6 MUSS gequotet werden
         y += "webrtcAdditionalHosts: [";
-        for (size_t i = 0; i < hosts.size(); ++i) y += std::string(i ? ", " : "") + "'" + hosts[i] + "'";
+        for (size_t i = 0; i < hosts.size(); ++i) y += std::string(i ? ", " : "") + yamlQ(hosts[i]);
         y += "]\n";
     }
     y += "webrtcHandshakeTimeout: 10s\n";
-    std::string turl = s.value("streamTurnUrl", "");
-    if (s.value("streamTurnEnabled", false) && !turl.empty()) {
-        if (turl.rfind("turn:", 0) != 0 && turl.rfind("turns:", 0) != 0) turl = "turn:" + turl;
-        y += "webrtcICEServers2:\n  - url: " + turl + "\n";
-        if (!s.value("streamTurnUser", "").empty()) y += "    username: " + s.value("streamTurnUser", "") + "\n";
-        if (!s.value("streamTurnPass", "").empty()) y += "    password: " + s.value("streamTurnPass", "") + "\n";
+    std::string turl = bcTurnUrl(s);
+    if (!turl.empty()) {
+        y += "webrtcICEServers2:\n  - url: " + yamlQ(turl) + "\n";
+        if (!s.value("streamTurnUser", "").empty()) y += "    username: " + yamlQ(s.value("streamTurnUser", "")) + "\n";
+        if (!s.value("streamTurnPass", "").empty()) y += "    password: " + yamlQ(s.value("streamTurnPass", "")) + "\n";
     }
     y += "paths:\n  "; y += MTX_PATH; y += ":\n";
     y += "    source: udp+mpegts://127.0.0.1:" + std::to_string(MTX_TS_UDP) + "\n";   // nativer Helfer publisht per UDP/MPEG-TS
@@ -1864,6 +2188,9 @@ static bool bcNativeRelay() {
     if (loadSettings().value("useLegacyRelay", false)) return false;
     return GetFileAttributesW((binDir() + L"\\k-toolz-relay.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
+// Kontroll-API des Relays (127.0.0.1:9997): Anfragen mit Content-Type application/json (der Relay
+// verlangt ihn kuenftig - schuetzt die API vor formularartigen Fremdanfragen ohne Preflight).
+static const wchar_t* RELAY_API_HDR = L"Content-Type: application/json\r\n";
 // ICE-Konfiguration (oeffentliche Hosts + TURN) an den nativen Relay pushen - ersetzt den
 // mediamtx-YAML-Hot-Reload. Wirkt nur auf NEUE Zuschauer-Sessions, bestehende bleiben verbunden.
 static void bcPushIceConfig(const std::vector<std::string>& hosts) {
@@ -1872,30 +2199,36 @@ static void bcPushIceConfig(const std::vector<std::string>& hosts) {
     for (auto& h : hosts) ah.push_back(h);
     body["additionalHosts"] = ah;
     json servers = json::array();
-    std::string turl = s.value("streamTurnUrl", "");
-    if (s.value("streamTurnEnabled", false) && !turl.empty()) {
-        if (turl.rfind("turn:", 0) != 0 && turl.rfind("turns:", 0) != 0) turl = "turn:" + turl;
-        servers.push_back({ {"url", turl}, {"user", s.value("streamTurnUser", "")}, {"pass", s.value("streamTurnPass", "")} });
-    }
+    std::string turl = bcTurnUrl(s);
+    if (!turl.empty()) servers.push_back({ {"url", turl}, {"user", s.value("streamTurnUser", "")}, {"pass", s.value("streamTurnPass", "")} });
+    else if (s.value("streamTurnEnabled", false) && !s.value("streamTurnUrl", "").empty()) bcLogStream("ice-push: TURN-Adresse ungueltig -> ohne TURN");
     body["iceServers"] = servers;
-    auto r = luart::httpPost("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/config/ice", body.dump(), 2000);
+    auto r = luart::httpPost("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/config/ice", jdump(body), 2000);   // httpPost setzt application/json
     std::string hl; for (auto& h : hosts) hl += (hl.empty() ? "" : " ") + h;   // bis 4.0.1 verschluckt: ob der Relay die Adressen je bekam, war nicht nachvollziehbar
     bcLogStream("ice-push -> [" + hl + "]" + (servers.empty() ? "" : " +TURN") + " (http " + std::to_string(r.status) + ")");
+    // 400 = einzelne Eintraege verworfen (Relay: {error, rejected:[...]}), die gueltigen sind trotzdem
+    // uebernommen - also kein Totalausfall, sondern ein TURN-Hinweis an den Nutzer.
+    if (r.status == 400) {
+        json e = json::parse(r.body, nullptr, false);
+        std::string rej = (e.is_object() && e.contains("rejected")) ? jdump(e["rejected"]) : r.body.substr(0, 200);
+        bcLogStream("ice-push: vom Relay verworfen: " + rej);
+        sendToUi("stream-error", "Der Relay hat einen ICE/TURN-Eintrag verworfen (TURN: nur DNS-Name oder IPv4) – Stream läuft ohne diesen Eintrag.");
+    }
 }
 // Codec-Modus (auto|av1|h264) an den Relay pushen - bestimmt die Codec-Wahl pro Zuschauer.
 // Effektiv = Settings-Modus BEGRENZT durch die Hardware-Faehigkeit (g_capAv1): kann der
 // Encoder kein AV1, wird dem Relay hart "h264" gemeldet, egal was eingestellt ist - sonst
 // handelt er AV1-Sessions aus, die nie Bild bekommen koennen.
-// Effektiver Codec-Modus = Settings-Modus BEGRENZT durch die (persistierte) Hardware-Faehigkeit.
 static std::string bcEffectiveCodecMode() {
     json st = loadSettings();
-    if (!g_capAv1Loaded) { g_capAv1Loaded = true; g_capAv1 = st.value("capAv1", false); }   // persistierte Faehigkeit (s. g_capAv1)
-    return g_capAv1 ? st.value("streamCodec", "auto") : "h264";
+    bool cap;
+    { BC_LOCK; if (!g_capAv1Loaded) { g_capAv1Loaded = true; g_capAv1 = st.value("capAv1", false); } cap = g_capAv1; }   // persistierte Faehigkeit (s. g_capAv1)
+    return cap ? st.value("streamCodec", "auto") : "h264";
 }
 static void bcPushCodecConfig() {
     std::string mode = bcEffectiveCodecMode();
     auto r = luart::httpPost("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/config/codec",
-                    json({ {"mode", mode} }).dump(), 2000);
+                    jdump(json({ {"mode", mode} })), 2000);
     bcLogStream("codec-push -> " + mode + " (http " + std::to_string(r.status) + ")");
 }
 // Gewuenschte Encoder-Menge an den Capture-Helfer signalisieren (bedarfsgesteuert).
@@ -1908,33 +2241,49 @@ static void bcWriteCodecControl(bool h264, bool av1) {
 // sonst glaubt die Shell noch den Stand des VORIGEN Streams, schreibt nichts Neues und
 // die Steuerdatei (vom Start auf "h264" gesetzt) passt nicht mehr zur Codec-Zuteilung
 // des Relays -> Vorschau bekommt AV1, Capture liefert H.264 -> schwarzes Bild.
+// Unter g_bcMx (g_wantAv1 zusaetzlich atomar, weil die Qualitaetsanzeige ihn liest).
 static bool g_wantH264 = true;
-bool g_wantAv1 = false;   // Forward-Deklaration oben (bcQualityLabel)
+static std::atomic<bool> g_wantAv1{ false };
 static ULONGLONG g_av1GoneAt = 0, g_h264GoneAt = 0;
 static std::string g_lastCodec;
 static void bcResetCodecDemand() {
+    BC_LOCK;
     g_wantH264 = true; g_wantAv1 = false; g_av1GoneAt = 0; g_h264GoneAt = 0;
     g_lastCodec = "h264";           // deckt sich mit dem, was bcStartNative gleich schreibt
 }
-// Relay starten + aktiver Ready-Check (TCP-Probe auf den RTSP-Port, wie das Original).
-static std::wstring g_mtxCfgPath;   // fuer den Crash-Neustart gemerkt
+// Relay starten + aktiver Ready-Check (TCP-Probe auf den API-/RTSP-Port, wie das Original).
+static std::wstring g_mtxCfgPath;   // fuer den Crash-Neustart gemerkt (unter g_mtxStartMx)
+static std::mutex g_mtxStartMx;     // Relay-Starts serialisieren (Stream-Start vs. Absturz-Neustart)
+static std::atomic<int> g_mtxFastFails{ 0 };
+static bool bcStartMtx(const std::wstring& cfgPath, unsigned gen);
+static void bcStopFromWorker(const std::string& grund);
 // Relay-Absturz mitten im Stream (nicht gewollt beendet): neu starten - der native
 // Helfer publisht per UDP/MPEG-TS weiter, mediamtx zieht nach dem Neustart wieder an
 // (wie main.js: mtxProc-exit -> bcStartMtx). Ohne das bleibt der Stream tot.
-static void bcMtxExitWatch(HANDLE proc) {
-    std::thread([proc]() {
-        WaitForSingleObject(proc, INFINITE);
-        bool intentional; { std::lock_guard<std::mutex> lk(g_launchMx); intentional = g_mtx.intentional || g_mtx.proc != proc; }
-        if (intentional || g_bcStopping || !g_bcState.value("active", false)) return;
-        { std::lock_guard<std::mutex> lk(g_launchMx); if (g_mtx.proc == proc) g_mtx.proc = nullptr; }
+// dup = eigenes Handle-Duplikat (dieser Thread schliesst es), serial = welcher Start.
+static void bcMtxExitWatch(HANDLE dup, unsigned serial, unsigned gen, ULONGLONG startedAt) {
+    if (!dup) return;
+    std::thread([dup, serial, gen, startedAt]() {
+        WaitForSingleObject(dup, INFINITE);
+        CloseHandle(dup);
+        bool mine;
+        { std::lock_guard<std::mutex> lk(g_childMx);
+          mine = g_mtx.serial == serial && !g_mtx.intentional;
+          if (mine) { CloseHandle(g_mtx.proc); g_mtx.proc = nullptr; g_mtx.pid = 0; g_mtx.serial = 0; } }   // Original-Handle hier freigeben (vorher Leck je Absturz)
+        // Gewolltes Ende (Stopp, App-Ende, Neustart) zaehlt nie als Fehlschlag.
+        if (!mine || g_bcStopping || g_bcGen.load() != gen || !bcActive()) return;
+        if (GetTickCount64() - startedAt < 15000) g_mtxFastFails++; else g_mtxFastFails = 0;
+        if (g_mtxFastFails >= 5) { bcStopFromWorker("Der Stream-Relay stuerzt wiederholt ab. Stream beendet."); return; }
         bcLogStream("mtx: unerwartet beendet -> Neustart in 800ms");
         Sleep(800);
-        if (!g_bcState.value("active", false) || g_bcStopping) return;
-        extern bool bcStartMtx(const std::wstring&);
-        bcStartMtx(g_mtxCfgPath);
+        if (!bcActive() || g_bcStopping || g_bcGen.load() != gen) return;
+        std::wstring cfg; { std::lock_guard<std::mutex> lk(g_mtxStartMx); cfg = g_mtxCfgPath; }
+        if (!bcStartMtx(cfg, gen)) bcStopFromWorker("Der Stream-Relay startet nicht mehr. Stream beendet.");
     }).detach();
 }
-bool bcStartMtx(const std::wstring& cfgPath) {
+static bool bcStartMtx(const std::wstring& cfgPath, unsigned gen) {
+    std::lock_guard<std::mutex> startLk(g_mtxStartMx);
+    if (g_bcGen.load() != gen) return false;   // Sitzung inzwischen beendet/neu gestartet
     g_mtxCfgPath = cfgPath;
     bool native = bcNativeRelay();
     std::wstring relay = binDir() + (native ? L"\\k-toolz-relay.exe" : L"\\mediamtx.exe");
@@ -1945,16 +2294,17 @@ bool bcStartMtx(const std::wstring& cfgPath) {
     std::string cm = bcEffectiveCodecMode();
     std::wstring cmd = native ? (L"\"" + relay + L"\" --codec " + std::wstring(cm.begin(), cm.end()))
                               : (L"\"" + relay + L"\" \"" + cfgPath + L"\"");
-    if (!spawnChild(g_mtx, cmd, "mtx: ")) return false;
-    bcMtxExitWatch(g_mtx.proc);
+    // Nie einen lebenden Relay ueberschreiben (vorher verwaiste das erste Relay bei Doppelstart).
+    { std::lock_guard<std::mutex> lk(g_childMx); if (g_mtx.proc) { bcLogStream("mtx: alter Relay lief noch -> beendet"); killChild(g_mtx); } }
+    ChildProc cp;
+    if (!spawnChild(cp, cmd, "mtx: ")) return false;
+    HANDLE dup = dupHandle(cp.proc);
+    { std::lock_guard<std::mutex> lk(g_childMx); g_mtx = cp; }
+    bcMtxExitWatch(dup, cp.serial, gen, GetTickCount64());
     // Readiness: nativ = Control-API-Port (lauscht zuletzt), mediamtx = RTSP-Port (wie das Original)
     int readyPort = native ? MTX_API_PORT : MTX_RTSP_PORT;
-    for (int i = 0; i < 14; ++i) {   // ~840 ms Fallback, typisch nach ~150 ms bereit
-        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(readyPort); inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-        bool ok = connect(s, (sockaddr*)&a, sizeof(a)) == 0;
-        closesocket(s);
-        if (ok) {
+    for (int i = 0; i < 14; ++i) {   // ~1,1 s Fallback, typisch nach ~150 ms bereit
+        if (tcpProbe(readyPort, 100)) {
             if (native) {   // initiale ICE-Hosts/TURN pushen (Cache; Router-Phase pusht spaeter frisch)
                 std::vector<std::string> hosts;
                 for (auto& h : loadSettings().value("streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
@@ -1966,7 +2316,8 @@ bool bcStartMtx(const std::wstring& cfgPath) {
         Sleep(60);
     }
     DWORD ec = 0;   // nie bereit geworden: lebt der Prozess ueberhaupt noch? (Port belegt etc.)
-    return g_mtx.proc && GetExitCodeProcess(g_mtx.proc, &ec) && ec == STILL_ACTIVE;
+    std::lock_guard<std::mutex> lk(g_childMx);
+    return g_mtx.proc && g_mtx.serial == cp.serial && GetExitCodeProcess(g_mtx.proc, &ec) && ec == STILL_ACTIVE;
 }
 // Stream-Konfiguration aus den Einstellungen (bcStreamCfg 1:1; native Monitorhoehe via Win32).
 static json bcStreamCfg(const std::string& encoder) {
@@ -1991,36 +2342,63 @@ static json bcStreamCfg(const std::string& encoder) {
     return { {"encoder", encoder}, {"fps", s.value("streamFps", 60)}, {"kbit", kbit}, {"scaleH", scaleH},
              {"mode", mode}, {"outputIdx", outputIdx}, {"hwnd", hwnd} };
 }
-extern bool g_wantAv1;   // Definition weiter unten - fuer die Bitraten-Anzeige
+// Quellen-Schluessel: Fenster ODER Bildschirm-Index. Vorher stand nur das hwnd im Schluessel (0 fuer
+// jeden Monitor) - ein Wechsel zwischen zwei Bildschirmen wurde live nie an den Helfer gemeldet.
+static std::string bcSrcKey(const json& cfg) {
+    return cfg.value("mode", "") == "window" ? "w" + std::to_string(cfg.value("hwnd", 0ll)) : "m" + std::to_string(cfg.value("outputIdx", 0));
+}
+// Teile, die nur ein Neustart des Helfers aendern kann: fps, Skalierung und Encoder (der Encoder-
+// Wechsel wirkte bis 05.12.2026 erst beim naechsten Stream - ohne Hinweis).
+static std::string bcHardKey(const json& cfg) {
+    return std::to_string(cfg.value("fps", 60)) + "|" + std::to_string(cfg.value("scaleH", 0)) + "|" + cfg.value("encoder", "");
+}
 static std::string bcQualityLabel(const json& cfg) {
     std::string h = cfg.value("scaleH", 0) ? std::to_string(cfg.value("scaleH", 0)) + "p" : "nativ";
     std::string enc = cfg.value("encoder", ""); size_t us = enc.find('_'); if (us != std::string::npos) enc = enc.substr(us + 1);
     for (auto& c : enc) c = (char)toupper((unsigned char)c);
-    int mbit = (int)(cfg.value("kbit", 8000) / 1000);
+    // Mbit mit einer Nachkommastelle (17500 kbit -> "17,5", 17000 -> "17,0"; vorher abgeschnitten "17").
+    int kbit = cfg.value("kbit", 8000);
+    int zehntel = (kbit + 50) / 100;
+    std::string mbit = std::to_string(zehntel / 10) + "," + std::to_string(zehntel % 10);
     // Eingestellte Bitrate gilt fuer BEIDE Codecs unveraendert (frueher lief AV1 mit der
     // Haelfte - "50 eingestellt, 25 kommt an" war fuer niemanden nachvollziehbar).
     return h + " \xC2\xB7 " + std::to_string(cfg.value("fps", 60)) + " fps \xC2\xB7 "
-         + std::to_string(mbit) + " Mbit" + (g_wantAv1 ? " AV1" : "") + " \xC2\xB7 " + enc;
+         + mbit + " Mbit" + (g_wantAv1 ? " AV1" : "") + " \xC2\xB7 " + enc;
 }
 // Nativen Capture-Helfer starten (Args + Steuerdateien + Exit-Watch mit Auto-Neustart).
-static void bcStartNative(const json& cfg);
-static void bcNativeExitWatch(HANDLE proc, ULONGLONG startedAt) {
-    std::thread([proc, startedAt]() {
-        WaitForSingleObject(proc, INFINITE);
-        DWORD code = 0; GetExitCodeProcess(proc, &code);
-        bool intentional; { std::lock_guard<std::mutex> lk(g_launchMx); intentional = g_cap.intentional || g_cap.proc != proc; }
-        CloseHandle(proc);
-        if (intentional || g_bcStopping || !g_bcState.value("active", false)) return;
-        { std::lock_guard<std::mutex> lk(g_launchMx); if (g_cap.proc == proc) g_cap.proc = nullptr; }
-        if (GetTickCount64() - startedAt < 4000) g_capFastFails++; else g_capFastFails = 0;
-        int delay = g_capFastFails > 3 ? 4000 : 500;
+static std::mutex g_capStartMx;   // Capture-Starts serialisieren (Einstellungs-Neustart vs. Watchdog)
+static bool bcStartNative(const json& cfg, unsigned gen);
+// Absturz-Neustart mit Obergrenze: 5 schnelle Fehlschlaege (Lauf < 15 s) hintereinander -> Meldung
+// an die UI und Stream beenden, statt endlos neu zu starten (vorher ohne Grenze und ohne Meldung;
+// der Capture-Helfer beendet sich bei Device-Lost/Encoder-Ausfall kuenftig selbst mit Code != 0).
+// Ein gewolltes Ende (killChild setzt intentional/serial VOR TerminateProcess) zaehlt nie.
+static void bcNativeExitWatch(HANDLE dup, unsigned serial, ULONGLONG startedAt, unsigned gen) {
+    if (!dup) return;
+    std::thread([dup, serial, startedAt, gen]() {
+        WaitForSingleObject(dup, INFINITE);
+        DWORD code = 0; GetExitCodeProcess(dup, &code);
+        CloseHandle(dup);   // NUR das eigene Duplikat - g_cap.proc gehoert g_cap
+        bool mine;
+        { std::lock_guard<std::mutex> lk(g_childMx);
+          mine = g_cap.serial == serial && !g_cap.intentional;
+          if (mine) { CloseHandle(g_cap.proc); g_cap.proc = nullptr; g_cap.pid = 0; g_cap.serial = 0; } }
+        if (!mine || g_bcStopping || g_bcGen.load() != gen || !bcActive()) return;
+        if (GetTickCount64() - startedAt < 15000) g_capFastFails++; else g_capFastFails = 0;
+        if (g_capFastFails >= 5) {
+            bcLogStream("nat beendet (" + std::to_string(code) + ") - 5 schnelle Fehlschlaege -> kein weiterer Neustart");
+            bcStopFromWorker("Die Bildaufnahme bricht wiederholt ab (Grafiktreiber/Encoder). Stream beendet.");
+            return;
+        }
+        int delay = g_capFastFails >= 3 ? 4000 : 500;
         bcLogStream("nat beendet (" + std::to_string(code) + ") -> Neustart in " + std::to_string(delay) + "ms");
         Sleep(delay);
-        if (g_bcState.value("active", false) && !g_bcStopping)
-            bcStartNative(bcStreamCfg(g_bcState.value("encoder", "")));
+        if (bcActive() && !g_bcStopping && g_bcGen.load() == gen)
+            if (!bcStartNative(bcStreamCfg(bcStr("encoder")), gen)) bcStopFromWorker("Die Bildaufnahme startet nicht mehr. Stream beendet.");
     }).detach();
 }
-static void bcStartNative(const json& cfg) {
+static bool bcStartNative(const json& cfg, unsigned gen) {
+    std::lock_guard<std::mutex> startLk(g_capStartMx);
+    if (g_bcGen.load() != gen) return false;
     DeleteFileW(tempPath(L"k-toolz-preview.jpg").c_str());   // kein Standbild der VORIGEN Sitzung in der neuen Vorschau
     static const std::map<std::string, std::wstring> encMap = { {"h264_nvenc", L"nvenc"}, {"h264_amf", L"amf"}, {"h264_qsv", L"qsv"} };
     auto em = encMap.find(cfg.value("encoder", ""));
@@ -2035,27 +2413,33 @@ static void bcStartNative(const json& cfg) {
     bcWriteHdrControl();
     bcResetCodecDemand();               // Bedarfs-Zustand des VORIGEN Streams verwerfen
     bcWriteCodecControl(true, false);   // Warm-Default H.264 vor Capture-Start (bcViewerTick zieht bei Bedarf AV1 nach)
-    g_bcCapKey = std::to_string(cfg.value("mode", "") == "window" ? cfg.value("hwnd", 0ll) : 0) + "|" + std::to_string(cfg.value("fps", 60)) + "|" + std::to_string(cfg.value("scaleH", 0));
+    { BC_LOCK; g_bcCapKey = bcSrcKey(cfg) + "#" + bcHardKey(cfg); g_bcNatKbit = cfg.value("kbit", 8000); }
     bcWriteBitrateControl(cfg.value("kbit", 8000));
-    g_bcNatKbit = cfg.value("kbit", 8000);
     bcWriteSourceControl(cfg);
+    // Nie einen lebenden Capture ueberschreiben (sonst zwei Helfer auf demselben UDP-Port).
+    { std::lock_guard<std::mutex> lk(g_childMx); if (g_cap.proc) killChild(g_cap); }
     ChildProc cp;
-    if (!spawnChild(cp, L"\"" + binDir() + L"\\k-toolz-capture.exe\" " + args, "nat: ")) { bcLogStream("nat: Start fehlgeschlagen"); return; }
-    { std::lock_guard<std::mutex> lk(g_launchMx); g_cap = cp; }
-    bcNativeExitWatch(cp.proc, GetTickCount64());
+    if (!spawnChild(cp, L"\"" + binDir() + L"\\k-toolz-capture.exe\" " + args, "nat: ")) { bcLogStream("nat: Start fehlgeschlagen"); return false; }
+    HANDLE dup = dupHandle(cp.proc);
+    { std::lock_guard<std::mutex> lk(g_childMx); g_cap = cp; }
+    bcNativeExitWatch(dup, cp.serial, GetTickCount64(), gen);
+    return true;
 }
 // mediamtx-Sessions: echte Zuschauer (state=read, keine 127.x-Vorschau) aus der API.
+// Kurzes Zeitlimit: laeuft (seit 05.12.2026) nur noch in Workern, trotzdem nie 15 s haengen.
 static json bcMtxReaders() {
-    auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/webrtcsessions/list");
+    auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/webrtcsessions/list", RELAY_API_HDR, 1500);
     json out = json::array();
     if (r.status != 200) return out;
     json j = json::parse(r.body, nullptr, false);
-    if (!j.is_object()) return out;
-    for (auto& s : j.value("items", json::array())) {
-        if (s.value("path", "") != MTX_PATH || s.value("state", "") != "read") continue;
-        std::string rc = s.value("remoteCandidate", "");
+    if (!j.is_object() || !j.contains("items") || !j["items"].is_array()) return out;
+    for (auto& s : j["items"]) {
+        if (!s.is_object()) continue;
+        auto sv = [&](const char* k) { auto it = s.find(k); return (it != s.end() && it->is_string()) ? it->get<std::string>() : std::string(); };
+        if (sv("path") != MTX_PATH || sv("state") != "read") continue;
+        std::string rc = sv("remoteCandidate");
         if (rc.find("127.0.0.1") != std::string::npos || rc.find("::1") != std::string::npos) continue;   // eigene Vorschau
-        if (s.value("userAgent", "").find("KToolzPreview") != std::string::npos) continue;                // markierte Vorschau-Session
+        if (sv("userAgent").find("KToolzPreview") != std::string::npos) continue;                // markierte Vorschau-Session
         out.push_back(s);
     }
     return out;
@@ -2084,19 +2468,13 @@ static std::string bcUaShort(const std::string& ua) {
         : has("Windows") ? "Windows" : has("Mac OS X") ? "macOS" : has("Linux") ? "Linux" : "";
     return os.empty() ? br : br + " · " + os;
 }
-static void bcViewerTick() {
-    if (!g_bcState.value("active", false)) return;
+// Zuschauer-Takt (2 s, TIMER_VIEWER): die Relay-Abfragen liefen bis 05.12.2026 auf dem UI-Thread
+// (httpGet mit 15 s Standard-Timeout) - haengte der Relay, fror die ganze Oberflaeche ein. Jetzt im
+// Worker (nie doppelt), Zustand nur kurz unter g_bcMx.
+static std::atomic<bool> g_viewerBusy{ false };
+static void bcViewerWork(unsigned gen) {
     json readers = bcMtxReaders();
     int n = (int)readers.size();
-    if (n > g_bcPeakViewers) g_bcPeakViewers = n;
-    for (auto& s : readers) if (s.contains("id")) g_bcSessionIds.insert(s.value("id", ""));
-    int prev = g_bcState.value("viewers", 0);
-    if (n != prev) {
-        g_bcState["viewers"] = n;
-        bcLogStream("viewer: " + std::to_string(prev) + " -> " + std::to_string(n));
-        bcPushState();
-        if (n > prev) sendToUi("viewer-joined", n);
-    }
     // Bedarfsgesteuertes Encoding: Codec-Bedarf der aktuellen Zuschauer vom Relay holen und
     // dem Capture signalisieren. Modus h264 erzwingt reines H.264. Hysterese: einen Codec erst
     // nach ~10s ohne Bedarf abschalten (verhindert Encoder-Flattern bei NAT-Reconnects).
@@ -2105,64 +2483,92 @@ static void bcViewerTick() {
     // Shell glaubte "av1", Datei sagte "h264" -> Vorschau bekam AV1, Capture lieferte nur
     // H.264 -> dauerhaft schwarzes Bild.
     std::string mode = loadSettings().value("streamCodec", "auto");
-    auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/paths/get/live", L"", 1500);
+    auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/paths/get/live", RELAY_API_HDR, 1500);
     json j = json::parse(r.body, nullptr, false);
-    bool needH264 = j.is_object() ? j.value("needH264", false) : false;
-    bool needAv1 = (mode != "h264") && j.is_object() && j.value("needAV1", false);
+    bool needH264 = j.is_object() && j.contains("needH264") && j["needH264"].is_boolean() && j["needH264"].get<bool>();
+    bool needAv1 = (mode != "h264") && j.is_object() && j.contains("needAV1") && j["needAV1"].is_boolean() && j["needAV1"].get<bool>();
     ULONGLONG now = GetTickCount64();
-    // H.264 ist Warm-Default (immer mindestens einer). AV1 folgt dem Bedarf mit Hysterese.
-    if (needH264 || mode == "h264") { g_wantH264 = true; g_h264GoneAt = 0; }
-    else if (g_wantH264) { if (!g_h264GoneAt) g_h264GoneAt = now; if (now - g_h264GoneAt > 10000 && g_wantAv1) g_wantH264 = false; }
-    if (needAv1) { g_wantAv1 = true; g_av1GoneAt = 0; }
-    else if (g_wantAv1) { if (!g_av1GoneAt) g_av1GoneAt = now; if (now - g_av1GoneAt > 10000) g_wantAv1 = false; }
-    if (!g_wantH264 && !g_wantAv1) g_wantH264 = true;   // nie leer
-    std::string cur = g_wantAv1 ? (g_wantH264 ? "h264+av1" : "av1") : "h264";
-    if (cur != g_lastCodec) {
-        g_lastCodec = cur; bcWriteCodecControl(g_wantH264, g_wantAv1); bcLogStream("codec-bedarf -> " + cur);
-        // Qualitaets-Anzeige mitziehen (zeigt den aktiven Codec neben der Bitrate).
-        g_bcState["quality"] = bcQualityLabel(bcStreamCfg(g_bcState.value("encoder", "")));
+    int prev = 0; bool viewersChanged = false, codecChanged = false, wH = true, wA = false; std::string cur;
+    {
+        BC_LOCK;
+        if (g_bcGen.load() != gen || !g_bcState.value("active", false)) return;
+        if (n > g_bcPeakViewers) g_bcPeakViewers = n;
+        long long nowMs = (long long)time(nullptr) * 1000;
+        std::set<std::string> ids;
+        for (auto& s : readers) if (s.contains("id") && s["id"].is_string()) {
+            std::string id = s["id"].get<std::string>(); ids.insert(id); g_bcSessionIds.insert(id);
+            if (!g_viewerSince.count(id)) g_viewerSince[id] = nowMs;   // erster Sichtzeitpunkt (list-viewers 'since')
+        }
+        for (auto it = g_viewerSince.begin(); it != g_viewerSince.end();) it = ids.count(it->first) ? std::next(it) : g_viewerSince.erase(it);
+        prev = g_bcState.value("viewers", 0);
+        if (n != prev) { g_bcState["viewers"] = n; viewersChanged = true; }
+        // H.264 ist Warm-Default (immer mindestens einer). AV1 folgt dem Bedarf mit Hysterese.
+        if (needH264 || mode == "h264") { g_wantH264 = true; g_h264GoneAt = 0; }
+        else if (g_wantH264) { if (!g_h264GoneAt) g_h264GoneAt = now; if (now - g_h264GoneAt > 10000 && g_wantAv1) g_wantH264 = false; }
+        if (needAv1) { g_wantAv1 = true; g_av1GoneAt = 0; }
+        else if (g_wantAv1) { if (!g_av1GoneAt) g_av1GoneAt = now; if (now - g_av1GoneAt > 10000) g_wantAv1 = false; }
+        if (!g_wantH264 && !g_wantAv1) g_wantH264 = true;   // nie leer
+        wH = g_wantH264; wA = g_wantAv1;
+        cur = wA ? (wH ? "h264+av1" : "av1") : "h264";
+        if (cur != g_lastCodec) { g_lastCodec = cur; codecChanged = true; }
+    }
+    if (viewersChanged) {
+        bcLogStream("viewer: " + std::to_string(prev) + " -> " + std::to_string(n));
         bcPushState();
+        if (n > prev) sendToUi("viewer-joined", n);
+    }
+    if (codecChanged) {
+        bcWriteCodecControl(wH, wA); bcLogStream("codec-bedarf -> " + cur);
+        // Qualitaets-Anzeige mitziehen (zeigt den aktiven Codec neben der Bitrate).
+        std::string q = bcQualityLabel(bcStreamCfg(bcStr("encoder")));
+        if (bcSetIfGen(gen, { {"quality", q} })) bcPushState();
     }
 }
+static void bcViewerTick() {
+    if (!bcActive() || g_viewerBusy.exchange(true)) return;
+    unsigned gen = g_bcGen.load();
+    std::thread([gen]() { try { bcViewerWork(gen); } catch (...) {} g_viewerBusy = false; }).detach();
+}
 // Live-Umstellung (bcDoRestartFfmpeg-Kern): Bitrate + Quelle ueber die Steuerdateien,
-// Vollneustart des Helfers nur bei fps/scaleH-Aenderung.
+// Vollneustart des Helfers nur bei fps/scaleH/Encoder-Aenderung.
 static void bcApplyCfg(const json& cfg) {
-    std::string hardNew = std::to_string(cfg.value("fps", 60)) + "|" + std::to_string(cfg.value("scaleH", 0));
-    size_t p1 = g_bcCapKey.find('|');
-    std::string hardOld = p1 == std::string::npos ? "" : g_bcCapKey.substr(p1 + 1);
-    bool capAlive; { std::lock_guard<std::mutex> lk(g_launchMx); capAlive = g_cap.proc != nullptr; }
+    unsigned gen = g_bcGen.load();
+    std::string srcNew = bcSrcKey(cfg), hardNew = bcHardKey(cfg), capKey; int natKbit;
+    { BC_LOCK; capKey = g_bcCapKey; natKbit = g_bcNatKbit; }
+    size_t p1 = capKey.find('#');
+    std::string srcOld = p1 == std::string::npos ? "" : capKey.substr(0, p1);
+    std::string hardOld = p1 == std::string::npos ? "" : capKey.substr(p1 + 1);
+    bool capAlive; { std::lock_guard<std::mutex> lk(g_childMx); capAlive = g_cap.proc != nullptr; }
     if (capAlive && hardOld == hardNew) {
-        std::string newHwnd = std::to_string(cfg.value("mode", "") == "window" ? cfg.value("hwnd", 0ll) : 0);
-        std::string oldHwnd = g_bcCapKey.substr(0, p1);
-        if (newHwnd != oldHwnd) {
+        if (srcNew != srcOld) {   // Fenster <-> Bildschirm und Bildschirm <-> Bildschirm live (Steuerdatei)
             bcWriteSourceControl(cfg);
-            g_bcCapKey = newHwnd + "|" + hardNew;
-            bcLogStream("nat: Quelle live -> " + (newHwnd == "0" ? "Monitor" : "Fenster " + newHwnd) + " (kein Neustart)");
+            { BC_LOCK; g_bcCapKey = srcNew + "#" + hardNew; }
+            bcLogStream("nat: Quelle live -> " + (cfg.value("mode", "") == "window" ? "Fenster " + std::to_string(cfg.value("hwnd", 0ll)) : "Monitor " + std::to_string(cfg.value("outputIdx", 0))) + " (kein Neustart)");
         }
         bcWriteBitrateControl(cfg.value("kbit", 8000));
-        if (cfg.value("kbit", 8000) != g_bcNatKbit) {
-            g_bcNatKbit = cfg.value("kbit", 8000);
-            bcBroadcastSwitch("bitrate", g_bcNatKbit);
-            bcLogStream("nat: Bitrate live -> " + std::to_string(g_bcNatKbit) + " kbit (kein Neustart)");
+        if (cfg.value("kbit", 8000) != natKbit) {
+            { BC_LOCK; g_bcNatKbit = cfg.value("kbit", 8000); }
+            bcBroadcastSwitch("bitrate", cfg.value("kbit", 8000));
+            bcLogStream("nat: Bitrate live -> " + std::to_string(cfg.value("kbit", 8000)) + " kbit (kein Neustart)");
         }
-        g_bcState["quality"] = bcQualityLabel(cfg);
+        bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
         bcPushCodecConfig();   // evtl. geaenderter Codec-Modus -> Relay (bcViewerTick zieht das Encoding nach)
         bcPushState();
         return;
     }
-    // Vollneustart (fps/scaleH geaendert): Zuschauer einfrieren, Helfer neu.
+    // Vollneustart (fps/scaleH/Encoder geaendert): Zuschauer einfrieren, Helfer neu.
     g_bcSwitches++;
     sendToUi("switch-freeze", { {"kind", "full"} });   // EIGENE Vorschau friert das letzte Bild ein (wie externe Zuschauer per SSE)
     bcBroadcastSwitch("full", cfg.value("kbit", 8000));
-    { std::lock_guard<std::mutex> lk(g_launchMx); killChild(g_cap); }
-    bcStartNative(cfg);
-    g_bcState["quality"] = bcQualityLabel(cfg);
+    { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); }
+    if (!bcStartNative(cfg, gen)) { bcStopFromWorker("Die Bildaufnahme startet mit den neuen Einstellungen nicht. Stream beendet."); return; }
+    bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
     bcPushState();
 }
 // Adaptive Bitrate (bcAdaptTick 1:1: Notabstieg >=12%, runter nach 8s schlecht,
 // rauf nach 90s sauber, 20s-Ruhe, gescheiterte Rauf-Probe = 10 min Sperre).
 static void bcAdaptTick() {
-    if (!g_bcState.value("active", false)) return;
+    if (!bcActive()) return;
     json s = loadSettings();
     if (!s.value("streamAdaptive", true)) return;
     ULONGLONG now = GetTickCount64();
@@ -2200,7 +2606,9 @@ static void bcAdaptTick() {
             g_adaptLevel = target; g_adaptLastChange = now; g_adaptBadSince = 0; g_adaptGoodSince = 0;
             { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); }
             bcLogStream("adapt: NOTABSTIEG bei " + std::to_string((int)(worstLoss * 100)) + "% Verlust -> Stufe " + std::to_string(target) + " -> " + std::to_string(lvKbit(target)) + " kbit");
-            bcApplyCfg(bcStreamCfg(g_bcState.value("encoder", "")));
+            bcApplyCfg(bcStreamCfg(bcStr("encoder")));
+            bcSet("adaptKbit", target > 0 ? lvKbit(target) : 0);   // Anzeige auch beim Notabstieg nachziehen (vorher veraltet)
+            bcPushState();
         }
         return;
     }
@@ -2222,8 +2630,8 @@ static void bcAdaptTick() {
     if (!goingDown) { g_adaptUpAt = now; g_adaptGoodSince = now; }
     g_adaptLevel = next; g_adaptLastChange = now;
     bcLogStream("adapt: Stufe " + std::to_string(next) + " -> " + std::to_string(lvKbit(next)) + " kbit");
-    bcApplyCfg(bcStreamCfg(g_bcState.value("encoder", "")));
-    g_bcState["adaptKbit"] = next > 0 ? lvKbit(next) : 0;
+    bcApplyCfg(bcStreamCfg(bcStr("encoder")));
+    bcSet("adaptKbit", next > 0 ? lvKbit(next) : 0);
     bcPushState();
 }
 // Encoder-Vendor fuer die Shell (immer nativer Helfer; ohne ffmpeg-Abfrage).
@@ -2237,219 +2645,270 @@ static std::string bcShellEncoder() {
     if (fac) for (UINT i = 0;; ++i) { ComPtr<IDXGIAdapter1> a; if (fac->EnumAdapters1(i, &a) != S_OK) break; DXGI_ADAPTER_DESC1 d; a->GetDesc1(&d); if (d.VendorId == 0x10DE) nv = true; else if (d.VendorId == 0x1002) amd = true; else if (d.VendorId == 0x8086) intel = true; }
     return nv ? "h264_nvenc" : amd ? "h264_amf" : intel ? "h264_qsv" : "h264_nvenc";
 }
+// Start/Stopp-Serialisierung (rekursiv: ein Fehlerpfad im Start darf den Stopp-Kern aufrufen).
+static std::recursive_mutex g_bcLifeRMx;
+static std::string g_bcLastRawV4, g_bcLastRawV6;   // zuletzt GESEHENE oeffentliche Adressen (IP-Waechter), unter g_bcMx
+static json bcStopCore(bool appEnde);
+static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen);
 static json startBroadcast() {
-    if (g_bcState.value("active", false)) return g_bcState;
+    std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);   // doppelter Start: der zweite wartet und kehrt dann mit dem laufenden Zustand zurueck
+    if (bcActive()) return bcSnapshot();
     g_bcStopping = false; g_adaptLevel = 0; g_adaptLastChange = 0; g_adaptBadSince = 0; g_adaptGoodSince = 0; g_adaptUpAt = 0; g_adaptUpHold = 0;
+    g_capFastFails = 0; g_mtxFastFails = 0;
     { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); }
     bcDeadClear();
-    g_bcSince = GetTickCount64(); g_bcPeakViewers = 0; g_bcSwitches = 0; g_bcSessionIds.clear(); g_bcForwardNotified = false;
     std::string enc = bcShellEncoder();
     std::string lanLink = "http://" + bcLanIp() + ":" + std::to_string(BROADCAST_PORT) + "/";
-    g_bcState = { {"active", true}, {"port", BROADCAST_PORT}, {"link", lanLink}, {"linkV4", ""}, {"linkV6", ""},
-                  {"lanLink", lanLink}, {"viewers", 0}, {"quality", ""}, {"internet", false}, {"opening", true},
-                  {"reachV4", false}, {"reachV6", false}, {"cgn", false}, {"noInbound", false},
-                  {"encoder", enc}, {"since", (long long)time(nullptr) * 1000} };
+    unsigned gen;
+    {
+        BC_LOCK;
+        gen = ++g_bcGen;
+        g_bcSince = GetTickCount64(); g_bcPeakViewers = 0; g_bcSwitches = 0; g_bcSessionIds.clear(); g_viewerSince.clear(); g_grantedIps.clear();
+        g_bcLastRawV4.clear(); g_bcLastRawV6.clear();
+        g_bcState = { {"active", true}, {"port", BROADCAST_PORT}, {"link", lanLink}, {"linkV4", ""}, {"linkV6", ""},
+                      {"lanLink", lanLink}, {"viewers", 0}, {"quality", ""}, {"internet", false}, {"opening", true},
+                      {"reachV4", false}, {"reachV6", false}, {"cgn", false}, {"noInbound", false},
+                      {"encoder", enc}, {"since", (long long)time(nullptr) * 1000} };
+    }
+    g_bcForwardNotified = false;
     bcPushState();
+    auto fehlstart = [&](const std::string& meldung, const std::string& log) {
+        bcLogStream(log);
+        sendToUi("stream-error", meldung);
+        { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); killChild(g_mtx); }
+        { BC_LOCK; g_bcCopyPending.clear(); ++g_bcGen; g_bcState = { {"active", false} }; }   // Start fehlgeschlagen - nichts zu kopieren
+        bcPushState();
+        return bcSnapshot();
+    };
     // PHASE 1 - LOKAL, SOFORT (gecachte oeffentliche Hosts der letzten Session als ICE-Hosts)
     json s = loadSettings();
     std::vector<std::string> hosts;
     for (auto& h : s.value("streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
     std::wstring cfgPath = bcWriteMtxConfig(hosts);
-    if (!bcStartMtx(cfgPath)) {
-        bcLogStream("start: FEHLGESCHLAGEN (Relay startet nicht - Port belegt? Aeltere Version aktiv?)");
-        sendToUi("stream-error", "Stream-Start fehlgeschlagen: Relay startet nicht. Läuft die App doppelt oder streamt noch eine ältere Version?");
-        g_bcCopyPending.clear();   // Start fehlgeschlagen - nichts zu kopieren
-        g_bcState = { {"active", false} }; bcPushState();
-        { std::lock_guard<std::mutex> lk(g_launchMx); killChild(g_mtx); }
-        return g_bcState;
-    }
+    if (!bcStartMtx(cfgPath, gen))
+        return fehlstart("Stream-Start fehlgeschlagen: Relay startet nicht. Läuft die App doppelt oder streamt noch eine ältere Version?",
+                         "start: FEHLGESCHLAGEN (Relay startet nicht - Port belegt? Aeltere Version aktiv?)");
     if (!g_streamSrvUp) g_streamSrvUp = g_streamSrv.start(BROADCAST_PORT, handleStreamHttp);
-    if (!g_streamSrvUp) {
-        sendToUi("stream-error", "Stream-Start fehlgeschlagen: Port 8787 wird von einem anderen Programm belegt.");
-        { std::lock_guard<std::mutex> lk(g_launchMx); killChild(g_mtx); }
-        g_bcCopyPending.clear();   // Start fehlgeschlagen - nichts zu kopieren
-        g_bcState = { {"active", false} }; bcPushState();
-        return g_bcState;
-    }
+    if (!g_streamSrvUp)
+        return fehlstart("Stream-Start fehlgeschlagen: Port 8787 wird von einem anderen Programm belegt.", "start: FEHLGESCHLAGEN (Port 8787 belegt)");
     json cfg = bcStreamCfg(enc);
-    bcStartNative(cfg);
-    g_bcState["quality"] = bcQualityLabel(cfg);
+    if (!bcStartNative(cfg, gen)) {   // vorher blieb der Stream "aktiv" ohne Bild
+        if (g_streamSrvUp) { g_streamSrv.stop(); g_streamSrvUp = false; }
+        return fehlstart("Stream-Start fehlgeschlagen: Die Bildaufnahme (k-toolz-capture) startet nicht.", "start: FEHLGESCHLAGEN (Capture-Helfer startet nicht)");
+    }
+    bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
     bcPushState();   // Medien laufen, Vorschau kann verbinden (opening bleibt true bis Router-Phase durch)
-    SetTimer(g_hwnd, TIMER_VIEWER, 2000, nullptr);
-    SetTimer(g_hwnd, TIMER_ADAPT, 5000, nullptr);
-    SetTimer(g_hwnd, TIMER_IPWATCH, 300000, nullptr);   // 5min: IP-Wechsel/Pinhole-Erneuerung
+    uiTimer(TIMER_VIEWER, 2000);
+    uiTimer(TIMER_ADAPT, 5000);
+    uiTimer(TIMER_IPWATCH, 300000);   // 5min: IP-Wechsel, Lease- und Pinhole-Erneuerung
+    if (s.value("streamTurnEnabled", false) && !s.value("streamTurnUrl", "").empty() && bcTurnUrl(s).empty())
+        sendToUi("stream-error", "TURN-Adresse ungültig (nur DNS-Name oder IPv4, kein IPv6) – Stream läuft ohne TURN.");
     bcLogStream("start: nativ " + enc + " " + bcQualityLabel(cfg) + " " + lanLink);
     // PHASE 2 - ROUTER, PARALLEL (1:1 aus main.js): oeffentliche IPs + Portfreigaben +
     // IPv6-Pinholes; erst danach steht der oeffentliche Link fest -> opening=false.
-    std::thread([hosts]() {
-        ULONGLONG t0 = GetTickCount64();
-        json s = loadSettings();
-        bool forceV6 = s.value("streamForceIPv6", false);
-        // BESCHLEUNIGT (vorher 4-7s, alles sequenziell): der IPv6-Zweig (eigene Adresse +
-        // 2 Firewall-Pinholes, eigene IGDv2-Discovery) ist vom IPv4-Zweig (externe IP +
-        // Hairpin-Check + 2 Portfreigaben) komplett unabhaengig -> parallel. Die beiden
-        // Portfreigaben untereinander ebenfalls (FritzBoxen brauchen je ~1-2s, weil sie
-        // jede Freigabe persistieren). Inhaltlich identisches Verhalten/Ergebnis.
-        std::string pubIp, pubIp6;
-        bool tcpOk = false, udpOk = false, v6Ok = false, v4Occupied = false;
-        std::string v4Group;   // laeuft auf der ANDEREN eigenen Instanz im Netz eine Gruppe? -> Auto-Join (s.u.)
-        ULONGLONG tPin = 0, tV4 = 0, tReg = 0, tProbe = 0;   // Dauer je Schritt (ms) fuer die zeiten:-Logzeile
-        std::thread tv6([&]() {
-            ULONGLONG a = GetTickCount64();
-            pubIp6 = luupnp::publicIPv6();
-            if (!pubIp6.empty()) {
-                v6Ok = bcAddPinholes(pubIp6);   // Signalisierung + Medien, fuer alle globalen IPv6-Adressen
-                if (v6Ok) g_bcPinholeSetAt = GetTickCount64();   // Startzeit fuer die 12h-Erneuerung
-            }
-            tPin = GetTickCount64() - a;
-        });
-        ULONGLONG a4 = GetTickCount64();
-        std::string routerIp = luupnp::getExternalIp();   // WAN-Adresse des Routers (waermt zugleich den resolveControl-Cache fuer mapPort)
-        pubIp = bcStunIPv4();                              // Adresse, wie das INTERNET sie sieht - nur die ist von aussen adressierbar
-        if (pubIp.empty()) pubIp = routerIp;               // keine STUN-Antwort (UDP zu?) -> wie bisher die Router-Angabe
-        // Carrier-NAT: Router-WAN-Adresse aus 100.64.0.0/10 oder ungleich der STUN-Sicht. Dann endet
-        // eingehendes IPv4 beim Provider - die Portfreigabe im Router aendert daran nichts.
-        bool cgn = !pubIp.empty() && (bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != pubIp));
-        if (cgn) { bcDeadAdd(pubIp); if (!routerIp.empty()) bcDeadAdd(routerIp); }
-        // Hinter Carrier-NAT ist eingehendes IPv4 tot: Hairpin-Check (1,5 s Timeout), Portfreigaben
-        // und IPv4-Link entfallen dann komplett - gemessen 31.10.2026 kostete das rund 5 s bis zum Link.
-        if (!forceV6 && !cgn && !pubIp.empty()) {
-            // Zweiter PC im selben Netz: antwortet unter der oeffentlichen IPv4 schon eine
-            // ANDERE Lumora-Instanz, deren Mapping NICHT stehlen (Hairpin-Check, 1.5s wie Electron).
-            auto r = luart::httpGet("http://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/instanz", L"", 1500);
-            json j = json::parse(r.body, nullptr, false);
-            if (r.status == 200 && j.is_object() && (j.value("ktoolz", false) || j.value("lumora", false)) && !j.value("id", json()).is_null()) {
-                v4Occupied = true;   // fremde (Electron-/Zweit-)Instanz mit Identitaet
-                if (j.contains("group") && j["group"].is_string()) v4Group = j["group"].get<std::string>();
-            }
-        }
-        if (!v4Occupied && !forceV6 && !cgn) {
-            std::thread tudp([&]() { udpOk = luupnp::mapPort(MTX_ICE_UDP, "UDP", "StreamToFriend Medien"); });
-            tcpOk = luupnp::mapPort(BROADCAST_PORT, "TCP", "StreamToFriend");
-            tudp.join();
-            if (tcpOk || udpOk) g_bcV4Mapped = true;
-        }
-        tV4 = GetTickCount64() - a4;
-        tv6.join();
-        if (!g_bcState.value("active", false)) {   // waehrend der Router-Phase gestoppt
-            g_bcCopyPending.clear();   // Sicherheitsnetz: nach dem Stopp nichts mehr kopieren
-            for (auto& id : g_bcPinholeIds) luupnp::deletePinhole(id);
-            g_bcPinholeIds.clear();
-            return;
-        }
-        bcLogStream("router-phase: " + std::to_string(GetTickCount64() - t0) + " ms (v4-freigabe=" + (cgn ? "uebersprungen, Carrier-NAT" : ((tcpOk && udpOk) ? "ok" : "nein")) + " v6-pinhole=" + (v6Ok ? "ok" : "nein") + (v4Occupied ? ", IPv4 belegt von anderer Instanz" : "") + ")");
-        bool v4Mapped = tcpOk && udpOk && !pubIp.empty();
-        std::string l4 = v4Mapped ? ("http://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/") : "";
-        std::string l6 = (v6Ok && !pubIp6.empty()) ? ("http://[" + pubIp6 + "]:" + std::to_string(BROADCAST_PORT) + "/") : "";
-        // Erreichbarkeit VON AUSSEN messen statt annehmen: Raum mit beiden Kandidaten registrieren,
-        // dann klopft der Vermittlungsserver an (bcProbeOutside). Was er nicht erreicht, bekommt kein
-        // Zuschauer als Link oder ICE-Kandidat. Bis 4.0.0 galt "Freigabe im Router angenommen =
-        // erreichbar" - hinter Carrier-NAT falsch, und ein Zuschauer ohne IPv6 bekam nie ein Bild.
-        g_bcState["linkV4"] = l4; g_bcState["linkV6"] = l6;
-        int p4 = cgn ? 0 : -1, p6 = -1;   // Carrier-NAT: IPv4 ist gemessen tot (31.10.2026), keine Messung noetig
-        if (!l4.empty() || !l6.empty()) {
-            ULONGLONG a = GetTickCount64(); bcRegisterWatchLink(); tReg = GetTickCount64() - a;
-            // Link SOFORT zeigen - er steht mit der Registrierung fest. Die Messung danach aendert nur
-            // den Hinweis daneben (solange: "Erreichbarkeit wird geprueft").
-            if (bcHasWatchCode()) { g_bcState["opening"] = false; g_bcState["probing"] = true; bcPushState(); }
-            a = GetTickCount64(); bcProbeOutside(p4, p6); tProbe = GetTickCount64() - a;
-            if (cgn) p4 = 0;   // bcProbeOutside setzt beide Werte zurueck - hinter Carrier-NAT bleibt IPv4 gemessen tot
-        }
-        bool v4Reachable = !l4.empty() && p4 != 0;   // Messung unbekannt (Vermittlung nicht erreichbar) -> wie bisher annehmen
-        bool v6Reachable = !l6.empty() && p6 != 0;
-        if (!v4Reachable) l4 = "";
-        if (!v6Reachable) l6 = "";
-        auto pw = [](int p) { return p < 0 ? "unbekannt" : (p ? "ja" : "nein"); };
-        bcLogStream(std::string("erreichbarkeit: v4=") + pw(p4) + (cgn ? " (Carrier-NAT)" : "") + " v6=" + pw(p6) + " (Router " + (routerIp.empty() ? "-" : routerIp) + ", Internet " + (pubIp.empty() ? "-" : pubIp) + (cgn ? ", Carrier-NAT" : "") + ")");
-        if ((p4 == 0 || p6 == 0) && bcHasWatchCode()) { g_bcState["linkV4"] = l4; g_bcState["linkV6"] = l6; bcRoomSyncSelf(); }   // toten Weg sofort aus dem Raum nehmen
-        // ICE-Hosts fuer den Relay: nur Adressen, die nicht als unerreichbar gemessen wurden
-        std::vector<std::string> fresh;
-        if (!forceV6 && !pubIp.empty() && p4 != 0) fresh.push_back(pubIp);
-        if (!pubIp6.empty() && p6 != 0) fresh.push_back(pubIp6);
-        if (fresh != hosts) {
-            bcWriteMtxConfig(fresh);       // mediamtx: Hot-Reload der YAML
-            bcPushIceConfig(fresh);        // nativer Relay: Push (bei mediamtx wirkungslos, API kennt den Pfad nicht)
-            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
-            json s2 = loadSettings(); json arr = json::array(); for (auto& h : fresh) arr.push_back(h);
-            s2["streamLastHosts"] = arr; writeFile(settingsPath(), s2.dump(2));
-        }
-        if (v4Reachable) g_bcState["link"] = l4;                       // Link-Prioritaet wie das Original
-        else if (v6Reachable) g_bcState["link"] = l6;
-        else if (!pubIp.empty()) g_bcState["link"] = "http://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/";
-        g_bcState["linkV4"] = l4; g_bcState["linkV6"] = l6;
-        g_bcState["reachV4"] = v4Reachable; g_bcState["reachV6"] = v6Reachable; g_bcState["cgn"] = cgn;
-        g_bcState["internet"] = v4Reachable || v6Reachable;
-        g_bcState["ipv6Only"] = !v4Reachable && v6Reachable;
-        // Portfreigabe-Anleitung nur, wenn sie helfen kann - hinter Carrier-NAT hilft sie nicht
-        g_bcState["needsForward"] = !pubIp.empty() && !v4Reachable && !v6Reachable && !cgn;
-        g_bcState["noInbound"] = cgn && !v6Reachable;   // von aussen gar nicht erreichbar: nur ein Relay (TURN) hilft
-        if (g_bcState["needsForward"].get<bool>()) {   // herstellerspezifische Portfreigabe-Anleitung + Toast
-            lurouter::RouterHint hint = lurouter::routerUpnpHint(luupnp::routerName(), true /*de*/, BROADCAST_PORT, MTX_ICE_UDP);
-            g_bcState["forwardHint"] = { {"router", hint.router}, {"steps", hint.steps} };
-            notifyForwardIssue();
-        } else g_bcState["forwardHint"] = nullptr;
-        g_bcState["opening"] = false; g_bcState["probing"] = false;
-        if (!g_bcState.value("internet", false)) { if (bcHasWatchCode()) bcUnregisterWatchLink(); }   // nichts Erreichbares -> keine Teilen-URL
-        else { std::string su = bcShareUrl(); if (!su.empty()) g_bcState["link"] = su; }                   // schoene stream.php-Teilen-URL statt IP
-        bcPushState();
-        bcLogStream("zeiten: v4-zweig " + std::to_string(tV4) + " ms, pinholes " + std::to_string(tPin) + " ms, registrierung " + std::to_string(tReg) + " ms, messung " + std::to_string(tProbe) + " ms, fertig nach " + std::to_string(GetTickCount64() - t0) + " ms");
-        bcMaybeCopyLink();   // Auto-Copy JETZT (Link final - stream.php-URL oder IP-Fallback)
-        // Zweiter eigener PC im selben Netz: laeuft auf der anderen Lumora-Instanz bereits
-        // eine Gruppe, automatisch per Raumcode beitreten - der Nutzer startet auf Rechner 2
-        // nur den Stream und ist dabei, ohne Code-Kopieren (1:1 Electron-Verhalten).
-        if (!v4Group.empty() && g_group.is_null()) {
-            bcLogStream("gruppe: Auto-Join in Raum " + v4Group + " (andere eigene Instanz im Netz)");
-            json st = groupJoinCode(v4Group);
-            if (st.is_object() && st.value("active", false)) sendToUi("group-autojoin", json::object());
-            else bcLogStream("gruppe: Auto-Join fehlgeschlagen: " + st.dump());
-        }
-    }).detach();
-    return g_bcState;
+    std::thread([hosts, gen]() { try { bcRouterPhase(hosts, gen); } catch (...) { bcLogStream("router-phase: Ausnahme abgefangen"); } }).detach();
+    return bcSnapshot();
 }
-static json stopBroadcast() {
-    bool wasActive = g_bcState.value("active", false);
-    if (wasActive && GetTickCount64() - g_bcSince >= 10000) {   // Abschluss-Statistik
+static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
+    ULONGLONG t0 = GetTickCount64();
+    json s = loadSettings();
+    bool forceV6 = s.value("streamForceIPv6", false);
+    auto lebt = [&]() { return g_bcGen.load() == gen && bcActive(); };
+    // BESCHLEUNIGT (vorher 4-7s, alles sequenziell): der IPv6-Zweig (eigene Adresse +
+    // 2 Firewall-Pinholes, eigene IGDv2-Discovery) ist vom IPv4-Zweig (externe IP +
+    // Hairpin-Check + 2 Portfreigaben) komplett unabhaengig -> parallel. Die beiden
+    // Portfreigaben untereinander ebenfalls (verbreitete Router brauchen je ~1-2s, weil sie
+    // jede Freigabe persistieren). Inhaltlich identisches Verhalten/Ergebnis.
+    std::string pubIp, pubIp6;
+    bool tcpOk = false, udpOk = false, v6Ok = false, v4Occupied = false;
+    std::string v4Group;   // laeuft auf der ANDEREN eigenen Instanz im Netz eine Gruppe? -> Auto-Join (s.u.)
+    ULONGLONG tPin = 0, tV4 = 0, tReg = 0, tProbe = 0;   // Dauer je Schritt (ms) fuer die zeiten:-Logzeile
+    std::thread tv6([&]() {
+        ULONGLONG a = GetTickCount64();
+        pubIp6 = luupnp::publicIPv6();
+        if (!pubIp6.empty()) {
+            std::vector<std::string> ids;
+            v6Ok = bcAddPinholes(pubIp6, ids);   // Signalisierung + Medien, fuer alle globalen IPv6-Adressen
+            bcAdoptPinholes(gen, ids, v6Ok);     // Startzeit fuer die 12h-Erneuerung; nach Stopp sofort wieder weg
+        }
+        tPin = GetTickCount64() - a;
+    });
+    ULONGLONG a4 = GetTickCount64();
+    std::string routerIp = luupnp::getExternalIp();   // WAN-Adresse des Routers (waermt zugleich den resolveControl-Cache fuer mapPort)
+    pubIp = bcStunIPv4();                              // Adresse, wie das INTERNET sie sieht - nur die ist von aussen adressierbar
+    if (pubIp.empty()) pubIp = routerIp;               // keine STUN-Antwort (UDP zu?) -> wie bisher die Router-Angabe
+    // Carrier-NAT: Router-WAN-Adresse aus 100.64.0.0/10 oder ungleich der STUN-Sicht. Dann endet
+    // eingehendes IPv4 beim Provider - die Portfreigabe im Router aendert daran nichts.
+    bool cgn = !pubIp.empty() && (bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != pubIp));
+    if (cgn) { bcDeadAdd(pubIp); if (!routerIp.empty()) bcDeadAdd(routerIp); }
+    // Hinter Carrier-NAT ist eingehendes IPv4 tot: Hairpin-Check (1,5 s Timeout), Portfreigaben
+    // und IPv4-Link entfallen dann komplett - gemessen 31.10.2026 kostete das rund 5 s bis zum Link.
+    if (!forceV6 && !cgn && !pubIp.empty()) {
+        // Zweiter PC im selben Netz: antwortet unter der oeffentlichen IPv4 schon eine
+        // ANDERE Lumora-Instanz, deren Mapping NICHT stehlen (Hairpin-Check, 1.5s wie Electron).
+        // Antwortet die EIGENE Instanz (verwaiste Freigabe auf diesen PC, z.B. nach Absturz), ist
+        // das KEINE andere Instanz - vorher fehlte der Vergleich mit instanzId() und es gab dann
+        // keinen IPv4-Link.
+        extern std::string instanzId();
+        auto r = luart::httpGet("http://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/instanz", L"", 1500);
+        json j = json::parse(r.body, nullptr, false);
+        if (r.status == 200 && j.is_object() && ((j.contains("ktoolz") && j["ktoolz"] == true) || (j.contains("lumora") && j["lumora"] == true))
+            && j.contains("id") && j["id"].is_string() && j["id"].get<std::string>() != instanzId()) {
+            v4Occupied = true;   // fremde (Electron-/Zweit-)Instanz mit Identitaet
+            if (j.contains("group") && j["group"].is_string()) v4Group = j["group"].get<std::string>();
+        }
+    }
+    if (!v4Occupied && !forceV6 && !cgn && lebt()) bcMapV4(gen, tcpOk, udpOk);
+    tV4 = GetTickCount64() - a4;
+    tv6.join();
+    if (!lebt()) {   // waehrend der Router-Phase gestoppt (Freigaben/Pinholes hat bcMapV4/bcAdoptPinholes schon wieder abgebaut)
+        BC_LOCK; if (g_bcGen.load() == gen) g_bcCopyPending.clear();   // Sicherheitsnetz: nach dem Stopp nichts mehr kopieren
+        return;
+    }
+    { BC_LOCK; if (g_bcGen.load() == gen) { g_bcLastRawV4 = pubIp; g_bcLastRawV6 = pubIp6; } }
+    bcLogStream("router-phase: " + std::to_string(GetTickCount64() - t0) + " ms (v4-freigabe=" + (cgn ? "uebersprungen, Carrier-NAT" : ((tcpOk && udpOk) ? "ok" : "nein")) + " v6-pinhole=" + (v6Ok ? "ok" : "nein") + (v4Occupied ? ", IPv4 belegt von anderer Instanz" : "") + ")");
+    bool v4Mapped = tcpOk && udpOk && !pubIp.empty();
+    std::string l4 = v4Mapped ? ("http://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/") : "";
+    std::string l6 = (v6Ok && !pubIp6.empty()) ? ("http://[" + pubIp6 + "]:" + std::to_string(BROADCAST_PORT) + "/") : "";
+    // Erreichbarkeit VON AUSSEN messen statt annehmen: Raum mit beiden Kandidaten registrieren,
+    // dann klopft der Vermittlungsserver an (bcProbeOutside). Was er nicht erreicht, bekommt kein
+    // Zuschauer als Link oder ICE-Kandidat. Bis 4.0.0 galt "Freigabe im Router angenommen =
+    // erreichbar" - hinter Carrier-NAT falsch, und ein Zuschauer ohne IPv6 bekam nie ein Bild.
+    if (!bcSetIfGen(gen, { {"linkV4", l4}, {"linkV6", l6} })) return;
+    int p4 = cgn ? 0 : -1, p6 = -1;   // Carrier-NAT: IPv4 ist gemessen tot (31.10.2026), keine Messung noetig
+    if (!l4.empty() || !l6.empty()) {
+        ULONGLONG a = GetTickCount64(); bcRegisterWatchLink(); tReg = GetTickCount64() - a;
+        // Link SOFORT zeigen - er steht mit der Registrierung fest. Die Messung danach aendert nur
+        // den Hinweis daneben (solange: "Erreichbarkeit wird geprueft").
+        if (bcHasWatchCode() && bcSetIfGen(gen, { {"opening", false}, {"probing", true} })) bcPushState();
+        a = GetTickCount64(); bcProbeOutside(p4, p6); tProbe = GetTickCount64() - a;
+        if (cgn) p4 = 0;   // bcProbeOutside setzt beide Werte zurueck - hinter Carrier-NAT bleibt IPv4 gemessen tot
+    }
+    if (!lebt()) return;
+    bool v4Reachable = !l4.empty() && p4 != 0;   // Messung unbekannt (Vermittlung nicht erreichbar) -> wie bisher annehmen
+    bool v6Reachable = !l6.empty() && p6 != 0;
+    if (!v4Reachable) l4 = "";
+    if (!v6Reachable) l6 = "";
+    auto pw = [](int p) { return p < 0 ? "unbekannt" : (p ? "ja" : "nein"); };
+    bcLogStream(std::string("erreichbarkeit: v4=") + pw(p4) + (cgn ? " (Carrier-NAT)" : "") + " v6=" + pw(p6) + " (Router " + (routerIp.empty() ? "-" : routerIp) + ", Internet " + (pubIp.empty() ? "-" : pubIp) + (cgn ? ", Carrier-NAT" : "") + ")");
+    if ((p4 == 0 || p6 == 0) && bcHasWatchCode() && bcSetIfGen(gen, { {"linkV4", l4}, {"linkV6", l6} })) bcRoomSyncSelf();   // toten Weg sofort aus dem Raum nehmen
+    // ICE-Hosts fuer den Relay: nur Adressen, die nicht als unerreichbar gemessen wurden
+    std::vector<std::string> fresh;
+    if (!forceV6 && !pubIp.empty() && p4 != 0) fresh.push_back(pubIp);
+    if (!pubIp6.empty() && p6 != 0) fresh.push_back(pubIp6);
+    if (fresh != hosts && lebt()) {
+        bcWriteMtxConfig(fresh);       // mediamtx: Hot-Reload der YAML
+        bcPushIceConfig(fresh);        // nativer Relay: Push (bei mediamtx wirkungslos, API kennt den Pfad nicht)
+        settingsAendern([&](json& s2) { json arr = json::array(); for (auto& h : fresh) arr.push_back(h); s2["streamLastHosts"] = arr; });   // ohne g_bcMx
+    }
+    bool needsForward = !pubIp.empty() && !v4Reachable && !v6Reachable && !cgn;   // Anleitung nur, wenn sie helfen kann - hinter Carrier-NAT hilft sie nicht
+    json hintJ = nullptr;
+    if (needsForward) {   // herstellerspezifische Portfreigabe-Anleitung (in der UI-Sprache) + Toast
+        lurouter::RouterHint hint = lurouter::routerUpnpHint(luupnp::routerName(), uiLang() == L"de", BROADCAST_PORT, MTX_ICE_UDP);
+        hintJ = { {"router", hint.router}, {"steps", hint.steps} };
+    }
+    json patch = { {"linkV4", l4}, {"linkV6", l6}, {"reachV4", v4Reachable}, {"reachV6", v6Reachable}, {"cgn", cgn},
+                   {"internet", v4Reachable || v6Reachable}, {"ipv6Only", !v4Reachable && v6Reachable},
+                   {"needsForward", needsForward}, {"noInbound", cgn && !v6Reachable},   // von aussen gar nicht erreichbar: nur ein Relay (TURN) hilft
+                   {"forwardHint", hintJ}, {"opening", false}, {"probing", false} };
+    if (v4Reachable) patch["link"] = l4;                       // Link-Prioritaet wie das Original
+    else if (v6Reachable) patch["link"] = l6;
+    else if (!pubIp.empty()) patch["link"] = "http://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/";
+    if (!bcSetIfGen(gen, patch)) return;
+    if (needsForward) notifyForwardIssue();
+    if (!(v4Reachable || v6Reachable)) { if (bcHasWatchCode()) bcUnregisterWatchLink(); }   // nichts Erreichbares -> keine Teilen-URL
+    else { std::string su = bcShareUrl(); if (!su.empty()) bcSetIfGen(gen, { {"link", su} }); }   // schoene stream.php-Teilen-URL statt IP
+    bcPushState();
+    bcLogStream("zeiten: v4-zweig " + std::to_string(tV4) + " ms, pinholes " + std::to_string(tPin) + " ms, registrierung " + std::to_string(tReg) + " ms, messung " + std::to_string(tProbe) + " ms, fertig nach " + std::to_string(GetTickCount64() - t0) + " ms");
+    if (lebt()) bcMaybeCopyLink();   // Auto-Copy JETZT (Link final - stream.php-URL oder IP-Fallback)
+    // Zweiter eigener PC im selben Netz: laeuft auf der anderen Lumora-Instanz bereits
+    // eine Gruppe, automatisch per Raumcode beitreten - der Nutzer startet auf Rechner 2
+    // nur den Stream und ist dabei, ohne Code-Kopieren (1:1 Electron-Verhalten).
+    // Nur mit gueltigem Raumcode (vorher ungeprueft uebernommen).
+    if (lulan::validCode(v4Group) && !groupIsActive() && lebt()) {
+        bcLogStream("gruppe: Auto-Join in Raum " + v4Group + " (andere eigene Instanz im Netz)");
+        json st = groupJoinCode(v4Group);
+        if (st.is_object() && st.value("active", false)) sendToUi("group-autojoin", json::object());
+        else bcLogStream("gruppe: Auto-Join fehlgeschlagen: " + jdump(st));
+    }
+}
+// Router-Abbau: IPv4-Freigaben + Pinholes der Sitzung. Beim App-Ende SYNCHRON mit kurzem Zeitlimit
+// (vorher abgekoppelter Thread, den das Prozessende abschnitt -> Freigaben blieben stehen), sonst
+// im Hintergrund (SOAP darf den Stopp nicht verzoegern).
+static void bcRouterTeardown(const std::vector<std::string>& pins, bool unmap, bool synchron, DWORD limitMs) {
+    if (!unmap && pins.empty()) return;
+    auto fertig = std::make_shared<std::atomic<bool>>(false);
+    std::thread([pins, unmap, fertig]() {
+        if (unmap) { luupnp::unmapPort(BROADCAST_PORT, "TCP"); luupnp::unmapPort(MTX_ICE_UDP, "UDP"); }
+        for (auto& id : pins) luupnp::deletePinhole(id);
+        *fertig = true;
+    }).detach();
+    if (!synchron) return;
+    ULONGLONG t0 = GetTickCount64();
+    while (!*fertig && GetTickCount64() - t0 < limitMs) Sleep(25);
+    if (!*fertig) bcLogStream("stop: Router-Abbau nicht rechtzeitig fertig (Lease laeuft ab)");
+}
+static json bcStopCore(bool appEnde) {
+    bool wasActive = bcActive();
+    ULONGLONG since; int peak, switches, total;
+    { BC_LOCK; since = g_bcSince; peak = g_bcPeakViewers; switches = g_bcSwitches; total = (int)g_bcSessionIds.size(); }
+    if (wasActive && !appEnde && GetTickCount64() - since >= 10000) {   // Abschluss-Statistik
         json s = loadSettings();
         // Ingest-Bytes vom Relay (bevor er unten beendet wird): mediamtx UND nativer Relay
         // liefern "bytesReceived" unter /v3/paths/get/<pfad>. Encoder-seitige Datenmenge,
         // nicht Zuschauer-Summe - ehrlicher Wert unabhaengig von der Zuschauerzahl.
         long long bytes = 0;
         {
-            auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/paths/get/" + MTX_PATH, L"", 1500);
+            auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/paths/get/" + MTX_PATH, RELAY_API_HDR, 1500);
             json j = json::parse(r.body, nullptr, false);
-            if (r.status == 200 && j.is_object()) bytes = j.value("bytesReceived", 0ll);
+            if (r.status == 200 && j.is_object() && j.contains("bytesReceived") && j["bytesReceived"].is_number()) bytes = j["bytesReceived"].get<long long>();
         }
-        long long durMs = (long long)(GetTickCount64() - g_bcSince);
+        long long durMs = (long long)(GetTickCount64() - since);
         double avgMbit = durMs > 0 ? (double)bytes * 8.0 / ((double)durMs / 1000.0) / 1e6 : 0.0;
         avgMbit = std::round(avgMbit * 10.0) / 10.0;   // UI zeigt den Wert unformatiert an
-        sendToUi("stream-summary", { {"durMs", durMs}, {"peakViewers", g_bcPeakViewers},
-            {"totalViewers", (int)g_bcSessionIds.size()}, {"bytes", bytes}, {"avgMbit", avgMbit}, {"switches", g_bcSwitches},
-            {"quality", s.value("streamQuality", "auto")}, {"fps", s.value("streamFps", 60)}, {"kbit", s.value("streamUploadKbit", 8000)} });
+        sendToUi("stream-summary", { {"durMs", durMs}, {"peakViewers", peak},
+            {"totalViewers", total}, {"bytes", bytes}, {"avgMbit", avgMbit}, {"switches", switches},
+            {"quality", s.value("streamQuality", "1080")}, {"fps", s.value("streamFps", 60)}, {"kbit", s.value("streamUploadKbit", 8000)} });   // Standard wie bcStreamCfg/Reiter
     }
     g_bcStopping = true;
-    bcUnregisterWatchLink();   // Teilen-URL abmelden (5-Min-Karenz laeuft)
+    ++g_bcGen;   // alte Router-Phase, IP-Waechter und Watchdogs ab jetzt wirkungslos
+    bcUnregisterWatchLink(appEnde);   // Teilen-URL abmelden (5-Min-Karenz laeuft)
     {   // Freigegebene Zuschauer in die 15-Min-Karenz uebernehmen (Neustart fragt nicht erneut)
         std::lock_guard<std::mutex> lk(g_doorMx);
         for (auto& [vid, k] : g_knocks) if (k.status == "granted") g_prevGrants[vid] = GetTickCount64();
         g_knocks.clear();
     }
-    KillTimer(g_hwnd, TIMER_VIEWER); KillTimer(g_hwnd, TIMER_ADAPT); KillTimer(g_hwnd, TIMER_IPWATCH);
-    { std::lock_guard<std::mutex> lk(g_launchMx); killChild(g_cap); killChild(g_mtx); }
-    // Router-Teardown im Hintergrund (SOAP darf den Stopp nicht verzoegern)
-    if (g_bcV4Mapped || !g_bcPinholeIds.empty()) {
-        std::vector<std::string> pins = g_bcPinholeIds; g_bcPinholeIds.clear();
-        bool unmap = g_bcV4Mapped; g_bcV4Mapped = false;
-        std::thread([pins, unmap]() {
-            if (unmap) { luupnp::unmapPort(BROADCAST_PORT, "TCP"); luupnp::unmapPort(MTX_ICE_UDP, "UDP"); }
-            for (auto& id : pins) luupnp::deletePinhole(id);
-        }).detach();
-    }
+    uiTimer(TIMER_VIEWER, 0); uiTimer(TIMER_ADAPT, 0); uiTimer(TIMER_IPWATCH, 0);
+    { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); killChild(g_mtx); }
+    std::vector<std::string> pins; bool unmap;
+    { BC_LOCK; pins.swap(g_bcPinholeIds); unmap = g_bcV4Mapped; g_bcV4Mapped = false; g_bcV4MappedAt = 0; g_bcPinholeSetAt = 0; }
+    bcRouterTeardown(pins, unmap, appEnde, 2500);
     if (g_streamSrvUp) { g_streamSrv.stop(); g_streamSrvUp = false; }
-    g_bcState = { {"active", false}, {"port", BROADCAST_PORT}, {"link", ""}, {"linkV4", ""}, {"linkV6", ""},
-                  {"lanLink", ""}, {"viewers", 0}, {"quality", ""}, {"internet", false}, {"opening", false} };
+    {
+        BC_LOCK;
+        g_grantedIps.clear(); g_viewerSince.clear();
+        g_bcState = { {"active", false}, {"port", BROADCAST_PORT}, {"link", ""}, {"linkV4", ""}, {"linkV6", ""},
+                      {"lanLink", ""}, {"viewers", 0}, {"quality", ""}, {"internet", false}, {"opening", false} };
+    }
     bcPushState();
-    bcLogStream("stop: Stream beendet");
-    return g_bcState;
+    if (wasActive) bcLogStream("stop: Stream beendet");
+    return bcSnapshot();
+}
+static json stopBroadcast(bool appEnde = false) {
+    std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);
+    return bcStopCore(appEnde);
+}
+// Stopp aus einem Watchdog/Worker heraus (eigener Thread: der Aufrufer darf selbst einer der
+// Threads sein, die der Stopp abraeumt) + Fehlermeldung an die UI.
+static void bcStopFromWorker(const std::string& grund) {
+    unsigned gen = g_bcGen.load();
+    bcLogStream("stop: " + grund);
+    sendToUi("stream-error", grund);
+    std::thread([gen]() {
+        std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);
+        if (g_bcGen.load() != gen || !bcActive()) return;   // inzwischen schon gestoppt/neu gestartet
+        bcSetCopyPending(""); bcStopCore(false);
+    }).detach();
 }
 
 // Quellen-Liste (Monitore nativ + Fenster via Helfer --list). Genutzt vom IPC-Handler
@@ -2515,151 +2974,344 @@ static void srcWatchTick() {
 #define TIMER_GROUP 105   // 8s-Anwesenheits-Heartbeat
 #define TIMER_WATCH 106   // 20s-Refresh der Einzelstream-Registrierung
 static const char* GROUP_RELAY_DEFAULT = "https://k-toolz.de/gruppe.php";   // seit K-Toolz: neue Domain (gleiche Docroot, alte bleibt als API-Bruecke)
-json g_group = nullptr;                              // {code, members, relayFails} oder null (extern-deklariert weiter oben)
-static std::string g_accessKey, g_watchCode, g_prevWatchCode;
-static ULONGLONG g_prevWatchAt = 0;
+// g_group: {code, members, relayFails[, keyError]} oder null. Eigene Sperre g_groupMx - NIE zusammen
+// mit g_bcMx gehalten (Gruppen-Funktionen lesen den Stream-Zustand nur ueber die bc*-Zugriffe, die
+// g_bcMx selbst kurz nehmen, und zwar ausserhalb von g_groupMx). Unter g_groupMx nur Speicherzugriffe.
+// g_groupOpMx serialisiert die ABLAEUFE Start/Beitritt/Auto-Beitritt (Netz erlaubt - reine
+// Ablaufsperre, nie unter g_groupMx/g_bcMx genommen): vorher erzeugten ein gleichzeitiges group-start
+// und der automatische Beitritt zwei Raeume.
+static std::recursive_mutex g_groupMx;
+static json g_group = nullptr;
+static std::mutex g_groupOpMx;
+#define GROUP_LOCK std::lock_guard<std::recursive_mutex> grpLk_(g_groupMx)
+static std::string g_accessKey, g_watchCode, g_prevWatchCode;   // unter g_bcMx
+static ULONGLONG g_prevWatchAt = 0;                             // unter g_bcMx
 static std::atomic<bool> g_groupTickBusy{ false };
+static std::atomic<bool> g_lastCodeAlive{ false };   // gemerkter Code existiert beim Server noch (einmal beim Start geprueft)
+static std::mutex g_watchRegMx;                       // Einzelstream-Registrierung nie doppelt (Router-Phase vs. IP-Waechter)
 
+// Kryptografischer Zufall (BCryptGenRandom, System-RNG) als Hex.
 static std::string randHex(int bytes) {
-    static std::random_device rd; std::string o; char b[3];
-    for (int i = 0; i < bytes; ++i) { sprintf_s(b, "%02x", (unsigned)(rd() & 0xFF)); o += b; }
+    std::vector<unsigned char> b((size_t)bytes);
+    if (BCryptGenRandom(nullptr, b.data(), (ULONG)b.size(), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        std::random_device rd; for (auto& x : b) x = (unsigned char)(rd() & 0xFF);   // Rueckfall (MSVC: rand_s)
+    }
+    std::string o; char h[3];
+    for (unsigned char x : b) { sprintf_s(h, "%02x", (unsigned)x); o += h; }
     return o;
 }
 static std::string groupRelayUrl() {
-    std::string u = loadSettings().value("groupRelayUrl", "");
+    json s = loadSettings();
+    std::string u = (s.contains("groupRelayUrl") && s["groupRelayUrl"].is_string()) ? s["groupRelayUrl"].get<std::string>() : std::string();
     while (!u.empty() && (u.back() == ' ')) u.pop_back();
     return u.empty() ? GROUP_RELAY_DEFAULT : u;
+}
+// Beitritt per Link: Vermittlungsserver aus dem Link ermitteln. linkRelay bleibt leer, wenn der Text
+// kein Link ist oder auf den eigenen Server zeigt (gleicher Host; die beiden Produkt-Domains gelten als
+// derselbe Server - gleiche Docroot). Rueckgabe: Fehlercode oder "". Nur https (die Vermittlung
+// bekommt den Mitgliedsschluessel und den Tuersteher-Schluessel).
+static std::string groupLinkServer(const std::string& text, std::string& linkRelay) {
+    linkRelay.clear();
+    std::smatch m;
+    static const std::regex re("^\\s*(https?)://([A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?)(/(?:[A-Za-z0-9._~-]+/)*)(?:gruppe|stream)\\.php\\?", std::regex::icase);
+    if (!std::regex_search(text, m, re)) return "";
+    auto lower = [](std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; };
+    std::string scheme = lower(m[1]), host = lower(m[2]), path = m[3];
+    auto hostOf = [&](const std::string& u) { std::smatch h; static const std::regex rh("^\\s*https?://([^/?#]+)", std::regex::icase); return std::regex_search(u, h, rh) ? lower(h[1]) : std::string(); };
+    auto produkt = [](const std::string& h) { return h == "k-toolz.de" || h == "www.k-toolz.de" || h == "lumora-streaming.de" || h == "www.lumora-streaming.de"; };
+    std::string own = hostOf(groupRelayUrl());
+    if (host == own || (produkt(host) && produkt(own))) return "";
+    if (scheme != "https") return "bad-server";
+    linkRelay = "https://" + host + path + "gruppe.php";
+    return "";
 }
 static std::string streamShareUrl() {
     std::string u = groupRelayUrl();
     size_t p = u.rfind("gruppe.php");
     return p != std::string::npos ? u.substr(0, p) + "stream.php" : u;
 }
-static std::string groupMemberId() {
-    std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
-    json s = loadSettings();
-    std::string id = s.value("groupMemberId", "");
-    if (id.empty()) { id = randHex(6); s["groupMemberId"] = id; writeFile(settingsPath(), s.dump(2)); }
-    return id;
+// Dauerhafter Einstellungs-Wert (einmal erzeugt, danach aus dem Speicher). settingsAendern nimmt nur
+// die Einstellungs-Sperre - Aufrufer halten dabei weder g_bcMx noch g_groupMx.
+static std::string groupDauerWert(const char* key, int bytes) {
+    static std::mutex mx; static std::map<std::string, std::string> cache;
+    { std::lock_guard<std::mutex> lk(mx); auto it = cache.find(key); if (it != cache.end()) return it->second; }
+    std::string v;
+    settingsAendern([&](json& s) {
+        auto it = s.find(key);
+        if (it != s.end() && it->is_string() && !it->get<std::string>().empty()) v = it->get<std::string>();
+        else { v = randHex(bytes); s[key] = v; }
+    });
+    std::lock_guard<std::mutex> lk(mx); cache[key] = v;
+    return v;
 }
+static std::string groupMemberId() { return groupDauerWert("groupMemberId", 6); }
+// Mitgliedsschluessel mk (32 Hex, Schnittstelle zu gruppe.php): bei jedem a=update/a=leave mitgesendet.
+// Nur wer ihn kennt, darf den eigenen Mitgliedseintrag aendern oder entfernen (Pruefbericht: vorher
+// konnte jeder mit dem Code fremde Eintraege uebernehmen, umleiten und den Raum aufloesen).
+static std::string groupMemberKey() { return groupDauerWert("groupMemberKey", 16); }
+// Windows-Anmeldename, UTF-8-sicher auf 24 Zeichen (vorher Byte-substr - ein Umlaut an der Grenze ergab
+// ungueltiges UTF-8 und liess dump() werfen). Bewusst NICHT GetUserNameExW(NameDisplay): das waere der
+// volle buergerliche Name - mehr persoenliche Daten im Raum und im LAN-Beacon, nicht weniger.
 static std::string groupDisplayName() {
-    wchar_t name[64] = {}; DWORD n = 64;
-    if (GetUserNameW(name, &n) && name[0]) { std::string s = narrow(name); return s.substr(0, 24); }
+    wchar_t name[257] = {}; DWORD n = 257;
+    if (GetUserNameW(name, &n) && name[0]) { std::string s = utf8Kuerzen(narrow(name), 24); if (!s.empty()) return s; }
     return "Spieler";
 }
-// Anfrage an die Vermittlung (GET ohne / POST mit Body); niemals werfen, null bei Fehler.
+// HTTP an die Vermittlung (GET ohne / POST mit Body). Lernt aus der Date-Antwortzeile den Versatz
+// PC-Uhr <-> Server (WINHTTP_QUERY_DATE | WINHTTP_QUERY_FLAG_SYSTEMTIME, Microsoft-Doku zu
+// WinHttpQueryHeaders) fuer die Signaturpruefung (bcVerifyDoormanSig).
+struct GroupResp { int status = 0; std::string body; };
+static GroupResp groupHttp(const std::string& url8, const std::string* body, int timeoutMs) {
+    GroupResp r; std::wstring url = widen(url8);
+    URL_COMPONENTS uc{ sizeof(uc) }; wchar_t host[256] = {}, path[4096] = {};
+    uc.lpszHostName = host; uc.dwHostNameLength = 255; uc.lpszUrlPath = path; uc.dwUrlPathLength = 4095;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return r;
+    std::wstring pq = path; if (uc.dwExtraInfoLength && uc.lpszExtraInfo) pq.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    HINTERNET ses = WinHttpOpen(L"K-Toolz/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET con = ses ? WinHttpConnect(ses, host, uc.nPort, 0) : nullptr;
+    HINTERNET req = con ? WinHttpOpenRequest(con, body ? L"POST" : L"GET", pq.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0) : nullptr;
+    if (req) {
+        WinHttpSetTimeouts(req, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+        const wchar_t* hdr = body ? L"Content-Type: application/json\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
+        if (WinHttpSendRequest(req, hdr, body ? (DWORD)-1 : 0, body ? (LPVOID)body->data() : WINHTTP_NO_REQUEST_DATA,
+                body ? (DWORD)body->size() : 0, body ? (DWORD)body->size() : 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
+            DWORD st = 0, sz = sizeof(st);
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz, WINHTTP_NO_HEADER_INDEX);
+            r.status = (int)st;
+            SYSTEMTIME dt{}; DWORD dsz = sizeof(dt);
+            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_DATE | WINHTTP_QUERY_FLAG_SYSTEMTIME, WINHTTP_HEADER_NAME_BY_INDEX, &dt, &dsz, WINHTTP_NO_HEADER_INDEX)) {
+                FILETIME ft; ULARGE_INTEGER u;
+                if (SystemTimeToFileTime(&dt, &ft)) {   // FILETIME: 100 ns seit 1601 (UTC) -> Unix-Sekunden
+                    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+                    long long srv = (long long)(u.QuadPart / 10000000ULL) - 11644473600LL;
+                    long long off = srv - (long long)time(nullptr);
+                    bool warn = llabs(off) > 60 && (!g_srvTimeKnown || llabs(g_srvTimeOffset.load() - off) > 30);
+                    g_srvTimeOffset = off; g_srvTimeKnown = true;
+                    if (warn) bcLogStream("vermittlung: PC-Uhr weicht " + std::to_string(off) + " s von der Serverzeit ab - Signaturpruefung nutzt die Serverzeit");
+                }
+            }
+            for (;;) { DWORD avail = 0; if (!WinHttpQueryDataAvailable(req, &avail) || !avail) break;
+                size_t o = r.body.size(); r.body.resize(o + avail); DWORD got = 0;
+                if (!WinHttpReadData(req, &r.body[o], avail, &got)) { r.body.resize(o); break; }
+                r.body.resize(o + got); if (!got) break;
+                if (r.body.size() > 1024 * 1024) break; }
+        }
+    }
+    if (req) WinHttpCloseHandle(req); if (con) WinHttpCloseHandle(con); if (ses) WinHttpCloseHandle(ses);
+    return r;
+}
+// Anfrage an die Vermittlung; niemals werfen, null bei Fehler. HTTP 429 ohne JSON -> {error:rate-limit}.
 static json groupRelay(const std::string& action, const json& params, const json* bodyObj) {
-    std::string url = groupRelayUrl() + "?a=" + action;
-    if (params.is_object()) for (auto& [k, v] : params.items()) url += "&" + k + "=" + luart::urlEnc(v.is_string() ? v.get<std::string>() : v.dump());
-    luart::HttpResp r = bodyObj ? luart::httpPost(url, bodyObj->dump(), 8000) : luart::httpGet(url, L"", 8000);
-    json j = json::parse(r.body, nullptr, false);
-    return j.is_object() ? j : json(nullptr);
+    try {
+        std::string url = groupRelayUrl() + "?a=" + action;
+        if (params.is_object()) for (auto& [k, v] : params.items()) url += "&" + k + "=" + luart::urlEnc(v.is_string() ? v.get<std::string>() : jdump(v));
+        std::string body = bodyObj ? jdump(*bodyObj) : std::string();
+        GroupResp r = groupHttp(url, bodyObj ? &body : nullptr, 8000);
+        json j = json::parse(r.body, nullptr, false);
+        if (j.is_object()) return j;
+        if (r.status == 429) return { {"ok", false}, {"error", "rate-limit"} };
+    } catch (...) {}
+    return json(nullptr);
 }
+static std::string relayErr(const json& r) {
+    return (r.is_object() && r.contains("error") && r["error"].is_string()) ? r["error"].get<std::string>() : std::string("relay-unreachable");
+}
+static bool relayOk(const json& r) { return r.is_object() && r.contains("ok") && r["ok"] == true; }
+static std::string ensureAccessKey() { BC_LOCK; if (g_accessKey.empty()) g_accessKey = randHex(16); return g_accessKey; }   // Tuersteher-Schluessel je Session
 static json groupSelfEntry() {
-    if (g_accessKey.empty()) g_accessKey = randHex(16);   // Tuersteher-Schluessel je Session
-    return { {"id", groupMemberId()}, {"name", groupDisplayName()},
-             {"linkV4", g_bcState.value("linkV4", "").empty() ? json(nullptr) : json(g_bcState.value("linkV4", ""))},
-             {"linkV6", g_bcState.value("linkV6", "").empty() ? json(nullptr) : json(g_bcState.value("linkV6", ""))},
-             {"streaming", g_bcState.value("active", false)}, {"vk", g_accessKey} };
+    std::string vk = ensureAccessKey();
+    std::string l4 = bcStr("linkV4"), l6 = bcStr("linkV6");
+    return { {"id", groupMemberId()}, {"mk", groupMemberKey()}, {"name", groupDisplayName()},
+             {"linkV4", l4.empty() ? json(nullptr) : json(l4)}, {"linkV6", l6.empty() ? json(nullptr) : json(l6)},
+             {"streaming", bcActive()}, {"vk", vk} };
 }
+static json groupLeaveBody() { return { {"id", groupMemberId()}, {"mk", groupMemberKey()} }; }
+static std::string groupLastCodeSetting() {   // typgeprueft (value() wirft bei falschem Typ)
+    json s = loadSettings(); auto it = s.find("groupLastCode");
+    return (it != s.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
+static bool groupIsActive() { GROUP_LOCK; return !g_group.is_null(); }
+static std::string groupCode() { GROUP_LOCK; return g_group.is_null() ? std::string() : g_group.value("code", ""); }
 static json groupPublicState() {
-    if (g_group.is_null()) return { {"active", false}, {"lastCode", loadSettings().value("groupLastCode", "")} };
+    json g; { GROUP_LOCK; g = g_group; }
+    if (g.is_null()) return { {"active", false}, {"lastCode", groupLastCodeSetting()}, {"lastCodeAlive", g_lastCodeAlive.load()} };
+    std::string self = groupMemberId();
     json members = json::array();
-    for (auto& m : g_group.value("members", json::array()))
-        members.push_back({ {"id", m.value("id", "")}, {"name", m.value("name", "")},
-                            {"isSelf", m.value("id", "") == groupMemberId()}, {"streaming", m.value("streaming", true)} });
-    return { {"active", true}, {"code", g_group.value("code", "")},
-             {"link", groupRelayUrl() + "?code=" + g_group.value("code", "")},
-             {"members", members}, {"relayUnreachable", g_group.value("relayFails", 0) > 0} };
+    if (g.contains("members") && g["members"].is_array())
+        for (auto& m : g["members"]) {
+            if (!m.is_object()) continue;
+            auto sv = [&](const char* k) { auto it = m.find(k); return (it != m.end() && it->is_string()) ? it->get<std::string>() : std::string(); };
+            bool streaming = !m.contains("streaming") || !m["streaming"].is_boolean() || m["streaming"].get<bool>();
+            members.push_back({ {"id", sv("id")}, {"name", utf8Kuerzen(sv("name"), 24)}, {"isSelf", sv("id") == self}, {"streaming", streaming} });
+        }
+    return { {"active", true}, {"code", g.value("code", "")},
+             {"link", groupRelayUrl() + "?code=" + g.value("code", "")},
+             {"members", members}, {"relayUnreachable", g.value("relayFails", 0) > 0},
+             {"keyError", g.value("keyError", false)} };   // bad-key: der Server erkennt unseren Mitgliedsschluessel nicht
 }
 static void groupPushState() { sendToUi("group-status", groupPublicState()); }
-static std::string bcShareUrl();   // Definition weiter unten (braucht g_watchCode)
+static std::string bcShareUrl() {
+    std::string gc = groupCode();
+    if (!gc.empty()) return groupRelayUrl() + "?code=" + gc;
+    std::string wc; { BC_LOCK; wc = g_watchCode; }
+    if (!wc.empty()) return streamShareUrl() + "?s=" + wc;
+    return "";
+}
+// Gruppe lokal uebernehmen (nach erfolgreichem update) + Heartbeat/LAN-Beacon.
+static json groupAdopt(const std::string& code, const json& members) {
+    { GROUP_LOCK; g_group = { {"code", code}, {"members", members.is_array() ? members : json::array()}, {"relayFails", 0} }; }
+    settingsAendern([&](json& s) { s["groupLastCode"] = code; });
+    g_lastCodeAlive = true;
+    uiTimer(TIMER_GROUP, 8000);
+    lulan::beaconStart(code, groupDisplayName(), groupMemberId());   // eigene Gruppe im LAN bewerben
+    groupPushState();
+    std::string su = bcShareUrl(); if (!su.empty() && bcActive()) { bcSet("link", su); bcPushState(); }
+    return groupPublicState();
+}
 // Beitritts-Kern (Code ist bereits validiert, eigener Stream laeuft): Vermittlung updaten,
 // Gruppe uebernehmen, Heartbeat/LAN-Beacon starten. Genutzt vom IPC-Handler "group-join"
 // UND vom Auto-Join des Router-Threads (zweiter eigener PC im selben Netz).
 static json groupJoinCode(const std::string& code) {
+    if (!lulan::validCode(code)) return { {"active", false}, {"error", "bad-code"} };
+    std::lock_guard<std::mutex> op(g_groupOpMx);
+    if (groupIsActive()) return { {"active", false}, {"error", "already-in-group"} };
     json self = groupSelfEntry();
     json r = groupRelay("update", { {"code", code} }, &self);
-    if (!r.is_object() || !r.value("ok", false)) return { {"active", false}, {"error", r.is_object() ? r.value("error", "relay-unreachable") : "relay-unreachable"} };
-    g_group = { {"code", code}, {"members", r.value("members", json::array())}, {"relayFails", 0} };
-    settingsAendern([&](json& s) { s["groupLastCode"] = code; });
-    SetTimer(g_hwnd, TIMER_GROUP, 8000, nullptr);
-    lulan::beaconStart(g_group.value("code", ""), groupDisplayName(), groupMemberId());   // eigene Gruppe im LAN bewerben
-    groupPushState();
-    g_bcState["link"] = bcShareUrl(); bcPushState();
-    return groupPublicState();
+    if (!relayOk(r)) return { {"active", false}, {"error", relayErr(r)} };   // u.a. bad-key, rate-limit, no-room, room-full
+    return groupAdopt(code, r.value("members", json::array()));
 }
-static std::string bcShareUrl() {
-    if (!g_group.is_null()) return groupRelayUrl() + "?code=" + g_group.value("code", "");
-    if (!g_watchCode.empty()) return streamShareUrl() + "?s=" + g_watchCode;
-    return "";
-}
-static void groupTickOnce() {
-    if (g_group.is_null()) return;
+// Gruppe gruenden (Stream ggf. mit hochziehen, Router-Phase abwarten). g_group wird erst gesetzt,
+// wenn alles steht - vorher konnte eine Ausnahme (dump) die Shell halb "in der Gruppe" lassen.
+static json groupStart() {
+    std::lock_guard<std::mutex> op(g_groupOpMx);
+    if (groupIsActive()) return groupPublicState();
+    if (!bcActive()) {   // Ein-Klick: Stream automatisch mit hochziehen
+        startBroadcast();
+        if (!bcActive()) return { {"active", false}, {"error", "stream-start-failed"} };
+    }
+    for (int i = 0; i < 40 && bcActive() && bcBool("opening", true); ++i) Sleep(500);   // Router-Phase abwarten (linkV4/V6!)
+    json empty = json::object();
+    json c = groupRelay("create", json::object(), &empty);
+    std::string code = (c.is_object() && c.contains("code") && c["code"].is_string()) ? c["code"].get<std::string>() : "";
+    if (!relayOk(c) || !lulan::validCode(code)) return { {"active", false}, {"error", relayErr(c)} };
     json self = groupSelfEntry();
-    json r = groupRelay("update", { {"code", g_group.value("code", "")} }, &self);
-    if (r.is_object() && r.value("ok", false)) {
-        g_group["relayFails"] = 0;
-        g_group["members"] = r.value("members", json::array());
-        groupPushState();
-        return;
+    json r = groupRelay("update", { {"code", code} }, &self);
+    if (!relayOk(r)) return { {"active", false}, {"error", relayErr(r)} };
+    return groupAdopt(code, r.value("members", json::array()));
+}
+// Heartbeat (nur ueber groupTickGuarded - nie doppelt, auch nicht vom IP-Waechter an der Sperre vorbei).
+static void groupTickOnce() {
+    std::string code = groupCode();
+    if (code.empty()) return;
+    json self = groupSelfEntry();
+    json r = groupRelay("update", { {"code", code} }, &self);
+    bool ende = false;
+    {
+        GROUP_LOCK;
+        // Gruppe inzwischen verlassen/gewechselt: Antwort verwerfen. Vorher machte g_group["relayFails"]=0
+        // aus dem null-Wert ein Objekt ohne Code ("auferstandene" Gruppe, Beitritt dann already-in-group).
+        if (g_group.is_null() || g_group.value("code", "") != code) return;
+        std::string err = relayErr(r);
+        if (relayOk(r)) { g_group["relayFails"] = 0; g_group["keyError"] = false; g_group["members"] = r.value("members", json::array()); }
+        else if (r.is_object() && err == "no-room") { g_group = nullptr; ende = true; }   // TTL abgelaufen -> lokal beenden
+        else if (r.is_object() && err == "bad-key") g_group["keyError"] = true;           // Fehler melden, Gruppe NICHT beenden
+        else if (r.is_object() && err == "rate-limit") return;                            // spaeter erneut (naechster Takt), kein Zaehler
+        else g_group["relayFails"] = g_group.value("relayFails", 0) + 1;
     }
-    if (r.is_object() && r.value("error", "") == "no-room") {   // TTL abgelaufen -> lokal beenden
-        KillTimer(g_hwnd, TIMER_GROUP); lulan::beaconStop();   // LAN-Beacon einstellen (weiter lauschen)
-        g_group = nullptr;
-        groupPushState();
-        return;
-    }
-    g_group["relayFails"] = g_group.value("relayFails", 0) + 1;
+    if (ende) { uiTimer(TIMER_GROUP, 0); lulan::beaconStop(); }   // LAN-Beacon einstellen (weiter lauschen)
     groupPushState();
+}
+static void groupTickGuarded() {
+    if (g_groupTickBusy.exchange(true)) return;
+    std::thread([]() { try { groupTickOnce(); } catch (...) {} g_groupTickBusy = false; }).detach();
+}
+// Gruppe verlassen. synchron (App-Ende): leave mit kurzem Zeitlimit abwarten - der abgekoppelte
+// Thread wurde vorher vom Prozessende abgeschnitten, die Raumdatei blieb bis zur Server-TTL stehen.
+static json groupLeave(bool synchron, DWORD limitMs) {
+    std::string code;
+    { GROUP_LOCK; if (g_group.is_null()) return groupPublicState(); code = g_group.value("code", ""); g_group = nullptr; }
+    uiTimer(TIMER_GROUP, 0); lulan::beaconStop();   // LAN-Beacon einstellen (weiter lauschen)
+    json leave = groupLeaveBody();
+    auto fertig = std::make_shared<std::atomic<bool>>(false);
+    std::thread([code, leave, fertig]() { groupRelay("leave", { {"code", code} }, &leave); *fertig = true; }).detach();
+    if (synchron) { ULONGLONG t0 = GetTickCount64(); while (!*fertig && GetTickCount64() - t0 < limitMs) Sleep(25); }
+    else { ULONGLONG t0 = GetTickCount64(); while (!*fertig && GetTickCount64() - t0 < 8500) Sleep(25); }   // Worker-Kanal: wie vorher auf die Antwort warten
+    groupPushState();
+    std::string su = bcShareUrl();
+    if (bcActive()) { if (!su.empty()) bcSet("link", su); else if (!bcStr("linkV4").empty()) bcSet("link", bcStr("linkV4")); bcPushState(); }
+    return groupPublicState();
 }
 // Teilen-URL (stream.php?s=CODE) registrieren - Logik 1:1 inkl. 5-Min-Code-Karenz.
 static void bcRegisterWatchLink() {
-    if (!g_watchCode.empty()) { std::string su = bcShareUrl(); if (!su.empty()) { g_bcState["link"] = su; bcPushState(); } return; }
-    if (g_bcState.value("linkV4", "").empty() && g_bcState.value("linkV6", "").empty()) return;   // nur LAN
+    std::lock_guard<std::mutex> reg(g_watchRegMx);
+    unsigned gen = g_bcGen.load();
+    if (bcHasWatchCode()) { std::string su = bcShareUrl(); if (!su.empty() && bcSetIfGen(gen, { {"link", su} })) bcPushState(); return; }
+    if (bcStr("linkV4").empty() && bcStr("linkV6").empty()) return;   // nur LAN
     json params = json::object();
-    if (!g_prevWatchCode.empty() && GetTickCount64() - g_prevWatchAt < 300000) params["want"] = g_prevWatchCode;
+    { BC_LOCK; if (!g_prevWatchCode.empty() && GetTickCount64() - g_prevWatchAt < 300000) params["want"] = g_prevWatchCode; }
     json empty = json::object();
     json c = groupRelay("create", params, &empty);
-    if (!c.is_object() || !c.value("ok", false) || c.value("code", "").empty()) { bcLogStream("watch-link: Vermittlung nicht erreichbar -> IP-Link bleibt"); return; }
+    std::string code = (c.is_object() && c.contains("code") && c["code"].is_string()) ? c["code"].get<std::string>() : "";
+    if (!relayOk(c) || code.empty()) { bcLogStream("watch-link: Vermittlung nicht erreichbar (" + relayErr(c) + ") -> IP-Link bleibt"); return; }
     json self = groupSelfEntry();
-    json r = groupRelay("update", { {"code", c.value("code", "")} }, &self);
-    if (!r.is_object() || !r.value("ok", false)) { bcLogStream("watch-link: Registrierung fehlgeschlagen -> IP-Link bleibt"); return; }
-    if (!g_bcState.value("active", false)) { json leave = { {"id", groupMemberId()} }; groupRelay("leave", { {"code", c.value("code", "")} }, &leave); return; }
-    g_watchCode = c.value("code", "");
-    g_bcState["link"] = streamShareUrl() + "?s=" + g_watchCode;
-    bcLogStream("watch-link: " + g_bcState.value("link", ""));
-    SetTimer(g_hwnd, TIMER_WATCH, 20000, nullptr);
+    json r = groupRelay("update", { {"code", code} }, &self);
+    if (!relayOk(r)) { bcLogStream("watch-link: Registrierung fehlgeschlagen (" + relayErr(r) + ") -> IP-Link bleibt"); return; }
+    bool ok;
+    { BC_LOCK; ok = g_bcGen.load() == gen && g_bcState.value("active", false); if (ok) { g_watchCode = code; g_bcState["link"] = streamShareUrl() + "?s=" + code; } }
+    if (!ok) { json leave = groupLeaveBody(); groupRelay("leave", { {"code", code} }, &leave); return; }
+    bcLogStream("watch-link: " + bcStr("link"));
+    uiTimer(TIMER_WATCH, 20000);
     bcPushState();
 }
 // Erreichbarkeit von AUSSEN messen: stream.php?a=probe laesst den Vermittlungsserver an den im Raum
 // registrierten Adressen anklopfen (GET /instanz, id-Abgleich). Ergebnis je Weg: 1 erreichbar,
 // 0 nicht, -1 unbekannt (kein Raum, Vermittlung nicht erreichbar, Weg nicht registriert).
-static bool bcHasWatchCode() { return !g_watchCode.empty(); }
+static bool bcHasWatchCode() { BC_LOCK; return !g_watchCode.empty(); }
+static std::string bcWatchCode() { BC_LOCK; return g_watchCode; }
 static void bcRoomSyncSelf() {   // eigenen Raumeintrag (Links) sofort nachziehen
-    if (g_watchCode.empty()) return;
-    json self = groupSelfEntry(); groupRelay("update", { {"code", g_watchCode} }, &self);
+    std::string wc = bcWatchCode();
+    if (wc.empty()) return;
+    json self = groupSelfEntry(); json r = groupRelay("update", { {"code", wc} }, &self);
+    if (r.is_object() && !relayOk(r)) bcLogStream("watch-link: update -> " + relayErr(r));
 }
 static void bcProbeOutside(int& p4, int& p6) {
     p4 = -1; p6 = -1;
-    if (g_watchCode.empty()) return;
-    json r = groupRelay("probe", { {"code", g_watchCode}, {"id", groupMemberId()} }, nullptr);
-    if (!r.is_object() || !r.value("ok", false)) { bcLogStream("probe: Vermittlung antwortet nicht -> Erreichbarkeit unbekannt"); return; }
+    std::string wc = bcWatchCode();
+    if (wc.empty()) return;
+    json r = groupRelay("probe", { {"code", wc}, {"id", groupMemberId()} }, nullptr);
+    if (!relayOk(r)) { bcLogStream("probe: Vermittlung antwortet nicht -> Erreichbarkeit unbekannt"); return; }
     if (r.contains("v4") && r["v4"].is_boolean()) p4 = r["v4"].get<bool>() ? 1 : 0;
     if (r.contains("v6") && r["v6"].is_boolean()) p6 = r["v6"].get<bool>() ? 1 : 0;
 }
 // /instanz-Identitaet + Tuersteher-Schluessel (Vorwaertsdeklarationen; nicht-static wegen extern)
 std::string instanzId() { return groupMemberId(); }
-std::string instanzGroup() { return g_group.is_null() ? "" : g_group.value("code", ""); }
-std::string doormanAccessKey() { if (g_accessKey.empty() && g_bcState.value("active", false)) g_accessKey = randHex(16); return g_accessKey; }
-static void bcUnregisterWatchLink() {
-    g_accessKey.clear();   // naechster Stream bekommt einen frischen Tuersteher-Schluessel
-    KillTimer(g_hwnd, TIMER_WATCH);
-    if (!g_watchCode.empty()) {
-        g_prevWatchCode = g_watchCode; g_prevWatchAt = GetTickCount64();   // 5-Min-Karenz
-        std::string code = g_watchCode; g_watchCode.clear();
-        std::thread([code]() { json leave = { {"id", groupMemberId()} }; groupRelay("leave", { {"code", code} }, &leave); }).detach();
+std::string instanzGroup() { return groupCode(); }
+std::string doormanAccessKey() { BC_LOCK; if (g_accessKey.empty() && g_bcState.value("active", false)) g_accessKey = randHex(16); return g_accessKey; }
+static void bcUnregisterWatchLink(bool synchron) {
+    std::string code;
+    {
+        BC_LOCK;
+        g_accessKey.clear();   // naechster Stream bekommt einen frischen Tuersteher-Schluessel
+        if (!g_watchCode.empty()) { g_prevWatchCode = g_watchCode; g_prevWatchAt = GetTickCount64(); code = g_watchCode; g_watchCode.clear(); }   // 5-Min-Karenz
     }
+    uiTimer(TIMER_WATCH, 0);
+    if (code.empty()) return;
+    json leave = groupLeaveBody();
+    auto fertig = std::make_shared<std::atomic<bool>>(false);
+    std::thread([code, leave, fertig]() { groupRelay("leave", { {"code", code} }, &leave); *fertig = true; }).detach();
+    if (synchron) { ULONGLONG t0 = GetTickCount64(); while (!*fertig && GetTickCount64() - t0 < 2000) Sleep(25); }
+}
+// Einmal beim Start (Worker): existiert der gemerkte Gruppencode beim Server noch? (UI fuellt das
+// Wiederbeitritts-Feld nur dann vor - vorher wurde lastCodeAlive nie geliefert.) Ein einzelnes a=list.
+static void groupCheckLastCodeAsync() {
+    std::string code = groupLastCodeSetting();
+    if (!lulan::validCode(code)) return;
+    std::thread([code]() {
+        json r = groupRelay("list", { {"code", code} }, nullptr);
+        g_lastCodeAlive = relayOk(r);
+        if (!groupIsActive()) groupPushState();
+    }).detach();
 }
 
 // --- Modul: Tray + Hotkeys + Autostart + Deep-Link (1:1-Verhalten aus main.js) ---
@@ -3080,60 +3732,106 @@ static void stopHotkeyPollThread() {
 }
 // IP-Wechsel-Watcher (5-min-Tick, 1:1 aus main.js bcIpWatchTick): DSL-Zwangstrennung/
 // IP-Wechsel mitten im Stream nachziehen (mtx-Config, Portfreigaben, Links, Roster) +
-// IPv6-Pinhole-12h-Erneuerung (24h-Lease). Laeuft im Worker (SOAP blockiert nicht).
+// IPv6-Pinhole-12h-Erneuerung (24h-Lease) + IPv4-Lease-Erneuerung (Freigaben laufen nach 1 h ab,
+// Erneuerung nach 30 min). Laeuft im Worker (SOAP blockiert nicht), nie doppelt (g_ipWatchBusy).
+// Angeglichen an die Router-Phase: Vergleich gegen die zuletzt GESEHENEN Rohadressen (vorher gegen
+// streamLastHosts = die gefilterte, erreichbare Liste -> ein toter Weg galt alle 5 min als "Wechsel"),
+// Carrier-NAT-Erkennung, Hairpin-Pruefung, Freigaben nur ohne Carrier-NAT, Link nur bei Erfolg,
+// Pinholes VOR der Messung, Ergebnis nur fuer die eigene Stream-Sitzung (gen).
 // Steht hinter dem Gruppen-Modul, weil es bcShareUrl/groupSelfEntry/g_watchCode nutzt.
+static std::atomic<bool> g_ipWatchBusy{ false };
+static void bcIpWatchWork(unsigned gen) {
+    auto lebt = [&]() { return g_bcGen.load() == gen && bcActive(); };
+    std::string routerIp = luupnp::getExternalIp();
+    std::string ip = bcStunIPv4(); if (ip.empty()) ip = routerIp;   // wie in der Router-Phase: Internet-Sicht, nicht Router-WAN
+    std::string ip6 = luupnp::publicIPv6();
+    if (ip.empty() && ip6.empty()) return;   // gerade kein Netz -> nichts anfassen
+    json s = loadSettings();
+    bool forceV6 = s.value("streamForceIPv6", false);
+    std::string lastV4, lastV6; ULONGLONG pinAt = 0, v4At = 0; bool v4Mapped = false;
+    { BC_LOCK; if (g_bcGen.load() != gen) return; lastV4 = g_bcLastRawV4; lastV6 = g_bcLastRawV6; pinAt = g_bcPinholeSetAt; v4At = g_bcV4MappedAt; v4Mapped = g_bcV4Mapped; }
+    ULONGLONG now = GetTickCount64();
+    // Eine kurz leere Antwort (STUN/UPnP-Aussetzer) ist kein Wechsel - nur neue, nicht leere Adressen zaehlen.
+    bool changed = (!ip.empty() && ip != lastV4) || (!ip6.empty() && ip6 != lastV6);
+    bool renewPinholes = !ip6.empty() && pinAt > 0 && now - pinAt > 12ull * 3600 * 1000;
+    bool renewV4 = v4Mapped && v4At > 0 && now - v4At > 1800ull * 1000;
+    if (!changed && !renewPinholes && !renewV4) return;
+    if (!lebt()) return;
+    bool cgn = !ip.empty() && (bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != ip));
+    if (!changed) {   // nur Erneuerung - Links, Raum und Messung bleiben
+        if (renewV4 && !cgn) { bool t = false, u = false; bcMapV4(gen, t, u); bcLogStream(std::string("ipwatch: IPv4-Freigabe erneuert (tcp=") + (t ? "ok" : "nein") + " udp=" + (u ? "ok" : "nein") + ")"); }
+        if (renewPinholes) {
+            std::vector<std::string> alt; { BC_LOCK; if (g_bcGen.load() != gen) return; alt.swap(g_bcPinholeIds); }
+            for (auto& id : alt) luupnp::deletePinhole(id);
+            std::vector<std::string> ids; bool ok = bcAddPinholes(ip6, ids); bcAdoptPinholes(gen, ids, ok);
+            bcLogStream("ipwatch: IPv6-Pinholes erneuert");
+        }
+        return;
+    }
+    bcLogStream("ipwatch: oeffentliche Adresse geaendert");
+    if (cgn) { bcDeadAdd(ip); if (!routerIp.empty()) bcDeadAdd(routerIp); }
+    // IPv4: Hairpin-Pruefung wie in der Router-Phase (andere eigene Instanz unter der neuen Adresse?)
+    bool v4Occupied = false, tcpOk = false, udpOk = false;
+    if (!forceV6 && !cgn && !ip.empty()) {
+        auto r = luart::httpGet("http://" + ip + ":" + std::to_string(BROADCAST_PORT) + "/instanz", L"", 1500);
+        json j = json::parse(r.body, nullptr, false);
+        if (r.status == 200 && j.is_object() && ((j.contains("ktoolz") && j["ktoolz"] == true) || (j.contains("lumora") && j["lumora"] == true))
+            && j.contains("id") && j["id"].is_string() && j["id"].get<std::string>() != instanzId()) v4Occupied = true;
+        if (!v4Occupied && lebt()) bcMapV4(gen, tcpOk, udpOk);
+    }
+    // IPv6: Pinholes fuer die neue Adresse VOR der Messung (vorher erst danach -> Messung sah keine Freigabe)
+    bool v6Ok = false;
+    if (!ip6.empty() && lebt()) {
+        std::vector<std::string> alt; { BC_LOCK; if (g_bcGen.load() == gen) alt.swap(g_bcPinholeIds); }
+        for (auto& id : alt) luupnp::deletePinhole(id);
+        std::vector<std::string> ids; v6Ok = bcAddPinholes(ip6, ids); bcAdoptPinholes(gen, ids, v6Ok);
+        bcLogStream("ipwatch: IPv6-Pinholes neu gesetzt");
+    }
+    if (!lebt()) return;
+    { BC_LOCK; if (g_bcGen.load() == gen) { if (!ip.empty()) g_bcLastRawV4 = ip; if (!ip6.empty()) g_bcLastRawV6 = ip6; } }
+    std::string l4 = (tcpOk && udpOk && !ip.empty()) ? ("http://" + ip + ":" + std::to_string(BROADCAST_PORT) + "/") : "";
+    std::string l6 = (v6Ok && !ip6.empty()) ? ("http://[" + ip6 + "]:" + std::to_string(BROADCAST_PORT) + "/") : "";
+    if (!bcSetIfGen(gen, { {"linkV4", l4}, {"linkV6", l6} })) return;
+    if (bcHasWatchCode()) bcRoomSyncSelf();
+    else if (!l4.empty() || !l6.empty()) bcRegisterWatchLink();
+    // Neue Adresse -> Erreichbarkeit neu messen (wie in der Router-Phase); ein tot gewordener Weg
+    // verschwindet aus Link, Raum und Anzeige, statt Zuschauer ins Leere laufen zu lassen.
+    int p4 = -1, p6 = -1;
+    if (!l4.empty() || !l6.empty()) bcProbeOutside(p4, p6);
+    if (cgn) p4 = 0;
+    if (!lebt()) return;
+    bool r4 = !l4.empty() && p4 != 0, r6 = !l6.empty() && p6 != 0;
+    if (!r4) l4 = "";
+    if (!r6) l6 = "";
+    json patch = { {"linkV4", l4}, {"linkV6", l6}, {"reachV4", r4}, {"reachV6", r6}, {"cgn", cgn},
+                   {"internet", r4 || r6}, {"ipv6Only", !r4 && r6}, {"noInbound", cgn && !r6} };
+    std::string su = (r4 || r6) ? bcShareUrl() : std::string();
+    patch["link"] = !su.empty() ? su : (!l4.empty() ? l4 : (!l6.empty() ? l6 : (!ip.empty() ? "http://" + ip + ":" + std::to_string(BROADCAST_PORT) + "/" : std::string())));
+    if (!bcSetIfGen(gen, patch)) return;
+    if ((p4 == 0 || p6 == 0) && bcHasWatchCode()) bcRoomSyncSelf();   // toten Weg sofort aus dem Raum nehmen
+    // ICE-Hosts fuer den Relay: nur Adressen, die nicht als unerreichbar gemessen wurden
+    std::vector<std::string> fresh, cur;
+    if (!forceV6 && !ip.empty() && p4 != 0) fresh.push_back(ip);
+    if (!ip6.empty() && p6 != 0) fresh.push_back(ip6);
+    if (s.contains("streamLastHosts") && s["streamLastHosts"].is_array())
+        for (auto& h : s["streamLastHosts"]) if (h.is_string()) cur.push_back(h.get<std::string>());
+    if (!fresh.empty() && fresh != cur) {
+        bcWriteMtxConfig(fresh);   // mediamtx-Hot-Reload
+        bcPushIceConfig(fresh);    // nativer Relay: Push (Sessions bleiben verbunden)
+        settingsAendern([&](json& s2) { json arr = json::array(); for (auto& h : fresh) arr.push_back(h); s2["streamLastHosts"] = arr; });   // ohne g_bcMx
+    }
+    auto pw = [](int p) { return p < 0 ? "unbekannt" : (p ? "ja" : "nein"); };
+    bcLogStream(std::string("ipwatch: erreichbarkeit v4=") + pw(p4) + " v6=" + pw(p6) + (v4Occupied ? " (IPv4 belegt von anderer Instanz)" : "") + (cgn ? " (Carrier-NAT)" : ""));
+    bcPushState();
+    if (groupIsActive()) { groupPushState(); groupTickGuarded(); }   // ueber die Busy-Sperre, nie doppelt
+}
 static void bcIpWatchTick() {
-    if (!g_bcState.value("active", false) || g_bcState.value("opening", true)) return;
-    std::thread([]() {
-        std::string routerIp = luupnp::getExternalIp();
-        std::string ip = bcStunIPv4(); if (ip.empty()) ip = routerIp;   // wie in der Router-Phase: Internet-Sicht, nicht Router-WAN
-        std::string ip6 = luupnp::publicIPv6();
-        json s = loadSettings();
-        bool forceV6 = s.value("streamForceIPv6", false);
-        std::vector<std::string> hosts;
-        if (!forceV6 && !ip.empty()) hosts.push_back(ip);
-        if (!ip6.empty()) hosts.push_back(ip6);
-        if (hosts.empty()) return;   // gerade kein Netz -> nichts anfassen
-        std::vector<std::string> cur;
-        for (auto& h : s.value("streamLastHosts", json::array())) if (h.is_string()) cur.push_back(h.get<std::string>());
-        bool changed = hosts != cur;
-        bool renewPinholes = !ip6.empty() && g_bcPinholeSetAt > 0 && GetTickCount64() - g_bcPinholeSetAt > 12ull * 3600 * 1000;
-        if (!changed && !renewPinholes) return;
-        if (changed) {
-            bcLogStream("ipwatch: oeffentliche Adresse geaendert");
-            bcWriteMtxConfig(hosts);   // mediamtx-Hot-Reload
-            bcPushIceConfig(hosts);    // nativer Relay: Push (Sessions bleiben verbunden)
-            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
-            json s2 = loadSettings(); json arr = json::array(); for (auto& h : hosts) arr.push_back(h);
-            s2["streamLastHosts"] = arr; writeFile(settingsPath(), s2.dump(2));
-            if (!forceV6 && !ip.empty()) { luupnp::mapPort(BROADCAST_PORT, "TCP", "StreamToFriend"); luupnp::mapPort(MTX_ICE_UDP, "UDP", "StreamToFriend Medien"); }
-            std::string l4 = ip.empty() ? g_bcState.value("linkV4", "") : ("http://" + ip + ":" + std::to_string(BROADCAST_PORT) + "/");
-            std::string l6 = ip6.empty() ? g_bcState.value("linkV6", "") : ("http://[" + ip6 + "]:" + std::to_string(BROADCAST_PORT) + "/");
-            g_bcState["linkV4"] = l4; g_bcState["linkV6"] = l6;
-            std::string su = bcShareUrl(); g_bcState["link"] = !su.empty() ? su : (!l4.empty() ? l4 : l6);   // Watch-URL bewahren (haengt am Code)
-            if (!g_watchCode.empty()) { json self = groupSelfEntry(); groupRelay("update", { {"code", g_watchCode} }, &self); }
-            else if (g_bcState.value("internet", false)) bcRegisterWatchLink();
-            // Neue Adresse -> Erreichbarkeit neu messen (wie in der Router-Phase); ein tot gewordener Weg
-            // verschwindet aus Link, Raum und Anzeige, statt Zuschauer ins Leere laufen zu lassen.
-            int p4 = -1, p6 = -1; bcProbeOutside(p4, p6);
-            bool r4 = !l4.empty() && p4 != 0, r6 = !l6.empty() && p6 != 0;
-            bool cgn = !ip.empty() && (bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != ip));
-            if (!r4) l4 = "";
-            if (!r6) l6 = "";
-            g_bcState["linkV4"] = l4; g_bcState["linkV6"] = l6; g_bcState["reachV4"] = r4; g_bcState["reachV6"] = r6; g_bcState["cgn"] = cgn;
-            g_bcState["internet"] = r4 || r6; g_bcState["ipv6Only"] = !r4 && r6; g_bcState["noInbound"] = cgn && !r6;
-            if ((p4 == 0 || p6 == 0) && !g_watchCode.empty()) { json self = groupSelfEntry(); groupRelay("update", { {"code", g_watchCode} }, &self); }
-            auto pw = [](int p) { return p < 0 ? "unbekannt" : (p ? "ja" : "nein"); };
-            bcLogStream(std::string("ipwatch: erreichbarkeit v4=") + pw(p4) + " v6=" + pw(p6) + " (Router " + (routerIp.empty() ? "-" : routerIp) + ", Internet " + (ip.empty() ? "-" : ip) + (cgn ? ", Carrier-NAT" : "") + ")");
-            bcPushState();
-            if (!g_group.is_null()) { groupPushState(); groupTickOnce(); }
-        }
-        if (!ip6.empty() && (changed || renewPinholes)) {   // Pinholes neu/erneuern
-            for (auto& id : g_bcPinholeIds) luupnp::deletePinhole(id);
-            g_bcPinholeIds.clear();
-            if (bcAddPinholes(ip6)) g_bcPinholeSetAt = GetTickCount64();
-            bcLogStream("ipwatch: IPv6-Pinholes " + std::string(changed ? "neu gesetzt" : "erneuert"));
-        }
+    if (!bcActive() || bcBool("opening", true)) return;
+    if (g_ipWatchBusy.exchange(true)) return;
+    unsigned gen = g_bcGen.load();
+    std::thread([gen]() {
+        try { bcIpWatchWork(gen); } catch (...) { bcLogStream("ipwatch: Ausnahme abgefangen"); }
+        g_ipWatchBusy = false;
     }).detach();
 }
 static void createTray() {
@@ -3181,11 +3879,12 @@ static void destroyTray() {
 // Router-Phase (nach der stream.php-Registrierung - Erfolg ODER Fehlschlag), denn der Link
 // durchlaeuft zwei Stufen (roher IP-Link -> schoene stream.php-URL). Vorher zu kopieren
 // gaebe dem Nutzer genau die falsche (rohe) Adresse.
-std::string g_bcCopyPending;   // "" | "ui" | "hotkey" (extern-deklariert weiter oben)
+// g_bcCopyPending ist oben (unter g_bcMx) definiert; hier nur Kopie unter Sperre, Zwischenablage/
+// Balloon/UI-Nachricht ausserhalb.
 static void bcMaybeCopyLink() {
-    if (g_bcCopyPending.empty()) return;
-    std::string mode = g_bcCopyPending; g_bcCopyPending.clear();
-    std::string link = g_bcState.value("link", "");
+    std::string mode, link;
+    { BC_LOCK; if (g_bcCopyPending.empty()) return; mode = g_bcCopyPending; g_bcCopyPending.clear();
+      auto it = g_bcState.find("link"); if (it != g_bcState.end() && it->is_string()) link = it->get<std::string>(); }
     if (link.empty()) return;
     if (mode == "hotkey") {
         // Nutzer ist im Spiel, UI unsichtbar -> Win32-Clipboard (fokus-unabhaengig) + Tray-Balloon.
@@ -5652,16 +6351,14 @@ static void rebuildKbHotkeys() {
 static void doStreamHotkey(HWND fg) {
     if (!fg || fg == g_hwnd || fg == g_osdHwnd) fg = g_prevGameHwnd;
     std::thread([fg]() {
-        bool wasActive = g_bcState.value("active", false);
-        if (wasActive) { g_bcCopyPending.clear(); stopBroadcast(); }
+        bool wasActive = bcActive();
+        if (wasActive) { bcSetCopyPending(""); stopBroadcast(); }
         else {
             if (fg && IsWindow(fg)) {
-                std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
-                json s2 = loadSettings(); s2["streamSource"] = "window:" + std::to_string((long long)(intptr_t)fg);
-                writeFile(settingsPath(), s2.dump(2));
+                settingsAendern([&](json& s2) { s2["streamSource"] = "window:" + std::to_string((long long)(intptr_t)fg); });   // ohne g_bcMx
                 sendToUi("stream-source-changed", json::object());   // UI zieht die Quellen-Anzeige nach
             }
-            g_bcCopyPending = "hotkey"; startBroadcast();   // Link nach Router-Phase in die Zwischenablage + Tray-Balloon (Nutzer ist im Spiel)
+            bcSetCopyPending("hotkey"); startBroadcast();   // Link nach Router-Phase in die Zwischenablage + Tray-Balloon (Nutzer ist im Spiel)
         }
         sendToUi("stream-toggle-sound", { {"on", !wasActive} });   // akustische Rueckmeldung - man sieht die UI nicht
     }).detach();
@@ -5822,7 +6519,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     // liegt bereits am normalen Pfad. -> neue Exe starten, dann selbst beenden.
     // Waehrend eines laufenden Streams NICHT neu starten (Zuschauer wuerden abbrechen).
     if (channel == "restart-app") {
-        if (g_bcState.value("active", false)) return json{ {"ok", false}, {"streaming", true} };
+        if (bcActive()) return json{ {"ok", false}, {"streaming", true} };
         std::wstring exe = exeDir() + L"\\k-toolz.exe";
         // Der Nachfolger MUSS auf unser Prozessende warten: sonst laeuft er in die
         // Einzelinstanz-Sperre (CreateMutexW unten in wWinMain), findet uns noch am Leben,
@@ -5888,10 +6585,10 @@ static json handleChannel(const std::string& channel, const json& args) {
                 "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman" };
             bool touch = false;
             for (auto& [k, v] : upd.items()) if (k.rfind("stream", 0) == 0 && !noRestart.count(k)) touch = true;
-            if (upd.value("streamAdaptive", true) == false && g_adaptLevel > 0 && g_bcState.value("active", false)) {
+            if (upd.value("streamAdaptive", true) == false && g_adaptLevel > 0 && bcActive()) {
                 g_adaptLevel = 0; g_adaptUpAt = 0; g_adaptUpHold = 0; touch = true;   // zurueck zur vollen Bitrate
             }
-            if (touch && g_bcState.value("active", false)) SetTimer(g_hwnd, TIMER_BCAPPLY, 500, nullptr);   // debounced
+            if (touch && bcActive()) SetTimer(g_hwnd, TIMER_BCAPPLY, 500, nullptr);   // debounced
             // Systemseitige Einstellungen sofort anwenden (wie der Electron-Handler)
             if (upd.contains("autostart") || upd.contains("startMinimized")) applyAutostart();
             if (upd.contains("minimizeToTray")) { if (upd.value("minimizeToTray", false)) createTray(); else destroyTray(); }
@@ -6017,54 +6714,83 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "start-broadcast") {
         // {copyLink:true} vom Start-Klick der UI: Link nach der Router-Phase automatisch in
         // die Zwischenablage (1:1 Electron-Verhalten; die UI zeigt Toast + gruenes Blinken).
-        g_bcCopyPending = (args.size() >= 1 && args[0].is_object() && args[0].value("copyLink", false)) ? "ui" : "";
+        bool copy = args.size() >= 1 && args[0].is_object() && args[0].contains("copyLink") && args[0]["copyLink"] == true;
+        bcSetCopyPending(copy ? "ui" : "");
         return startBroadcast();
     }
-    if (channel == "stop-broadcast") { g_bcCopyPending.clear(); return stopBroadcast(); }
+    if (channel == "stop-broadcast") { bcSetCopyPending(""); return stopBroadcast(); }
     if (channel == "queue-copy-link") {   // Kopier-Klick waehrend der Router-Phase: vormerken (s. bcMaybeCopyLink)
-        if (!g_bcState.value("active", false)) return { {"ok", false} };
-        g_bcCopyPending = "ui";
-        if (!g_bcState.value("opening", true)) bcMaybeCopyLink();   // Link schon final (Race mit dem Klick) -> sofort
+        if (!bcActive()) return { {"ok", false} };
+        bcSetCopyPending("ui");
+        if (!bcBool("opening", true)) bcMaybeCopyLink();   // Link schon final (Race mit dem Klick) -> sofort
         return { {"ok", true} };
     }
-    if (channel == "broadcast-status") return g_bcState;
+    if (channel == "broadcast-status") return bcSnapshot();
     if (channel == "list-viewers") {
+        // since = erster Sichtzeitpunkt der Relay-Session (stabil, vorher bei jeder Abfrage "jetzt");
+        // name dekodiert + UTF-8-sicher gekuerzt (vorher rohes %-kodiertes Query-Stueck), vid fuer die Sperre.
         json out = json::array();
-        for (auto& s : bcMtxReaders()) {
-            std::string ip = bcExtractIp(s.value("remoteCandidate", ""));
-            std::string name; std::string q = s.value("query", "");
-            size_t np = q.find("name="); if (np != std::string::npos) { name = q.substr(np + 5); size_t amp = name.find('&'); if (amp != std::string::npos) name = name.substr(0, amp); }
-            out.push_back({ {"id", s.value("id", "")}, {"ip", ip.empty() ? "(verbindet\xE2\x80\xA6)" : ip}, {"ua", bcUaShort(s.value("userAgent", ""))},
-                            {"since", (long long)time(nullptr) * 1000}, {"bytes", s.value("bytesSent", 0ll)}, {"name", name} });
+        json readers = bcMtxReaders();
+        std::map<std::string, long long> since; { BC_LOCK; since = g_viewerSince; }
+        long long nowMs = (long long)time(nullptr) * 1000;
+        for (auto& s : readers) {
+            if (!s.is_object()) continue;
+            auto sv = [&](const char* k) { auto it = s.find(k); return (it != s.end() && it->is_string()) ? it->get<std::string>() : std::string(); };
+            std::string id = sv("id"), ip = bcExtractIp(sv("remoteCandidate")), q = sv("query");
+            std::string name = utf8Kuerzen(urlDecode(queryRaw(q, "name")), 24);
+            std::string vid = urlDecode(queryRaw(q, "vid")); if (!vidGueltig(vid)) vid.clear();
+            auto it = since.find(id);
+            long long bytes = (s.contains("bytesSent") && s["bytesSent"].is_number()) ? s["bytesSent"].get<long long>() : 0;
+            out.push_back({ {"id", id}, {"ip", ip.empty() ? "(verbindet\xE2\x80\xA6)" : ip}, {"ua", bcUaShort(sv("userAgent"))},
+                            {"since", it != since.end() ? it->second : nowMs}, {"bytes", bytes}, {"name", name}, {"vid", vid} });
         }
         return out;
     }
     if (channel == "kick-viewer" && args.size() >= 1 && args[0].is_string()) {
-        // (id, ip, block): bei block die IP fuer diese Sitzung sperren (wie Electron)
-        if (args.size() >= 3 && args[2].is_boolean() && args[2].get<bool>() && args.size() >= 2 && args[1].is_string()) {
-            std::string ip = args[1].get<std::string>();
-            if (!ip.empty() && ip.find("verbindet") == std::string::npos) g_blockedIps.insert(ip);
+        // (id, ip, block): bei block IP UND Zuschauer-Kennung fuer diese Sitzung sperren - ueber die
+        // Vermittlung kommen alle Zuschauer mit der Server-Adresse, dort greift nur die vid.
+        std::string id = args[0].get<std::string>();
+        bool block = args.size() >= 3 && args[2].is_boolean() && args[2].get<bool>();
+        if (block) {
+            std::string ip = (args.size() >= 2 && args[1].is_string()) ? args[1].get<std::string>() : "";
+            std::string vid;
+            for (auto& s : bcMtxReaders())
+                if (s.is_object() && s.contains("id") && s["id"] == id && s.contains("query") && s["query"].is_string()) { vid = urlDecode(queryRaw(s["query"].get<std::string>(), "vid")); break; }
+            BC_LOCK;
+            if (!ip.empty() && ip.find("verbindet") == std::string::npos && g_blockedIps.size() < 1024) g_blockedIps.insert(ip);
+            if (vidGueltig(vid) && g_blockedVids.size() < 1024) g_blockedVids.insert(vid);
+            if (!ip.empty()) g_grantedIps.erase(ip);
         }
-        auto r = lusrv::proxyLocal(MTX_API_PORT, "POST", "/v3/webrtcsessions/kick/" + args[0].get<std::string>(), "", "", "");
+        std::string sid; for (unsigned char c : id) if (isalnum(c) || c == '-') sid.push_back((char)c);   // Pfadsegment: nur UUID-Zeichen
+        if (sid.empty()) return { {"ok", false} };
+        auto r = lusrv::proxyLocal(MTX_API_PORT, "POST", "/v3/webrtcsessions/kick/" + sid, "application/json", "", "{}");
         return { {"ok", r.status >= 200 && r.status < 300} };
     }
     // ---- Tuersteher-Verwaltung (1:1) ----
     if (channel == "doorman-decide" && args.size() >= 2 && args[0].is_string() && args[1].is_string()) {
         std::string vid = args[0].get<std::string>(), mode = args[1].get<std::string>();
-        if (vid.empty()) return false;
+        if (!vidGueltig(vid)) return false;
         std::string nm = "Gast";
+        // Sperrreihenfolge: g_doorMx nur fuer den Klopf-Eintrag, die Einstellungen danach OHNE g_doorMx
+        // (vorher Einstellungs-Sperre unter g_doorMx genommen).
         { std::lock_guard<std::mutex> lk(g_doorMx);
           auto it = g_knocks.find(vid);
           if (it != g_knocks.end() && !it->second.name.empty()) nm = it->second.name;
-          if (mode == "allow") { if (it != g_knocks.end()) it->second.status = "granted"; }
-          else if (mode == "deny") { if (it != g_knocks.end()) { it->second.status = "denied"; it->second.deniedAt = GetTickCount64(); } }
-          else if (mode == "always" || mode == "ban") {
-              std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
-              json s = loadSettings();
-              if (mode == "always") { s["streamRegulars"][vid] = { {"name", nm}, {"since", (long long)time(nullptr) * 1000} }; if (s.contains("streamBanned")) s["streamBanned"].erase(vid); if (it != g_knocks.end()) it->second.status = "granted"; }
-              else { s["streamBanned"][vid] = { {"name", nm}, {"since", (long long)time(nullptr) * 1000} }; if (s.contains("streamRegulars")) s["streamRegulars"].erase(vid); if (it != g_knocks.end()) { it->second.status = "denied"; it->second.deniedAt = GetTickCount64(); } }
-              writeFile(settingsPath(), s.dump(2));
+          if (it != g_knocks.end()) {
+              if (mode == "allow" || mode == "always") it->second.status = "granted";
+              else if (mode == "deny" || mode == "ban") { it->second.status = "denied"; it->second.deniedAt = GetTickCount64(); }
           }
+        }
+        nm = utf8Kuerzen(nm, 24);
+        if (mode == "always" || mode == "ban") {
+            long long now = (long long)time(nullptr) * 1000;
+            settingsAendern([&](json& s) {
+                const char* add = mode == "always" ? "streamRegulars" : "streamBanned";
+                const char* del = mode == "always" ? "streamBanned" : "streamRegulars";
+                if (!s.contains(add) || !s[add].is_object()) s[add] = json::object();
+                s[add][vid] = { {"name", nm}, {"since", now} };
+                if (s.contains(del) && s[del].is_object()) s[del].erase(vid);
+            });
         }
         bcSyncDoorman();
         return true;
@@ -6072,17 +6798,21 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "doorman-lists") {
         json s = loadSettings();
         auto toArr = [](const json& o) { json a = json::array();
-            if (o.is_object()) for (auto& [vid, v] : o.items()) a.push_back({ {"vid", vid}, {"name", v.value("name", "Gast")}, {"since", v.value("since", 0ll)} });
+            if (o.is_object()) for (auto& [vid, v] : o.items()) {
+                if (!v.is_object()) continue;
+                std::string nm = (v.contains("name") && v["name"].is_string()) ? utf8Kuerzen(v["name"].get<std::string>(), 24) : std::string();
+                long long since = (v.contains("since") && v["since"].is_number()) ? v["since"].get<long long>() : 0;
+                a.push_back({ {"vid", vid}, {"name", nm.empty() ? std::string("Gast") : nm}, {"since", since} });   // leer -> "Gast" wie bisher
+            }
             return a; };
-        return { {"regulars", toArr(s.value("streamRegulars", json::object()))}, {"banned", toArr(s.value("streamBanned", json::object()))} };
+        return { {"regulars", toArr(s.contains("streamRegulars") ? s["streamRegulars"] : json::object())}, {"banned", toArr(s.contains("streamBanned") ? s["streamBanned"] : json::object())} };
     }
     if (channel == "doorman-remove" && args.size() >= 2 && args[0].is_string() && args[1].is_string()) {
-        std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
-        json s = loadSettings();
         std::string kind = args[0].get<std::string>(), vid = args[1].get<std::string>();
-        if (kind == "regular" && s.contains("streamRegulars")) s["streamRegulars"].erase(vid);
-        else if (kind == "banned" && s.contains("streamBanned")) s["streamBanned"].erase(vid);
-        writeFile(settingsPath(), s.dump(2));
+        settingsAendern([&](json& s) {
+            const char* k = kind == "regular" ? "streamRegulars" : (kind == "banned" ? "streamBanned" : nullptr);
+            if (k && s.contains(k) && s[k].is_object()) s[k].erase(vid);
+        });
         return true;
     }
     if (channel == "preview-frame") {
@@ -6114,54 +6844,41 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "r-log") { if (args.size() >= 1 && args[0].is_string()) bcLogStream("ui: " + args[0].get<std::string>()); return nullptr; }
     if (channel == "test-connectivity") return runConnectivityTest();
     // ---- Gruppe (gruppe.php-Vermittlung) ----
-    if (channel == "group-start") {
-        if (!g_group.is_null()) return groupPublicState();
-        if (!g_bcState.value("active", false)) {   // Ein-Klick: Stream automatisch mit hochziehen
-            startBroadcast();
-            if (!g_bcState.value("active", false)) return { {"active", false}, {"error", "stream-start-failed"} };
-        }
-        for (int i = 0; i < 40 && g_bcState.value("opening", true); ++i) Sleep(500);   // Router-Phase abwarten (linkV4/V6!)
-        json empty = json::object();
-        json c = groupRelay("create", json::object(), &empty);
-        if (!c.is_object() || !c.value("ok", false) || c.value("code", "").empty()) return { {"active", false}, {"error", "relay-unreachable"} };
-        g_group = { {"code", c.value("code", "")}, {"members", json::array()}, {"relayFails", 0} };
-        json self = groupSelfEntry();
-        json r = groupRelay("update", { {"code", c.value("code", "")} }, &self);
-        if (r.is_object() && r.value("ok", false)) g_group["members"] = r.value("members", json::array());
-        settingsAendern([&](json& s) { s["groupLastCode"] = c.value("code", ""); });
-        SetTimer(g_hwnd, TIMER_GROUP, 8000, nullptr);
-        lulan::beaconStart(g_group.value("code", ""), groupDisplayName(), groupMemberId());   // eigene Gruppe im LAN bewerben
-        groupPushState();
-        g_bcState["link"] = bcShareUrl(); bcPushState();   // Teilen-Link = Grid-Link (alle Streams)
-        return groupPublicState();
-    }
+    if (channel == "group-start") return groupStart();
     if (channel == "group-join" && args.size() >= 1 && args[0].is_string()) {
-        if (!g_group.is_null()) return { {"active", false}, {"error", "already-in-group"} };
-        std::string raw = args[0].get<std::string>(); for (auto& ch : raw) ch = (char)toupper((unsigned char)ch);
+        if (groupIsActive()) return { {"active", false}, {"error", "already-in-group"} };
+        std::string orig = args[0].get<std::string>();
+        if (orig.size() > 2048) return { {"active", false}, {"error", "bad-code"} };
+        std::string raw = orig; for (auto& ch : raw) ch = (char)toupper((unsigned char)ch);
         std::smatch m; std::string code;
-        if (std::regex_search(raw, m, std::regex("[?&]CODE=([A-Z2-9]{6})\\b"))) code = m[1];
+        // Gruppenlink (?code=) ODER Einzelstream-Link (stream.php?s=) ODER nackter Code
+        if (std::regex_search(raw, m, std::regex("[?&](?:CODE|S)=([A-Z2-9]{6})(?![A-Z0-9])"))) code = m[1];
         else if (std::regex_match(raw, m, std::regex("\\s*([A-Z2-9]{6})\\s*"))) code = m[1];
-        if (code.empty()) return { {"active", false}, {"error", "bad-code"} };
-        if (!g_bcState.value("active", false)) {
-            startBroadcast();
-            if (!g_bcState.value("active", false)) return { {"active", false}, {"error", "stream-start-failed"} };
+        if (!lulan::validCode(code)) return { {"active", false}, {"error", "bad-code"} };
+        // Link von einem ANDEREN Vermittlungsserver: dessen Server uebernehmen - aber erst nach
+        // Bestaetigung in der UI (zweiter Aufruf mit {acceptServer:true}); vorher lief der Beitritt
+        // still gegen den eigenen Server und endete in no-room.
+        std::string linkRelay, oldRelay; bool relayGewechselt = false;
+        std::string lerr = groupLinkServer(orig, linkRelay);
+        if (!lerr.empty()) return { {"active", false}, {"error", lerr} };
+        if (!linkRelay.empty()) {
+            bool accept = args.size() >= 2 && args[1].is_object() && args[1].contains("acceptServer") && args[1]["acceptServer"] == true;
+            if (!accept) return { {"active", false}, {"error", "server-confirm"}, {"server", linkRelay}, {"code", code} };
+            settingsAendern([&](json& s) { if (s.contains("groupRelayUrl") && s["groupRelayUrl"].is_string()) oldRelay = s["groupRelayUrl"].get<std::string>(); s["groupRelayUrl"] = linkRelay; });
+            relayGewechselt = true;
+            bcLogStream("gruppe: Vermittlung aus dem Link uebernommen: " + linkRelay);
         }
-        for (int i = 0; i < 40 && g_bcState.value("opening", true); ++i) Sleep(500);
-        return groupJoinCode(code);
+        auto zurueck = [&]() { if (relayGewechselt) settingsAendern([&](json& s) { if (oldRelay.empty()) s.erase("groupRelayUrl"); else s["groupRelayUrl"] = oldRelay; }); };
+        if (!bcActive()) {
+            startBroadcast();
+            if (!bcActive()) { zurueck(); return { {"active", false}, {"error", "stream-start-failed"} }; }
+        }
+        for (int i = 0; i < 40 && bcActive() && bcBool("opening", true); ++i) Sleep(500);
+        json st = groupJoinCode(code);
+        if (!(st.is_object() && st.contains("active") && st["active"] == true)) zurueck();   // fehlgeschlagen -> alter Server
+        return st;
     }
-    if (channel == "group-leave") {
-        if (g_group.is_null()) return groupPublicState();
-        std::string code = g_group.value("code", "");
-        KillTimer(g_hwnd, TIMER_GROUP); lulan::beaconStop();   // LAN-Beacon einstellen (weiter lauschen)
-        g_group = nullptr;
-        json leave = { {"id", groupMemberId()} };
-        groupRelay("leave", { {"code", code} }, &leave);
-        groupPushState();
-        std::string su = bcShareUrl();
-        if (!su.empty()) g_bcState["link"] = su; else if (!g_bcState.value("linkV4", "").empty()) g_bcState["link"] = g_bcState["linkV4"];
-        bcPushState();
-        return groupPublicState();
-    }
+    if (channel == "group-leave") return groupLeave(false, 0);
     if (channel == "group-status") return groupPublicState();
     // ---- Artwork/Netz (laufen im Worker-Thread, s. onWebMessage) ----
     if (channel == "fetch-cover") {
@@ -6661,7 +7378,7 @@ static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
             json result = nullptr;
             try { result = handleChannel(channel, args); } catch (...) {}
             json resp = { {"id", id}, {"result", result} };
-            postWStr(replyWnd, replyMsg, resp.dump());
+            postWStr(replyWnd, replyMsg, jdump(resp));
             CoUninitialize();
         }).detach();
         return;
@@ -6670,7 +7387,7 @@ static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
     try { result = handleChannel(channel, args); } catch (...) {}
     if (id > 0) {
         json resp = { {"id", id}, {"result", result} };
-        postWStr(replyWnd, replyMsg, resp.dump());   // Fenster evtl. schon zu (Editor schliesst sich per invoke)
+        postWStr(replyWnd, replyMsg, jdump(resp));   // Fenster evtl. schon zu (Editor schliesst sich per invoke)
     }
 }
 
@@ -6859,6 +7576,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // (der Hotkey-Pfad macht es zusaetzlich selbst in showMainWindow).
         if (g_controller) g_controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         return 0;
+    case WM_SHELL_STREAMTIMER:   // Worker-Wunsch: Stream-/Gruppen-Timer setzen (lParam ms) bzw. loeschen (0) - nur hier auf dem UI-Thread
+        if (w == TIMER_GROUP || w == TIMER_WATCH || w == TIMER_IPWATCH || w == TIMER_VIEWER || w == TIMER_ADAPT) {
+            if (l > 0) SetTimer(h, (UINT_PTR)w, (UINT)l, nullptr); else KillTimer(h, (UINT_PTR)w);
+        }
+        return 0;
     case WM_SHELL_DOORSYNC:
         createDoormanWindow();
         bcSyncDoorman();
@@ -6899,7 +7621,24 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == TIMER_OSDHIDE) { KillTimer(h, TIMER_OSDHIDE); if (g_osdHwnd) ShowWindow(g_osdHwnd, SW_HIDE); return 0; }   // nach dem DComp-Ausblenden verstecken
         if (w == TIMER_SRCWATCH) { srcWatchTick(); return 0; }
         if (w == TIMER_ANALYZE) { analyzeTick(); return 0; }   // Ruckler-Blackbox: Heartbeat/Tail/Status
-        if (w == TIMER_BCAPPLY) { KillTimer(h, TIMER_BCAPPLY); if (g_bcState.value("active", false)) bcApplyCfg(bcStreamCfg(g_bcState.value("encoder", ""))); return 0; }
+        if (w == TIMER_BCAPPLY) {   // Einstellungen live uebernehmen - im Worker (Helfer-Neustart blockierte sonst das Fenster)
+            KillTimer(h, TIMER_BCAPPLY);
+            if (bcActive()) {
+                unsigned gen = g_bcGen.load();
+                std::thread([gen]() {
+                    try {
+                        std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);   // nie parallel zu Start/Stopp
+                        if (g_bcGen.load() != gen || !bcActive()) return;
+                        // Encoder aus den Einstellungen neu bestimmen (vorher blieb der beim Start gewaehlte
+                        // stehen - ein Encoder-Wechsel wirkte erst beim naechsten Stream)
+                        std::string enc = bcShellEncoder();
+                        if (!bcSetIfGen(gen, { {"encoder", enc} })) return;
+                        bcApplyCfg(bcStreamCfg(enc));
+                    } catch (...) { bcLogStream("bcapply: Ausnahme abgefangen"); }
+                }).detach();
+            }
+            return 0;
+        }
         // (TIMER_XINPUT entfaellt: der Hotkey-Poll laeuft jetzt im eigenen Thread, siehe startHotkeyPollThread)
         if (w == TIMER_REFOCUS) {   // Fokus nach dem asynchronen Vordergrund-Wechsel nochmal ins WebView (Gamepad ohne Mausklick)
             KillTimer(h, TIMER_REFOCUS);
@@ -6917,12 +7656,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (w == TIMER_OSDDATA) { osdDataTick(); return 0; }
         if (w == TIMER_OSDFPS) { osdFpsTick(); return 0; }
-        if (w == TIMER_GROUP) {   // Heartbeat im Worker (Netz, 8s-Timeout) - nie doppelt
-            if (!g_groupTickBusy.exchange(true)) std::thread([]() { groupTickOnce(); g_groupTickBusy = false; }).detach();
-            return 0;
-        }
-        if (w == TIMER_WATCH) {   // Einzelstream-Registrierung auffrischen
-            if (!g_watchCode.empty()) std::thread([]() { json self = groupSelfEntry(); groupRelay("update", { {"code", g_watchCode} }, &self); }).detach();
+        if (w == TIMER_GROUP) { groupTickGuarded(); return 0; }   // Heartbeat im Worker (Netz, 8s-Timeout) - nie doppelt
+        if (w == TIMER_WATCH) {   // Einzelstream-Registrierung auffrischen (nie doppelt)
+            static std::atomic<bool> busy{ false };
+            if (bcHasWatchCode() && !busy.exchange(true))
+                std::thread([]() { try { bcRoomSyncSelf(); } catch (...) {} busy = false; }).detach();
             return 0;
         }
         break;
@@ -6973,10 +7711,6 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == HK_OSD) { if (moduleActive(loadSettings(), "osd")) toggleOsdSetting(); return 0; }   // nur mit PlainOSD-Modul (s. WM_HOTKEY_CMD)
         if (w == HK_OSDEDIT) { if (g_osdEdit || moduleActive(loadSettings(), "osd")) setOsdEditMode(!g_osdEdit); return 0; }
         if (w == HK_OSDAB) { if (moduleActive(loadSettings(), "osd")) lurtss::toggleAbOsd(); return 0; }   // Alt+B: Afterburner-OSD (RTSS) toggeln
-        if (w == HK_STREAM) {   // Stream-Hotkey: an/aus (im Worker, blockiert den Hotkey nicht)
-            std::thread([]() { if (g_bcState.value("active", false)) stopBroadcast(); else startBroadcast(); }).detach();
-            return 0;
-        }
         break;
     case WM_COPYDATA: {   // Zweitinstanz reicht ihre Kommandozeile durch (Deep-Link/Fokus)
         auto* cds = (COPYDATASTRUCT*)l;
@@ -7005,18 +7739,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CLOSE:
         if (loadSettings().value("minimizeToTray", false) && !g_quitting) { osdPreviewData(false); ShowWindow(h, SW_HIDE); return 0; }   // in den Infobereich statt beenden; Reiter-Vorschau braucht keine Daten mehr
-        if (g_bcState.value("active", false)) stopBroadcast();   // Stream + Kindprozesse sauber beenden
-        if (!g_group.is_null()) {   // fullTeardown: Gruppe beim App-Ende sauber verlassen (nicht serverseitig haengen lassen)
-            // Hintergrund-Thread wie beim UPnP-Router-Abbau ein paar Zeilen weiter unten
-            // (stopBroadcast): der Aufruf geht an einen ENTFERNTEN Server mit 8s-Timeout -
-            // synchron auf dem UI-Thread blockierte das Schliessen bis zu 8s, wenn der Server
-            // langsam/nicht erreichbar ist. Bei einem echten Windows-Neustart reicht Windows'
-            // Geduld dafuer nicht (der Prozess wird zwangsbeendet, bevor der Aufruf fertig ist) -
-            // und selbst beim normalen Schliessen wirkte die App in diesem Fall eingefroren.
-            std::string code = g_group.value("code", ""); std::string mid = groupMemberId();
-            std::thread([code, mid]() { json leave = { {"id", mid} }; groupRelay("leave", { {"code", code} }, &leave); }).detach();
-            g_group = nullptr;
-        }
+        // App-Ende: Stream stoppen (Router-Abbau + Abmeldung der Teilen-URL synchron mit kurzem
+        // Zeitlimit - der abgekoppelte Thread wurde vorher vom Prozessende abgeschnitten) und die
+        // Gruppe verlassen (ebenso, hoechstens 2 s - vorher bis zu 8 s Einfrieren ODER gar nicht).
+        if (bcActive()) stopBroadcast(true);
+        if (groupIsActive()) groupLeave(true, 2000);
         destroyTray();
         // Werkbank-Fenster mit abraeumen (WM_CLOSE dort versteckt nur)
         if (g_wbCtrl) g_wbCtrl->Close();
@@ -7133,18 +7860,42 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-doorman") == 0) {
         // HMAC gegen den bekannten RFC-Testvektor + Gate-Logik pruefen. Einzigartige vid je
         // Lauf; der ban-Eintrag wird am Ende wieder aus den ECHTEN Settings entfernt.
-        std::string testVid = "testvid-" + std::to_string(GetTickCount64());
+        std::string testVid = "testvid" + std::to_string(GetTickCount64());   // nur [a-zA-Z0-9] (Schnittstelle vid)
         std::string mac = hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog");
         bool macOk = mac == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
         std::string g1 = bcApproveGate(testVid, "");        // ohne Name -> pending, KEIN Eintrag
-        std::string g2 = bcApproveGate(testVid, "Karsten"); // mit Name -> pending + Anfrage
+        std::string g2 = bcApproveGate(testVid, "Testgast"); // mit Name -> pending + Anfrage
         json dec = handleChannel("doorman-decide", json::array({ testVid, "allow" }));
-        std::string g3 = bcApproveGate(testVid, "Karsten"); // nach allow -> granted
+        std::string g3 = bcApproveGate(testVid, "Testgast"); // nach allow -> granted
         json dec2 = handleChannel("doorman-decide", json::array({ testVid, "ban" }));
-        std::string g4 = bcApproveGate(testVid, "Karsten"); // nach ban -> banned
+        std::string g4 = bcApproveGate(testVid, "Testgast"); // nach ban -> banned
         handleChannel("doorman-remove", json::array({ "banned", testVid }));   // Settings sauber hinterlassen
+        // Signatur v2 mit eigenem Schluessel (ohne laufenden Stream: g_accessKey direkt setzen)
+        { BC_LOCK; g_accessKey = "0123456789abcdef0123456789abcdef"; }
+        std::string ts = std::to_string((long long)time(nullptr) + (g_srvTimeKnown ? g_srvTimeOffset.load() : 0));
+        std::string nm = "G\xC3\xA4st+1", sdp = "v=0";
+        std::string sig2 = hmacSha256Hex("0123456789abcdef0123456789abcdef", sdp + "|" + ts + "|abc123|" + nm);
+        bool sOk = bcVerifyDoormanSig(sdp, sig2, ts, "abc123", nm);
+        bool sVidX = !bcVerifyDoormanSig(sdp, sig2, ts, "abc124", nm);      // vid getauscht -> ungueltig
+        bool sNameX = !bcVerifyDoormanSig(sdp, sig2, ts, "abc123", "Gast"); // Name getauscht -> ungueltig
+        bool sAlt = !bcVerifyDoormanSig(sdp, sig2, std::to_string(atoll(ts.c_str()) - 600), "abc123", nm);   // veraltet
+        { BC_LOCK; g_accessKey.clear(); }
+        bool dec1 = urlDecode("G%C3%A4st+1") == nm;                          // '+' bleibt '+'
+        bool vidOk = vidGueltig("abc123") && !vidGueltig("a-b") && !vidGueltig("") && !vidGueltig(std::string(33, 'a'));
+        std::string lang(30, 'x'); lang += "\xC3\xA4";
+        bool k1 = utf8Kuerzen(std::string(23, 'x') + "\xC3\xA4\xC3\xB6", 24) == std::string(23, 'x') + "\xC3\xA4";   // Umlaut an der Grenze bleibt ganz
+        bool k2 = utf8Kuerzen("a\xC3", 24) == "a" && utf8Kuerzen("a\nb", 24) == "ab" && utf8Kuerzen(lang, 24).size() == 24;
+        bool jd = !jdump(json(std::string("\xFF"))).empty();                 // ungueltiges UTF-8 wirft nicht mehr
+        std::string lr, lr2, lr3;
+        std::string le = groupLinkServer("https://example.org/gruppe.php?code=ABCDEF", lr);
+        groupLinkServer("ABCDEF", lr2);
+        std::string le3 = groupLinkServer("http://example.org/gruppe.php?code=ABCDEF", lr3);
+        bool linkOk = le.empty() && lr == "https://example.org/gruppe.php" && lr2.empty() && le3 == "bad-server";
+        auto ok = [](bool b) { return std::string(b ? "OK" : "FALSCH"); };
         std::string s = std::string("hmac=") + (macOk ? "OK" : ("FALSCH:" + mac)) +
-            " gate:" + g1 + "/" + g2 + "/" + g3 + "/" + g4 + " (erwartet pending/pending/granted/banned)\n";
+            " gate:" + g1 + "/" + g2 + "/" + g3 + "/" + g4 + " (erwartet pending/pending/granted/banned)\n" +
+            "sig2=" + ok(sOk) + " vidTausch=" + ok(sVidX) + " nameTausch=" + ok(sNameX) + " veraltet=" + ok(sAlt) +
+            " urlDecode=" + ok(dec1) + " vid=" + ok(vidOk) + " utf8=" + ok(k1 && k2) + " jdump=" + ok(jd) + " linkServer=" + ok(linkOk) + "\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
         return 0;
@@ -7197,10 +7948,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             auto cfg = luart::httpGet("http://127.0.0.1:8787/cfg");
             auto ply = luart::httpGet("http://127.0.0.1:8787/");
             auto nf = luart::httpGet("http://127.0.0.1:8787/gibtsnicht");
+            // Herkunftspruefung: fremder Origin und DNS-Rebinding (fremder Host von Loopback) -> 403;
+            // gleicher Ursprung (eigener Player) -> 200
+            auto oFremd = luart::httpGet("http://127.0.0.1:8787/instanz", L"Origin: http://example.org\r\n");
+            auto hFremd = luart::httpGet("http://127.0.0.1:8787/instanz", L"Host: example.org:8787\r\n");
+            auto oEigen = luart::httpGet("http://127.0.0.1:8787/instanz", L"Origin: http://127.0.0.1:8787\r\n");
+            auto cFremd = luart::httpGet("http://127.0.0.1:8787/cfg", L"Origin: http://example.org\r\n");
             s = "instanz=" + std::to_string(inst.status) + ":" + inst.body +
                 "\ncfg=" + std::to_string(cfg.status) + ":" + cfg.body.substr(0, 120) +
                 "\nplayer=" + std::to_string(ply.status) + " " + std::to_string(ply.body.size()) + "B" +
-                "\n404=" + std::to_string(nf.status) + "\n";
+                "\n404=" + std::to_string(nf.status) +
+                "\norigin-fremd=" + std::to_string(oFremd.status) + " (erwartet 403) host-fremd=" + std::to_string(hFremd.status) +
+                " (erwartet 403) origin-eigen=" + std::to_string(oEigen.status) + " (erwartet 200) cfg-fremd=" + std::to_string(cFremd.status) + " (erwartet 403)\n";
             g_streamSrv.stop();
         } else s = "SERVER-START FEHLGESCHLAGEN (Port belegt? Eine aeltere Version streamt gerade?)\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
@@ -7831,6 +8590,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     lubridge::init(sendToUi);                        // Eingabe-Bruecke: Push-Kanal verdrahten (Thread startet erst bei Nutzung)
     lubridge::g_diag = [](const std::string& s) { bcLogStream(s); };   // HID-Report-Diagnose ins Stream-Log (1x je Report-ID bei offenem Eingabe-Tab)
     lulan::listenStart();                            // LAN-Beacon-Empfang ab Start (fremde Gruppen sehen)
+    groupCheckLastCodeAsync();                       // einmal: lebt der gemerkte Gruppencode noch? (lastCodeAlive fuer die UI)
     SetTimer(hwnd, TIMER_LANPUSH, 5000, nullptr);    // im LAN sichtbare Gruppen an die UI
     SetTimer(hwnd, TIMER_SRCWATCH, 3000, nullptr);   // Quellen-Watcher (sources-updated bei Fensteraenderungen)
     syncOsdVisibility();   // OSD-Overlay gemaess Einstellung anzeigen

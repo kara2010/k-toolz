@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
     demux.onVideoAU = [&](const uint8_t* au, size_t len, uint64_t pts) { core.pushVideoAU(au, len, pts); };
     demux.onVideoAuAv1 = [&](const uint8_t* tu, size_t len, uint64_t pts) { core.pushVideoAuAv1(tu, len, pts); };
     demux.onAudioFrame = [&](const uint8_t* p, size_t len, uint64_t pts) { core.pushAudioFrame(p, len, pts); };
+    demux.onVideoLoss = [&](bool av1) { core.videoLoss(av1); };   // CC-Luecke: bis zum naechsten Keyframe nichts einreihen
 
     Ingest ingest;
     if (!ingest.start(ingestPort, &demux)) { printf("FEHLER: Ingest-Port %u belegt\n", ingestPort); return 2; }
@@ -54,18 +55,18 @@ int main(int argc, char** argv) {
     for (int tick = 0;; ++tick) {
         std::this_thread::sleep_for(std::chrono::seconds(10));
         core.logSessionDiag();          // je Zuschauer alle 10s (Keyframe-Tor, Sendefehler)
-        printf("relay-diag: dgram=%llu tsPkt=%llu vAU=%llu av1TU=%llu ton=%llu ccErr=%llu qDrop=%llu\n",
-               (unsigned long long)ingest.datagrams, (unsigned long long)demux.tsPackets,
-               (unsigned long long)demux.videoAUs, (unsigned long long)demux.videoAUsAv1,
-               (unsigned long long)demux.audioFrames, (unsigned long long)demux.ccErrors,
-               (unsigned long long)core.queueDropped());
+        printf("relay-diag: dgram=%llu tsPkt=%llu vAU=%llu av1TU=%llu ton=%llu ccErr=%llu auDrop=%llu qDrop=%llu\n",
+               (unsigned long long)ingest.datagrams.load(), (unsigned long long)demux.tsPackets.load(),
+               (unsigned long long)demux.videoAUs.load(), (unsigned long long)demux.videoAUsAv1.load(),
+               (unsigned long long)demux.audioFrames.load(), (unsigned long long)demux.ccErrors.load(),
+               (unsigned long long)demux.droppedAUs.load(), (unsigned long long)core.queueDropped());
         if (tick % 6 != 5) continue;    // Gesamtstatus weiter nur 1x/min
         uint64_t aus = demux.videoAUs;
         printf("relay: %llu AUs (+%llu/min), %llu AV1-TUs, %llu Ton, %zu Zuschauer, ccErr=%llu\n",
                (unsigned long long)aus, (unsigned long long)(aus - lastAUs),
-               (unsigned long long)demux.videoAUsAv1,
-               (unsigned long long)demux.audioFrames, core.listSessions().size(),
-               (unsigned long long)demux.ccErrors);
+               (unsigned long long)demux.videoAUsAv1.load(),
+               (unsigned long long)demux.audioFrames.load(), core.listSessions().size(),
+               (unsigned long long)demux.ccErrors.load());
         lastAUs = aus;
     }
 }

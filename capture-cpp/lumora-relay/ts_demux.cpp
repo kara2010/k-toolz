@@ -36,30 +36,71 @@ void TsDemux::packet(const uint8_t* p) {
     if (pid != PID_VIDEO && pid != PID_AUDIO && pid != PID_VIDEO_AV1) return;  // PAT/PMT/Null: uninteressant (Dialekt ist fest)
     bool pusi = (p[1] & 0x40) != 0;
     int afc = (p[3] >> 4) & 0x3, cc = p[3] & 0x0F;
-    if (!(afc & 1)) return;                                // kein Payload
+    if (!(afc & 1)) return;                                // kein Payload (CC zaehlt nur mit Payload, ISO 13818-1 2.4.3.3)
     int off = 4;
     if (afc & 2) off += 1 + p[4];                          // Adaptation Field ueberspringen
     if (off >= 188) return;
 
     bool video = (pid != PID_AUDIO);
     int& lastCc = (pid == PID_VIDEO) ? ccVideo_ : (pid == PID_VIDEO_AV1 ? ccVideoAv1_ : ccAudio_);
-    if (lastCc >= 0 && cc != ((lastCc + 1) & 0x0F)) ++ccErrors;  // Zaehlen, nicht verwerfen (PES-Laenge/AUD begrenzen Schaden)
-    lastCc = cc;
-
+    bool& broken = (pid == PID_VIDEO) ? brokenVideo_ : (pid == PID_VIDEO_AV1 ? brokenVideoAv1_ : brokenAudio_);
     std::vector<uint8_t>& pes = (pid == PID_VIDEO) ? pesVideo_ : (pid == PID_VIDEO_AV1 ? pesVideoAv1_ : pesAudio_);
-    if (pusi) { pesComplete(pid); pes.clear(); }           // vorherige PES-Einheit abschliessen
+    // CC-Luecke = mindestens ein TS-Paket dieser PID fehlt (Pruefbericht: frueher nur gezaehlt
+    // und die beschaedigte AU trotzdem weitergereicht). Betroffen ist die gerade offene
+    // PES-Einheit: bei PUSI gehoerte das Verlorene zu ihrem Ende, sonst zu ihrer Mitte (oder
+    // es fehlt der Anfang der naechsten Einheit) - in beiden Faellen wird sie verworfen.
+    bool ccGap = lastCc >= 0 && cc != ((lastCc + 1) & 0x0F);
+    lastCc = cc;
+    if (ccGap) { ++ccErrors; broken = true; }
+
+    if (pusi) { pesComplete(pid); pes.clear(); broken = false; }   // vorherige PES-Einheit abschliessen
+    else if (pes.empty()) { if (video && ccGap) dropPes(pid); return; }   // Fortsetzung ohne Anfang: nichts zu retten
     pes.insert(pes.end(), p + off, p + 188);
 
-    // Audio-PES traegt PES_packet_length (Video: 0 = unbegrenzt) -> sobald vollstaendig, sofort ausliefern
-    if (!video && pes.size() >= 6) {
-        size_t plen = ((size_t)pes[4] << 8) | pes[5];
-        if (plen > 0 && pes.size() >= 6 + plen) pesComplete(pid);
+    if (video) {
+        if (pes.size() > kMaxVideoPes) { broken = true; dropPes(pid); return; }
+        // Auslieferung ohne auf die naechste PUSI zu warten (spart eine Bilddauer Latenz):
+        // unser Muxer (lumora-capture writeTS) stopft NUR das letzte TS-Paket einer PES mit
+        // Adaptation-Field-Fuellbytes auf. Fuellbytes = AF laenger als Flags (+6 bei PCR).
+        // Passt die PES exakt ohne Fuellung, greift wie bisher die naechste PUSI.
+        if (afc & 2) {
+            int afLen = p[4];
+            bool stuffed = (afLen == 0);                   // 1 Byte Fuellung = nur das Laengenbyte
+            if (afLen > 0) {
+                uint8_t flags = p[5];
+                if ((flags & 0x0F) == 0) {                 // kein OPCR/Splice/Private/Extension (unser Muxer setzt nie welche)
+                    int need = 1 + ((flags & 0x10) ? 6 : 0);
+                    // Folgepakete bekommen bei writeTS NUR im letzten Paket ein AF (stf >= 1;
+                    // bei stf == 2 besteht es nur aus Laengen- und Flag-Byte)
+                    stuffed = afLen > need || (!pusi && !(flags & 0x10));
+                }
+            }
+            if (stuffed) { pesComplete(pid); pes.clear(); broken = false; }
+        }
+        return;
     }
+    // Audio-PES traegt PES_packet_length (Video: 0 = unbegrenzt) -> sobald vollstaendig, sofort ausliefern
+    if (pes.size() >= 6) {
+        size_t plen = ((size_t)pes[4] << 8) | pes[5];
+        if (plen > 0 && pes.size() >= 6 + plen) { pesComplete(pid); pes.clear(); broken = false; }
+    }
+}
+
+// Beschaedigte/zu grosse Video-PES verwerfen und den Relay informieren
+void TsDemux::dropPes(int pid) {
+    std::vector<uint8_t>& pes = (pid == PID_VIDEO) ? pesVideo_ : (pid == PID_VIDEO_AV1 ? pesVideoAv1_ : pesAudio_);
+    pes.clear();
+    if (pid != PID_AUDIO) { ++droppedAUs; if (onVideoLoss) onVideoLoss(pid == PID_VIDEO_AV1); }
 }
 
 void TsDemux::pesComplete(int pid) {
     bool video = (pid != PID_AUDIO);
     std::vector<uint8_t>& pes = (pid == PID_VIDEO) ? pesVideo_ : (pid == PID_VIDEO_AV1 ? pesVideoAv1_ : pesAudio_);
+    bool& broken = (pid == PID_VIDEO) ? brokenVideo_ : (pid == PID_VIDEO_AV1 ? brokenVideoAv1_ : brokenAudio_);
+    // Leer + Luecke: zwischen der zuletzt (frueh) ausgelieferten Einheit und dieser PUSI fehlt
+    // mindestens eine ganze Einheit -> Verlust melden
+    if (pes.empty()) { if (broken && video) { broken = false; dropPes(pid); } return; }
+    if (broken) { broken = false; if (video) dropPes(pid); else pes.clear(); return; }   // CC-Luecke: nicht ausliefern
     if (pes.size() < 9) { pes.clear(); return; }
     if (pes[0] != 0 || pes[1] != 0 || pes[2] != 1) { pes.clear(); return; }
     uint8_t streamId = pes[3];
@@ -84,7 +125,7 @@ void TsDemux::pesComplete(int pid) {
     } else if (!video && streamId == 0xBD) {
         // PES_packet_length einhalten (writeTS stopft den Rest des 188er-Pakets mit 0xFF auf)
         size_t declared = ((size_t)pes[4] << 8) | pes[5];
-        if (declared > 3) { size_t maxPl = declared - 3 - hdrLen; if (plen > maxPl) plen = maxPl; }
+        if (declared >= 3 + (size_t)hdrLen) { size_t maxPl = declared - 3 - hdrLen; if (plen > maxPl) plen = maxPl; }
         // Opus-TS-Control-Header entfernen: 0x7F 0xE0 (11-Bit-Prefix 0x3FF, keine Trims) + 255er-Laengenkette
         if (plen >= 3 && pl[0] == 0x7F && (pl[1] & 0xE0) == 0xE0) {
             size_t i = 2, sz = 0;

@@ -35,9 +35,21 @@ public:
     ~RelayCore();
 
     // WHEP: Offer-SDP rein, Answer-SDP raus (blockiert bis ICE-Gathering fertig, max ~3s).
-    // Liefert leeren String bei Fehler. userAgent/query nur fuer die Roster-Anzeige.
+    // Liefert leeren String bei Fehler; outError dann "limit" (Session-Obergrenze erreicht),
+    // "no-video" (Offer ohne nutzbaren Video-Codec) oder "invalid". userAgent/query nur fuer
+    // die Roster-Anzeige.
     std::string createSession(const std::string& offerSdp, const std::string& userAgent,
-                              const std::string& query, std::string& outSessionId);
+                              const std::string& query, std::string& outSessionId, std::string& outError);
+    // Obergrenze gleichzeitiger Sessions. Gruppen haben hoechstens 16 Mitglieder (gruppe.php
+    // MAX_MEMBERS) -> hoechstens 15 Grid-Zuschauer je Streamer, dazu Einzelzuschauer, die
+    // lokale Vorschau und kurzzeitig ueberlappende Sessions bei einem Player-Neuaufbau.
+    static constexpr size_t kMaxSessions = 32;
+    // Session ohne "connected" nach dieser Frist verwerfen. Groesser als jede Player-Frist:
+    // player.html gibt einen Aufbau nach 15 s (mit IPv6-Warnung nach 45 s) auf.
+    static constexpr int64_t kConnectDeadlineMs = 60000;
+    // Noch nicht verbundene Sessions zaehlen nur so lange zum Codec-Bedarf (Normalfall: ICE
+    // steht nach < 3 s; verbindet sie spaeter, zaehlt sie ab "connected" wieder).
+    static constexpr int64_t kDemandGraceMs = 20000;
     bool deleteSession(const std::string& id);           // WHEP DELETE / Kick
     std::vector<RelaySessionInfo> listSessions();
 
@@ -63,6 +75,9 @@ public:
     void pushVideoAuAv1(const uint8_t* tu, size_t len, uint64_t pts90k);
     void pushAudioFrame(const uint8_t* pkt, size_t len, uint64_t pts90k);
     uint64_t queueDropped() const { return qDropped_.load(); }   // Diagnose: verworfene Queue-Eintraege
+    // Verlust im Ingest (TS-CC-Fehler -> AU verworfen, ts_demux.cpp): bis zum naechsten
+    // Keyframe dieses Codecs nichts mehr einreihen (Folgebilder referenzieren das verlorene).
+    void videoLoss(bool av1);
 
     // true sobald der Ingest AV1 liefert -> erst dann wird AV1 im SDP-Answer gewaehlt
     bool av1Active() const { return av1Active_.load(); }
@@ -73,7 +88,7 @@ public:
     void setSelftestCorruptAv1(bool on) { corruptAv1_ = on; }
 
     bool ingestAlive() const;                            // Ingest in den letzten 3s gesehen?
-    uint64_t framesIn() const { return framesIn_; }
+    uint64_t framesIn() const { return framesIn_.load(); }
     uint64_t bytesIn() const;                            // Ingest-Bytes gesamt (Video-AUs + Opus-Pakete)
     void logSessionDiag();                               // je Zuschauer: Codec, Keyframe-Tor, Sendefehler
 
@@ -81,8 +96,16 @@ private:
     struct Session;
     void dropClosed();                                   // getrennte/geschlossene Sessions ausraeumen
     // Sende-Queue (s. pushVideoAU): Ingest-Thread legt ab, sendLoop() verteilt.
-    struct QItem { int kind; std::vector<uint8_t> data; uint64_t pts; };   // kind: 0=H264 1=AV1 2=Audio
+    struct QItem { int kind; std::vector<uint8_t> data; uint64_t pts; bool key = false; };   // kind: 0=H264 1=AV1 2=Audio
     void sendLoop();
+    void pushVideo(int kind, const uint8_t* d, size_t len, uint64_t pts90k);
+    void dropOldestLocked();                             // qmx_ gehalten
+    // Nach einem Video-Verlust (Queue-Drop/CC-Fehler) je Codec: bis zum naechsten Keyframe
+    // nichts einreihen. Sicherung gegen Dauer-Standbild: spaetestens nach kWaitKeyMaxMs wird
+    // wieder durchgelassen (der Encoder liefert ohnehin jede Sekunde ein IDR/Keyframe).
+    static constexpr int64_t kWaitKeyMaxMs = 3000;
+    bool waitKey_[2] = { false, false };
+    int64_t waitKeySince_[2] = { 0, 0 };
     void sendVideoAU(const uint8_t* au, size_t len, uint64_t pts90k);
     void sendVideoAuAv1(const uint8_t* tu, size_t len, uint64_t pts90k);
     void sendAudioFrame(const uint8_t* pkt, size_t len, uint64_t pts90k);
@@ -97,7 +120,8 @@ private:
     RelayConfig cfg_;
     mutable std::mutex mx_;
     std::vector<std::shared_ptr<Session>> sessions_;
-    uint64_t framesIn_ = 0;
+    size_t pending_ = 0;                                 // Sessions im Aufbau (zaehlen zur Obergrenze)
+    std::atomic<uint64_t> framesIn_{ 0 };
     uint64_t bytesIn_ = 0;
     int64_t lastIngestMs_ = 0;
     std::atomic<bool> av1Active_{ false };               // Ingest liefert (auch) AV1

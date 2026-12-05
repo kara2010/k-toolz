@@ -2,7 +2,7 @@
 // Early-Exit nach erstem IGD-Fund + 250ms-Nachfrist), Geraete-Beschreibung ->
 // controlURL (WANIPConnection/WANPPPConnection bzw. WANIPv6FirewallControl),
 // SOAP: GetExternalIPAddress / AddPortMapping / DeletePortMapping / AddPinhole
-// (LeaseTime 86400 - LeaseTime 0 lehnen FritzBoxen ab!) / DeletePinhole.
+// (LeaseTime 86400 - LeaseTime 0 lehnen manche Router ab!) / DeletePinhole.
 // Dazu bcPublicIPv6 (udp6-connect-Trick: liefert die TEMPORAERE Privacy-Adresse -
 // nur die akzeptiert der Router als Pinhole-Ziel).
 #pragma once
@@ -14,12 +14,16 @@
 #include <string>
 #include <vector>
 #include <regex>
+#include <mutex>
 #include "artwork.h"   // luart::httpGet (funktioniert auch fuer http://)
 
 namespace luupnp {
 
 struct Ctrl { std::string controlURL, serviceType, localIp; };
-inline std::string& routerName() { static std::string n; return n; }   // friendlyName aus der IGD-Beschreibung
+// friendlyName aus der IGD-Beschreibung. Schreiben nur unter ctrlMx (resolveControl), Lesen als Kopie.
+inline std::mutex& ctrlMx();
+inline std::string& routerNameRef() { static std::string n; return n; }
+inline std::string routerName();
 
 inline std::string lanIpFor() {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -114,15 +118,25 @@ inline std::string absUrl(const std::string& base, const std::string& u) {
     return origin + (u.rfind('/', 0) == 0 ? "" : "/") + u;
 }
 
-// IGD-controlURL aufloesen (einmalig gecacht; wie upnpResolveControl).
-inline Ctrl* resolveControl() {
-    static Ctrl ctrl; static bool tried = false;
-    if (tried) return ctrl.controlURL.empty() ? nullptr : &ctrl;
-    tried = true;
+// IGD-controlURL aufloesen (wie upnpResolveControl). Threadsicher (Router-Phase, IP-Waechter
+// und Verbindungstest laufen in verschiedenen Threads): Ergebnis unter Sperre, Rueckgabe als
+// KOPIE. Erfolg wird gecacht; nach einem Fehlschlag (Router kurz weg, WLAN noch nicht da)
+// wird nach 60 s erneut gesucht - vorher blieb "nicht gefunden" bis zum App-Neustart stehen.
+// Die LAN-Adresse des PCs (NewInternalClient) wird bei JEDEM Aufruf frisch ermittelt: nach
+// einem DHCP-/Netzwechsel zeigte die Freigabe sonst auf die alte Adresse.
+inline std::mutex& ctrlMx() { static std::mutex m; return m; }
+inline std::string routerName() { std::lock_guard<std::mutex> lk(ctrlMx()); return routerNameRef(); }
+inline bool resolveControl(Ctrl& out) {
+    static Ctrl ctrl; static ULONGLONG failedAt = 0;
+    {
+        std::lock_guard<std::mutex> lk(ctrlMx());
+        if (!ctrl.controlURL.empty()) { out = ctrl; out.localIp = lanIpFor(); return true; }
+        if (failedAt && GetTickCount64() - failedAt < 60000) return false;
+    }
     for (auto& loc : discover(3000)) {
-        auto desc = luart::httpGet(loc);
+        auto desc = luart::httpGet(loc, L"", 4000);
         if (desc.status != 200 || !std::regex_search(desc.body, std::regex("InternetGatewayDevice", std::regex::icase))) continue;
-        if (routerName().empty()) routerName() = xmlTag(desc.body, "friendlyName");
+        std::string fname = xmlTag(desc.body, "friendlyName");
         static const std::regex svcRe("<service>([\\s\\S]*?)</service>");
         std::sregex_iterator it(desc.body.begin(), desc.body.end(), svcRe), end;
         for (; it != end; ++it) {
@@ -130,19 +144,28 @@ inline Ctrl* resolveControl() {
             std::string type = xmlTag(svc, "serviceType"), cu = xmlTag(svc, "controlURL");
             if (type.empty() || cu.empty()) continue;
             if (!std::regex_search(type, std::regex("WAN(IP|PPP)Connection", std::regex::icase))) continue;
-            ctrl = { absUrl(loc, cu), type, lanIpFor() };
-            return &ctrl;
+            std::lock_guard<std::mutex> lk(ctrlMx());
+            ctrl = { absUrl(loc, cu), type, "" };
+            if (routerNameRef().empty()) routerNameRef() = fname;
+            failedAt = 0;
+            out = ctrl; out.localIp = lanIpFor();
+            return true;
         }
     }
-    return nullptr;
+    std::lock_guard<std::mutex> lk(ctrlMx());
+    failedAt = GetTickCount64(); if (!failedAt) failedAt = 1;
+    return false;
 }
-// IGDv2-IPv6-Firewall-controlURL (fuer Pinholes).
-inline Ctrl* resolveV6Firewall() {
-    static Ctrl ctrl; static bool tried = false;
-    if (tried) return ctrl.controlURL.empty() ? nullptr : &ctrl;
-    tried = true;
+// IGDv2-IPv6-Firewall-controlURL (fuer Pinholes). Gleiche Cache-/Wiederholungsregel.
+inline bool resolveV6Firewall(Ctrl& out) {
+    static Ctrl ctrl; static ULONGLONG failedAt = 0;
+    {
+        std::lock_guard<std::mutex> lk(ctrlMx());
+        if (!ctrl.controlURL.empty()) { out = ctrl; return true; }
+        if (failedAt && GetTickCount64() - failedAt < 60000) return false;
+    }
     for (auto& loc : discover(3000)) {
-        auto desc = luart::httpGet(loc);
+        auto desc = luart::httpGet(loc, L"", 4000);
         if (desc.status != 200) continue;
         static const std::regex svcRe("<service>([\\s\\S]*?)</service>");
         std::sregex_iterator it(desc.body.begin(), desc.body.end(), svcRe), end;
@@ -151,28 +174,51 @@ inline Ctrl* resolveV6Firewall() {
             if (!std::regex_search(svc, std::regex("WANIPv6FirewallControl", std::regex::icase))) continue;
             std::string type = xmlTag(svc, "serviceType"), cu = xmlTag(svc, "controlURL");
             if (type.empty() || cu.empty()) continue;
+            std::lock_guard<std::mutex> lk(ctrlMx());
             ctrl = { absUrl(loc, cu), type, "" };
-            return &ctrl;
+            failedAt = 0;
+            out = ctrl;
+            return true;
         }
     }
-    return nullptr;
+    std::lock_guard<std::mutex> lk(ctrlMx());
+    failedAt = GetTickCount64(); if (!failedAt) failedAt = 1;
+    return false;
 }
 
 inline std::string getExternalIp() {
-    Ctrl* c = resolveControl(); if (!c) return "";
-    auto r = soap(c->controlURL, c->serviceType, "GetExternalIPAddress", "");
+    Ctrl c; if (!resolveControl(c)) return "";
+    auto r = soap(c.controlURL, c.serviceType, "GetExternalIPAddress", "");
     return xmlTag(r.body, "NewExternalIPAddress");
 }
-inline bool mapPort(int port, const char* proto, const char* desc) {
-    Ctrl* c = resolveControl(); if (!c) return false;
-    std::string inner = "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + std::to_string(port) + "</NewExternalPort><NewProtocol>" + proto +
-        "</NewProtocol><NewInternalPort>" + std::to_string(port) + "</NewInternalPort><NewInternalClient>" + c->localIp +
-        "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>" + desc + "</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration>";
-    return soap(c->controlURL, c->serviceType, "AddPortMapping", inner).status == 200;
+// Portfreigabe MIT Lease (Standard 3600 s, der Aufrufer erneuert vor Ablauf): eine Freigabe, die
+// beim Absturz/Ruhezustand/harten Prozessende nicht mehr abgebaut wird, verfaellt so von selbst.
+// Bis 05.12.2026 galt NewLeaseDuration 0 = unbefristet (IGD:1-Spezifikation) - verwaiste
+// Freigaben blieben fuer immer im Router. Router, die nur unbefristete Freigaben koennen,
+// antworten mit UPnP-Fehler 725 "OnlyPermanentLeasesSupported" (IGD-Spezifikation
+// WANIPConnection) -> dann einmalig mit 0 wiederholen (Verhalten wie vorher).
+// permanent (optional) meldet, ob der Rueckfall gegriffen hat.
+inline bool mapPort(int port, const char* proto, const char* desc, int leaseSec = 3600, bool* permanent = nullptr) {
+    Ctrl c; if (!resolveControl(c)) return false;
+    if (c.localIp.empty()) return false;
+    auto inner = [&](int lease) {
+        return "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + std::to_string(port) + "</NewExternalPort><NewProtocol>" + proto +
+            "</NewProtocol><NewInternalPort>" + std::to_string(port) + "</NewInternalPort><NewInternalClient>" + c.localIp +
+            "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>" + desc + "</NewPortMappingDescription><NewLeaseDuration>" +
+            std::to_string(lease) + "</NewLeaseDuration>";
+    };
+    if (permanent) *permanent = false;
+    auto r = soap(c.controlURL, c.serviceType, "AddPortMapping", inner(leaseSec));
+    if (r.status == 200) return true;
+    if (leaseSec != 0 && xmlTag(r.body, "errorCode") == "725") {
+        if (permanent) *permanent = true;
+        return soap(c.controlURL, c.serviceType, "AddPortMapping", inner(0)).status == 200;
+    }
+    return false;
 }
 inline void unmapPort(int port, const char* proto) {
-    Ctrl* c = resolveControl(); if (!c) return;
-    soap(c->controlURL, c->serviceType, "DeletePortMapping",
+    Ctrl c; if (!resolveControl(c)) return;
+    soap(c.controlURL, c.serviceType, "DeletePortMapping",
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>" + std::to_string(port) + "</NewExternalPort><NewProtocol>" + std::string(proto) + "</NewProtocol>");
 }
 // Globale Quell-IPv6 (temporaere Privacy-Adresse - nur die kennt der Router!).
@@ -214,19 +260,19 @@ inline std::vector<std::string> globalIPv6All() {
 }
 inline thread_local std::string lastPinholeError;   // letzter Fehlergrund von addPinhole je Thread (fuer das Stream-Log)
 inline std::string addPinhole(const std::string& v6, int port, const char* proto) {
-    Ctrl* c = resolveV6Firewall(); if (!c || v6.empty()) return "";
+    Ctrl cc; if (v6.empty() || !resolveV6Firewall(cc)) return ""; const Ctrl* c = &cc;
     int pr = strcmp(proto, "TCP") == 0 ? 6 : 17;
     std::string inner = "<RemoteHost></RemoteHost><RemotePort>0</RemotePort><InternalClient>" + v6 +
         "</InternalClient><InternalPort>" + std::to_string(port) + "</InternalPort><Protocol>" + std::to_string(pr) + "</Protocol><LeaseTime>86400</LeaseTime>";
     auto r = soap(c->controlURL, c->serviceType, "AddPinhole", inner);
-    if (r.status != 200) {   // Grund festhalten: die FRITZ!Box lehnt Pinholes fuer manche Adressen ab (Befund 31.10.2026, SLAAC-Adresse)
+    if (r.status != 200) {   // Grund festhalten: manche Router lehnen Pinholes fuer bestimmte Adressen ab (z. B. die SLAAC-Adresse)
         std::string code = xmlTag(r.body, "errorCode"), desc = xmlTag(r.body, "errorDescription");
         lastPinholeError = "http " + std::to_string(r.status) + (code.empty() ? "" : " upnp " + code) + (desc.empty() ? "" : " " + desc);
     }
     return r.status == 200 ? xmlTag(r.body, "UniqueID") : "";
 }
 inline void deletePinhole(const std::string& id) {
-    Ctrl* c = resolveV6Firewall(); if (!c || id.empty()) return;
+    Ctrl cc; if (id.empty() || !resolveV6Firewall(cc)) return; const Ctrl* c = &cc;
     soap(c->controlURL, c->serviceType, "DeletePinhole", "<UniqueID>" + id + "</UniqueID>");
 }
 

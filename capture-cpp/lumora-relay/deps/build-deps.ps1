@@ -10,7 +10,10 @@
 #                                   ganze Temporal Unit als EINE Paketkette, sonst Schwarzbild
 #                                   bei Encodern, die FRAME_HEADER+TILE_GROUP getrennt liefern)
 #                                   + SSRC-Cache aus lokaler SDP (sonst kein NACK/PLI-Empfang)
-#   libjuice-registry-mutex-leak.patch  1 Kernel-Handle-Leak je ICE-Mux-Session-Zyklus
+#                                   + Kette reisst nicht bei grossem Folge-OBU an der Paketgrenze,
+#                                   leb128 ohne Shift-UB (Pruefbericht StreamToFriend, Relay)
+#   libjuice-registry-mutex-leak.patch  Kernel-Handle-Leak je ICE-Mux-Session-Zyklus und im
+#                                   Fehlerpfad von acquire_registry
 # Die geklonten Quellen liegen NICHT im Repo (zu gross) - ohne diese Patches baut man einen
 # Relay, der mit aktuellen Treibern kein Bild liefert.
 $ErrorActionPreference = "Stop"
@@ -36,11 +39,13 @@ $ldc = "$tp\libdatachannel-relay"
 function Apply-Patch([string]$name) {
   $patch = "$PSScriptRoot\patches\$name"
   # Schon drin? Dann laesst sich der Patch rueckwaerts anwenden.
-  git -C $ldc apply --reverse --check $patch 2>$null
+  # safe.directory nur fuer diesen Aufruf: Quellen auf einem Netzlaufwerk gehoeren oft einem
+  # anderen SID ("dubious ownership") - ohne das schluege schon die Pruefung fehl.
+  git -c safe.directory=* -C $ldc apply --reverse --check $patch 2>$null
   if ($LASTEXITCODE -eq 0) { Write-Output "Patch bereits angewendet: $name"; return }
-  git -C $ldc apply --check $patch
+  git -c safe.directory=* -C $ldc apply --check $patch
   if ($LASTEXITCODE -ne 0) { throw "Patch passt nicht auf die Quellen: $name" }
-  git -C $ldc apply $patch
+  git -c safe.directory=* -C $ldc apply $patch
   if ($LASTEXITCODE -ne 0) { throw "Patch fehlgeschlagen: $name" }
   Write-Output "Patch angewendet: $name"
 }

@@ -11,7 +11,7 @@ index c2b2b79..d44d833 100644
  	const Packetization mPacketization;
  	const size_t mMaxFragmentSize;
 diff --git a/src/av1rtppacketizer.cpp b/src/av1rtppacketizer.cpp
-index b2e7877..d52cfdd 100644
+index b2e7877..caf4f7b 100644
 --- a/src/av1rtppacketizer.cpp
 +++ b/src/av1rtppacketizer.cpp
 @@ -45,6 +45,14 @@ AV1RtpPacketizer::AV1RtpPacketizer(Packetization packetization,
@@ -29,26 +29,29 @@ index b2e7877..d52cfdd 100644
  std::vector<binary> AV1RtpPacketizer::extractTemporalUnitObus(const binary &data) {
  	std::vector<binary> obus;
  
-@@ -55,53 +63,153 @@ std::vector<binary> AV1RtpPacketizer::extractTemporalUnitObus(const binary &data
+@@ -55,53 +63,184 @@ std::vector<binary> AV1RtpPacketizer::extractTemporalUnitObus(const binary &data
  
  	size_t index = 2;
  	while (index < data.size()) {
 -		if ((data.at(index) & obuHasSizeMask) == byte(0)) {
 -			return obus;
+-		}
+-
+-		if ((data.at(index) & obuHasExtensionMask) != byte(0)) {
+-			index++;
 +		const byte hdr = data.at(index);
 +		if ((hdr & obuHasSizeMask) == byte(0)) {
 +			return obus;   // ohne size-Feld ist die TU nicht weiter parsebar
  		}
 +		const size_t extBytes = ((hdr & obuHasExtensionMask) != byte(0)) ? 1 : 0;
  
--		if ((data.at(index) & obuHasExtensionMask) != byte(0)) {
--			index++;
--		}
--
 -		// https://aomediacodec.github.io/av1-spec/#leb128
+-		uint32_t obuLength = 0;
 +		// https://aomediacodec.github.io/av1-spec/#leb128 (beginnt NACH Header+Extension)
 +		const size_t lebStart = index + obuHeaderSize + extBytes;
- 		uint32_t obuLength = 0;
++		// 64-Bit-Akkumulator: das Original schob einen int-promoteten uint8_t um bis zu 49 Bit
++		// (UB ab 32). AV1-Spec 4.10.5: hoechstens 8 Byte, Wert <= 2^32-1.
++		uint64_t obuLength = 0;
  		uint8_t leb128Size = 0;
  		while (leb128Size < 8) {
 -			auto leb128Index = index + leb128Size + obuHeaderSize;
@@ -60,22 +63,27 @@ index b2e7877..d52cfdd 100644
 -
 -			auto leb128_byte = uint8_t(data.at(leb128Index));
 -
+-			obuLength |= ((leb128_byte & sevenLsbBitmask) << (leb128Size * 7));
 +			auto leb128_byte = uint8_t(data.at(lebStart + leb128Size));
- 			obuLength |= ((leb128_byte & sevenLsbBitmask) << (leb128Size * 7));
++			obuLength |= uint64_t(leb128_byte & sevenLsbBitmask) << (leb128Size * 7);
  			leb128Size++;
 -
  			if (!(leb128_byte & msbBitmask)) {
  				break;
  			}
  		}
++		if (obuLength > 0xFFFFFFFFull) {
++			return obus;
++		}
  
 -		obus.emplace_back(data.begin() + index,
 -		                  data.begin() + index + obuHeaderSize + leb128Size + obuLength);
 +		const size_t payloadStart = lebStart + leb128Size;
-+		if (payloadStart + obuLength > data.size()) {
++		if (payloadStart > data.size() || obuLength > data.size() - payloadStart) {
 +			return obus;   // abgeschnittene TU - nichts Halbes weitergeben
 +		}
-+
+ 
+-		index += obuHeaderSize + leb128Size + obuLength;
 +		const auto obuType = (hdr & obuFrameTypeMask) >> obuFrameTypeBitshift;
 +		if (obuType != byte(2) /*temporal delimiter*/ && obuType != byte(15) /*padding*/) {
 +			binary obu;
@@ -86,8 +94,7 @@ index b2e7877..d52cfdd 100644
 +			obu.insert(obu.end(), data.begin() + payloadStart, data.begin() + payloadStart + obuLength);
 +			obus.push_back(std::move(obu));
 +		}
- 
--		index += obuHeaderSize + leb128Size + obuLength;
++
 +		index = payloadStart + obuLength;
  	}
  
@@ -140,27 +147,23 @@ index b2e7877..d52cfdd 100644
 +			const size_t rest = obus[i].size() - off;
 +			const size_t lenField = leb128Size(rest);
 +			const size_t space = maxP - used;
-+			if (space < lenField + 1)
-+				break;
++			if (space < 2)
++				break;   // nicht einmal 1 Laengenbyte + 1 Nutzbyte
 +			const bool lastObu = (i + 1 == obus.size());
 +			if (lenField + rest <= space) {
-+				// Rest des OBUs passt ganz. Endet es (fast) genau an der Paketgrenze und es folgen
-+				// weitere OBUs, EIN Byte zurueckhalten: so bleibt die Kette ueber Z/Y verbunden,
-+				// statt dass der Empfaenger an der OBU-Grenze ein neues Bild annimmt.
-+				if (!lastObu && space - (lenField + rest) < 3) {
-+					if (rest <= 1)
-+						break;
-+					elems.push_back({i, off, rest - 1});
-+					off += rest - 1;
-+					break;
-+				}
 +				elems.push_back({i, off, rest});
 +				used += lenField + rest;
 +				++i; off = 0;
 +				if (lastObu)
 +					break;
 +			} else {
-+				const size_t take = space - lenField;   // leb128(take) <= leb128(rest)
++				// Fragment: Laengenfeld nach der TATSAECHLICHEN Fragmentlaenge bemessen. Frueher
++				// zaehlte das Laengenfeld des ganzen Rests - bei 3 freien Byte und einem folgenden
++				// OBU >= 16384 Byte (3-Byte-leb128) passte dann "nichts", das Paket endete mit
++				// einem vollstaendigen OBU (Y=0) und die Kette riss (Pruefbericht, Grenzfall).
++				size_t take = space - 1;
++				while (take > 0 && leb128Size(take) + take > space)
++					--take;
 +				if (take == 0)
 +					break;
 +				elems.push_back({i, off, take});
@@ -170,6 +173,36 @@ index b2e7877..d52cfdd 100644
 +		}
 +		if (elems.empty())
 +			return packets;   // kann bei maxP >= 32 nicht eintreten - Endlosschleife ausschliessen
++
++		// Kette erzwingen: endet das Paket mit einem VOLLSTAENDIGEN OBU, obwohl weitere folgen,
++		// nimmt libwebrtc an der Grenze ein neues Bild an (Y=0 hier, Z=0 im naechsten Paket).
++		// Dann das letzte Element um 1 Byte kuerzen, so dass es als Fragment endet (Y=1). Ein
++		// 1-Byte-Element (nur OBU-Header) laesst sich nicht teilen - es wandert ins naechste
++		// Paket und das davor wird gekuerzt. Geht gar nichts (nur 1-Byte-Elemente), bleibt
++		// das Paket unveraendert.
++		if (i < obus.size() && off == 0) {
++			auto saved = elems;
++			const size_t savedI = i;
++			bool ok = false;
++			while (!elems.empty()) {
++				Elem &last = elems.back();
++				if (last.len >= 2) {
++					last.len -= 1;
++					i = last.obu;
++					off = last.off + last.len;
++					ok = true;
++					break;
++				}
++				i = last.obu;   // 1-Byte-Element komplett ins naechste Paket
++				off = last.off;
++				elems.pop_back();
++			}
++			if (!ok) {
++				elems = std::move(saved);
++				i = savedI;
++				off = 0;
++			}
++		}
 +
 +		const Elem &last = elems.back();
 +		const bool yFlag = (last.off + last.len < obus[last.obu].size());

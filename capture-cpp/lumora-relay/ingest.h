@@ -11,7 +11,7 @@ public:
     bool start(uint16_t port, TsDemux* demux);
     void stop();
     ~Ingest() { stop(); }
-    uint64_t datagrams = 0;
+    std::atomic<uint64_t> datagrams{ 0 };   // Ingest-Thread schreibt, Haupt-Thread liest
 private:
     void loop();
     uintptr_t sock_ = ~(uintptr_t)0;

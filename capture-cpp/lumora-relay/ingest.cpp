@@ -11,6 +11,10 @@ bool Ingest::start(uint16_t port, TsDemux* demux) {
     // grosser Empfangspuffer wie bei mediamtx (udpReadBufferSize 25MB): Burst-Schutz bei hohen Bitraten
     int rcvbuf = 26214400;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvbuf, sizeof(rcvbuf));
+    // Kein fremdes Mitbelegen des Ingest-Ports (Windows: ein spaeterer Socket mit SO_REUSEADDR
+    // koennte sonst auf denselben Port binden und Datagramme abgreifen; Microsoft-Doku
+    // "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE")
+    BOOL excl = TRUE; setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&excl, sizeof(excl));
     sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(s, (sockaddr*)&a, sizeof(a)) != 0) { closesocket(s); return false; }
@@ -31,7 +35,8 @@ void Ingest::loop() {
     char buf[65536];
     while (run_) {
         int n = recv((SOCKET)sock_, buf, sizeof(buf), 0);
-        if (n <= 0) { if (!run_) break; continue; }
+        if (n < 0) { if (!run_) break; Sleep(1); continue; }   // Dauerfehler darf nicht 100 % CPU drehen
+        if (n == 0) continue;
         ++datagrams;
         demux_->feed((const uint8_t*)buf, (size_t)n);
     }

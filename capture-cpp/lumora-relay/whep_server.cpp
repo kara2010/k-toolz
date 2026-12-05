@@ -13,12 +13,27 @@ void WhepServer::handle(const HttpReq& req, HttpResp& resp) {
     std::string rest = p.substr(p.find("whep") + 4);   // "" oder "/<id>"
 
     if (req.method == "POST" && (rest.empty() || rest == "/")) {
+        // WHEP verlangt das Offer als application/sdp (draft-ietf-wish-whep). Ein anderer bzw. fehlender Content-Type
+        // waere im Browser eine "simple request" OHNE Preflight - genau der Weg, ueber den
+        // eine fremde Seite den Stream abgreifen konnte (Pruefbericht). Alle echten Aufrufer
+        // senden application/sdp: player.html (fetch ... 'Content-Type': 'application/sdp',
+        // ueber den Shell-Proxy, der den Content-Type des Zuschauers durchreicht),
+        // gruppe.php relay(..., 'application/sdp'), selftest/whep-probe.html, test_whep.html.
+        if (!httpMediaTypeIs(req, "application/sdp")) {
+            resp.status = 415; resp.contentType = "text/plain"; resp.body = "content-type application/sdp erforderlich"; return;
+        }
         std::string ua;
         auto it = req.headers.find("user-agent");
-        if (it != req.headers.end()) ua = it->second;
-        std::string sid;
-        std::string answer = core_->createSession(req.body, ua, req.query, sid);
-        if (answer.empty()) { resp.status = 400; resp.contentType = "text/plain"; resp.body = "invalid offer"; return; }
+        if (it != req.headers.end()) ua = it->second.substr(0, 512);
+        std::string sid, err;
+        std::string answer = core_->createSession(req.body, ua, req.query.substr(0, 512), sid, err);
+        if (answer.empty()) {
+            resp.contentType = "text/plain";
+            if (err == "limit") { resp.status = 503; resp.body = "zu viele Zuschauer"; resp.headers["Retry-After"] = "5"; }
+            else if (err == "no-video") { resp.status = 400; resp.body = "offer ohne nutzbaren Video-Codec"; }
+            else { resp.status = 400; resp.body = "invalid offer"; }
+            return;
+        }
         resp.status = 201;
         resp.contentType = "application/sdp";
         resp.headers["Location"] = "/live/whep/" + sid;
@@ -32,6 +47,6 @@ void WhepServer::handle(const HttpReq& req, HttpResp& resp) {
         return;
     }
     if (req.method == "PATCH") { resp.status = 405; return; }   // kein Trickle-ICE noetig
-    if (req.method == "OPTIONS") { resp.status = 204; resp.body.clear(); return; }
+    // OPTIONS (CORS-Preflight) beantwortet http_mini.h generisch
     resp.status = 405;
 }
