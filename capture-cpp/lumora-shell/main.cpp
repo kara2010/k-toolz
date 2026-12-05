@@ -110,6 +110,27 @@ static std::string readFile(const std::wstring& p) {
     std::ifstream f(p, std::ios::binary); if (!f) return "";
     std::ostringstream ss; ss << f.rdbuf(); return ss.str();
 }
+// Wie readFile, unterscheidet aber "Datei gibt es nicht" (Erststart) von "Datei da, aber gerade
+// nicht oeffenbar" (Virenscanner/Indexer haelt sie). readFile liefert in beiden Faellen "" - wer
+// daraus "Erststart" schloss, ueberschrieb die echte Datei mit Werkswerten.
+// zustand: 0 = Inhalt gelesen, 1 = Datei fehlt, 2 = vorhanden, aber nicht oeffenbar, 3 = vorhanden, 0 Byte.
+// Nicht oeffenbar: bis zu 5x mit 40 ms Abstand erneut versuchen.
+static std::string readFileZustand(const std::wstring& p, int& zustand) {
+    for (int i = 0; ; ++i) {
+        std::ifstream f(p, std::ios::binary);
+        if (f) {
+            std::ostringstream ss; ss << f.rdbuf(); std::string raw = ss.str();
+            zustand = raw.empty() ? 3 : 0; return raw;
+        }
+        DWORD a = GetFileAttributesW(p.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) { zustand = 1; return ""; }
+        }
+        if (i >= 5) { zustand = 2; return ""; }
+        Sleep(40);
+    }
+}
 static void bcLogStream(const std::string& msg);       // Definition beim Streaming-Modul
 static std::string narrow(const std::wstring& w);      // Definition weiter unten
 // Zielordner sicherstellen. GRUNDFEHLER seit dem nativen Umbau: dataDir() liefert nur
@@ -128,7 +149,13 @@ static void ensureParentDir(const std::wstring& p) {
     if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) return;   // schon da (Normalfall, ein Syscall)
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);   // legt auch Zwischenebenen an
 }
+// Datei vorhanden, beim ERSTEN Lesen aber nicht lesbar/defekt (kein guter Stand im Speicher):
+// dann liefert loadSettings {} - wer das zurueckschriebe, loeschte alle Einstellungen. writeFile
+// verweigert app-settings.json, bis ein Lesen gelingt (gesetzt/geloescht in loadSettings).
+static std::atomic<bool> g_settingsUnlesbar{ false };
+static std::wstring settingsPath();
 static bool writeFile(const std::wstring& p, const std::string& data) {
+    if (g_settingsUnlesbar && p == settingsPath()) { bcLogStream("writeFile ABGELEHNT: app-settings.json war beim Lesen gesperrt/defekt (Schutz vor Ueberschreiben mit Leerstand)"); return false; }
     // Leerer oder wurzelrelativer Zielpfad (dataDir gab "" zurueck, weil weder %APPDATA%
     // noch SHGetKnownFolderPath griff): NICHT schreiben - sonst landet die Datei im
     // Laufwerks-Root. Lieber ein sauberer Fehlschlag mit Logzeile.
@@ -143,6 +170,11 @@ static bool writeFile(const std::wstring& p, const std::string& data) {
     // Fehlschlaege landen mit Windows-Fehlercode im Log - der Rueckgabewert wird von
     // praktisch allen Aufrufern ignoriert, ohne Logzeile war ein kaputter Datenordner
     // unsichtbar (binaer = UTF-8 OHNE BOM; BOM = JSON-Datenverlust-Falle!).
+    // Serialisiert: writeFile wird aus UI- und Worker-Threads gerufen; zwei gleichzeitige Schreiber
+    // auf dasselbe Ziel teilten sich sonst die Zwischendatei <ziel>.neu (verschraenkter Inhalt bzw.
+    // ein Mover verschiebt die halbe Datei des anderen).
+    static std::mutex s_writeMx;
+    std::lock_guard<std::mutex> lk(s_writeMx);
     std::wstring tmp = p + L".neu";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
@@ -209,10 +241,11 @@ static std::mutex g_settingsCacheMx;
 static json g_settingsCache = nullptr;
 static ULONGLONG g_settingsFailLogAt = 0;   // Log-Drossel (loadSettings laeuft sehr oft)
 static json loadSettings() {
-    std::string raw = readFile(settingsPath());
+    int zustand = 0;
+    std::string raw = readFileZustand(settingsPath(), zustand);
     json j = json::parse(raw, nullptr, false);
     std::lock_guard<std::mutex> lk(g_settingsCacheMx);
-    if (j.is_object()) { g_settingsCache = j; return j; }
+    if (j.is_object()) { g_settingsCache = j; g_settingsUnlesbar = false; return j; }
     if (g_settingsCache.is_object()) {
         ULONGLONG now = GetTickCount64();
         if (now - g_settingsFailLogAt > 60000) {
@@ -221,7 +254,24 @@ static json loadSettings() {
         }
         return g_settingsCache;
     }
+    if (zustand == 2) {   // vorhanden, aber gesperrt, und noch kein guter Stand im Speicher -> nicht ueberschreiben
+        ULONGLONG now = GetTickCount64();
+        if (now - g_settingsFailLogAt > 60000) { g_settingsFailLogAt = now; bcLogStream("loadSettings: Datei gesperrt, kein Stand im Speicher -> Schreiben gesperrt, bis Lesen gelingt"); }
+        g_settingsUnlesbar = true;
+    } else if (zustand == 0 || zustand == 3) {   // defekt oder 0 Byte: beiseitelegen, dann wie Erststart
+        MoveFileExW(settingsPath().c_str(), (settingsPath() + L".defekt").c_str(), MOVEFILE_REPLACE_EXISTING);
+        bcLogStream(std::string("loadSettings: Datei ") + (zustand == 3 ? "leer" : "DEFEKT") + " -> als app-settings.json.defekt beiseitegelegt");
+        g_settingsUnlesbar = false;
+    }
     return json::object();   // Erststart: Datei existiert wirklich noch nicht
+}
+// Lesen-Aendern-Schreiben von app-settings.json serialisieren. Die Schreibstellen liegen in UI- UND
+// Worker-Threads (Streaming, Einrichtung, Komponenten-Update); ohne Sperre konnte ein Thread den
+// Stand des anderen mit seiner aelteren Kopie ueberschreiben (verlorene Aenderung).
+static std::recursive_mutex g_settingsRmwMx;
+template<class F> static json settingsAendern(F&& f) {
+    std::lock_guard<std::recursive_mutex> lk(g_settingsRmwMx);
+    json s = loadSettings(); f(s); writeFile(settingsPath(), s.dump(2)); return s;
 }
 // Produkt-Version aus der eigenen VersionInfo (fuer get-version-sync im Shim).
 static std::string shellVersion() {
@@ -311,6 +361,7 @@ static void adoptInstallModules() {
         return out;
     };
     std::string inst = readDel(L"InstallModules"), add = readDel(L"AddModules");
+    std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
     json s = loadSettings(); bool changed = false;
     // Umstiegsseite "Lumora heisst jetzt K-Toolz": genau einmal, und nur fuer Bestandsnutzer.
     // Bestand = es gibt schon Einstellungen, aber keinen Installer-Erstlauf (InstallModules).
@@ -360,6 +411,18 @@ static void syncStartMenuShortcuts() {
         put(d.name, std::wstring(L"--mode=") + widen(d.key), dir + L"\\icons\\" + widen(d.iconPng) + L".ico", on);
     }
     put(kSuiteName, L"", dir + L"\\icons\\k-toolz.ico", act.size() >= 2);
+}
+// Text per PostMessage an ein Fenster (Empfaenger loescht den std::wstring). Schlaegt das Posten fehl
+// (Fenster inzwischen zerstoert, z. B. Live-Editor per Alt+F4 oder direkt nach dem Schliessen),
+// wird der Text hier freigegeben - sonst Speicherleck je Nachricht.
+static void postWStr(HWND h, UINT msg, const std::string& utf8) {
+    if (!h) return;
+    auto* s = new std::wstring(widen(utf8));
+    if (!PostMessageW(h, msg, 0, (LPARAM)s)) delete s;
+}
+// Noch wartende WM_SHELL_*-Texte eines Fensters vor dem Zerstoeren abholen und freigeben.
+static void drainWStrMsgs(HWND h, UINT msg) {
+    MSG q; while (PeekMessageW(&q, h, msg, msg, PM_REMOVE)) delete (std::wstring*)q.lParam;
 }
 // Push an das UI (der Shim verteilt {channel,payload} an ipcRenderer.on-Listener).
 // THREADSICHER: immer ueber PostMessage in den UI-Thread (WebView2 verlangt das) -
@@ -609,13 +672,23 @@ static void opOverlayKurzZeigen();
 static std::wstring osdProfilesPath() { return dataDir() + L"\\osd-profiles.json"; }
 static json g_opCache = nullptr;           // letzter guter Stand (Schutz wie loadSettings)
 static std::string g_opAuto;               // Automatik: "" | "exe:<name>" (Programm, das das Profil ausgeloest hat)
+static bool g_opGesperrt = false;          // Datei vorhanden, aber nicht lesbar und kein Stand im Speicher
 static json opLaden() {
-    std::string raw = readFile(osdProfilesPath());
+    int zustand = 0;
+    std::string raw = readFileZustand(osdProfilesPath(), zustand);
     json p = json::parse(raw, nullptr, false);
+    g_opGesperrt = false;
     if (!p.is_object()) {
-        if (raw.empty()) p = json::object();                       // Erststart: Datei gibt es noch nicht
-        else if (g_opCache.is_object()) return g_opCache;          // Teil-Lesung waehrend eines Schreibvorgangs
-        else {   // defekt und nichts im Speicher: beiseitelegen statt still mit "Standard" zu ueberschreiben
+        // Frueher: raw leer -> "Erststart" -> nur "Standard" neu gebaut und die Datei ueberschrieben.
+        // readFile liefert aber auch bei GESPERRTER Datei "" - alle Profile waren dann weg.
+        if (zustand == 1) p = json::object();                      // Erststart: Datei gibt es wirklich nicht
+        else if (g_opCache.is_object()) return g_opCache;          // gesperrt/Teil-Lesung: letzter guter Stand
+        else if (zustand == 2) {   // gesperrt und nichts im Speicher: mit Werkswerten arbeiten, aber NICHT schreiben
+            bcLogStream("osdprof: osd-profiles.json gesperrt - Profile vorerst nur im Speicher, Datei bleibt unangetastet");
+            p = json::object(); osdprof::normalisiere(p, loadSettings());
+            g_opGesperrt = true;
+            return p;
+        } else {   // defekt/leer und nichts im Speicher: beiseitelegen statt still mit "Standard" zu ueberschreiben
             MoveFileExW(osdProfilesPath().c_str(), (osdProfilesPath() + L".defekt").c_str(), MOVEFILE_REPLACE_EXISTING);
             p = json::object();
         }
@@ -624,7 +697,10 @@ static json opLaden() {
     g_opCache = p;
     return p;
 }
-static void opSpeichern(const json& p) { writeFile(osdProfilesPath(), p.dump(2)); g_opCache = p; }
+static void opSpeichern(const json& p) {
+    if (g_opGesperrt) { bcLogStream("osdprof: Speichern ausgelassen (Datei war beim Laden gesperrt)"); return; }
+    writeFile(osdProfilesPath(), p.dump(2)); g_opCache = p;
+}
 static json opFuerUi(const json& p) {
     json u = p; u["auto"] = !g_opAuto.empty();
     u["autoQuelle"] = g_opAuto.rfind("exe:", 0) == 0 ? g_opAuto.substr(4) : g_opAuto;
@@ -647,6 +723,7 @@ static void opSync() {
 // keinem Profil mehr und darf das neue nicht ueberschreiben.
 static void opWechsel(const std::string& id, bool vonHand, bool sichern, bool hinweis) {
     json p = opLaden(); if (!osdprof::hat(p, id)) return;
+    std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
     json s = loadSettings();
     std::string alt = osdprof::str(p, "aktiv");
     if (sichern && osdprof::hat(p, alt)) p["profile"][alt]["werte"] = osdprof::werteAus(s);
@@ -1733,7 +1810,7 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
                     bool cap = line.find("av1") != std::string::npos;
                     if (cap != g_capAv1) {
                         g_capAv1 = cap; bcPushCodecConfig();
-                        json s = loadSettings(); s["capAv1"] = cap; writeFile(settingsPath(), s.dump(2));   // persistieren (s.o.)
+                        settingsAendern([&](json& s) { s["capAv1"] = cap; });   // persistieren (s.o.)
                     }
                 }
             }
@@ -2292,6 +2369,7 @@ static json startBroadcast() {
         if (fresh != hosts) {
             bcWriteMtxConfig(fresh);       // mediamtx: Hot-Reload der YAML
             bcPushIceConfig(fresh);        // nativer Relay: Push (bei mediamtx wirkungslos, API kennt den Pfad nicht)
+            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s2 = loadSettings(); json arr = json::array(); for (auto& h : fresh) arr.push_back(h);
             s2["streamLastHosts"] = arr; writeFile(settingsPath(), s2.dump(2));
         }
@@ -2458,6 +2536,7 @@ static std::string streamShareUrl() {
     return p != std::string::npos ? u.substr(0, p) + "stream.php" : u;
 }
 static std::string groupMemberId() {
+    std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
     json s = loadSettings();
     std::string id = s.value("groupMemberId", "");
     if (id.empty()) { id = randHex(6); s["groupMemberId"] = id; writeFile(settingsPath(), s.dump(2)); }
@@ -2503,7 +2582,7 @@ static json groupJoinCode(const std::string& code) {
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!r.is_object() || !r.value("ok", false)) return { {"active", false}, {"error", r.is_object() ? r.value("error", "relay-unreachable") : "relay-unreachable"} };
     g_group = { {"code", code}, {"members", r.value("members", json::array())}, {"relayFails", 0} };
-    json s = loadSettings(); s["groupLastCode"] = code; writeFile(settingsPath(), s.dump(2));
+    settingsAendern([&](json& s) { s["groupLastCode"] = code; });
     SetTimer(g_hwnd, TIMER_GROUP, 8000, nullptr);
     lulan::beaconStart(g_group.value("code", ""), groupDisplayName(), groupMemberId());   // eigene Gruppe im LAN bewerben
     groupPushState();
@@ -3024,6 +3103,7 @@ static void bcIpWatchTick() {
             bcLogStream("ipwatch: oeffentliche Adresse geaendert");
             bcWriteMtxConfig(hosts);   // mediamtx-Hot-Reload
             bcPushIceConfig(hosts);    // nativer Relay: Push (Sessions bleiben verbunden)
+            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s2 = loadSettings(); json arr = json::array(); for (auto& h : hosts) arr.push_back(h);
             s2["streamLastHosts"] = arr; writeFile(settingsPath(), s2.dump(2));
             if (!forceV6 && !ip.empty()) { luupnp::mapPort(BROADCAST_PORT, "TCP", "StreamToFriend"); luupnp::mapPort(MTX_ICE_UDP, "UDP", "StreamToFriend Medien"); }
@@ -3294,6 +3374,8 @@ static void handleDeepLink(const std::string& url) {
 // stiehlt dem Spiel nie den Fokus). Sensorik (osd-data) folgt als eigener Schritt -
 // Fenster, Konfiguration (Ecke/Deckkraft/Theme/Felder/Zoom) und Kanaele sind komplett.
 #define WM_SHELL_OSDMSG (WM_APP + 3)
+#define WM_SHELL_OSDEDITGONE (WM_APP + 9)   // Live-Editor-Fenster wurde von aussen zerstoert -> Editor-Zustand aufraeumen
+#define WM_SHELL_OSDEDITBG (WM_APP + 10)    // Desktop-Schnappschuss fuer den Live-Editor fertig (Worker) -> Fenster anlegen
 static ComPtr<ICoreWebView2Controller> g_osdCtrl;
 static ComPtr<ICoreWebView2> g_osdWv;
 static bool g_osdLoaded = false;
@@ -3312,15 +3394,36 @@ static void sendToOsd(const std::string& channel, const json& payload);
 // --- OSD-Sensorik Teil 1 (treiberfrei): PDH-CPU/GPU-Last, RAM, DXGI-VRAM.
 // Temp/Takt/Power (NVML/ADL/PawnIO) + FPS (PresentMon) folgen als Teil 2.
 static PDH_HQUERY g_pdhQ = nullptr;
-static PDH_HCOUNTER g_pdhCpu = nullptr, g_pdhGpu = nullptr, g_pdhCpuPerf = nullptr;
+static PDH_HCOUNTER g_pdhCpu = nullptr, g_pdhGpu = nullptr, g_pdhCpuPerf = nullptr, g_pdhVram = nullptr;
 static bool g_pdhInit = false;
+// OSD-Einstellungen fuer die Sensor-Ticks (5 Hz + 30 Hz): hoechstens 2x/s von Platte statt
+// bei jedem Tick (vorher bis zu ~32 Datei-Lese-/Parse-Vorgaenge je Sekunde).
+struct OsdSensorSet { bool declined = false; std::string fpsSrc = "auto", gpuSel = "auto"; };
+static std::mutex g_osdSetMx;
+static OsdSensorSet g_osdSet; static ULONGLONG g_osdSetAt = 0;
+static OsdSensorSet osdSensorSettings() {
+    std::lock_guard<std::mutex> lk(g_osdSetMx);
+    ULONGLONG now = GetTickCount64();
+    if (!g_osdSetAt || now - g_osdSetAt > 500) {
+        json s = loadSettings();
+        g_osdSet.declined = s.value("osdSetupDeclined", false);
+        g_osdSet.fpsSrc = s.value("osdFpsSource", std::string("auto"));
+        g_osdSet.gpuSel = s.value("osdGpu", std::string("auto"));
+        g_osdSetAt = now;
+    }
+    return g_osdSet;
+}
 static void sensorsInit() {
     if (g_pdhInit) return;
     g_pdhInit = true;
     if (PdhOpenQueryW(nullptr, 0, &g_pdhQ) != ERROR_SUCCESS) return;
-    // % Processor Utility = die Taskmanager-Metrik (turbo-normiert); GPU-3D-Summe aller Engines
+    // % Processor Utility = die Taskmanager-Metrik (turbo-normiert); GPU-3D-Last je Engine (Auswertung: lubroker::pdhGpu3dLast)
     PdhAddEnglishCounterW(g_pdhQ, L"\\Processor Information(_Total)\\% Processor Utility", 0, &g_pdhCpu);
     PdhAddEnglishCounterW(g_pdhQ, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &g_pdhGpu);
+    // VRAM-Belegung des ADAPTERS (alle Prozesse) - Instanz je Adapter "luid_0x..._0x..._phys_N", ohne pid.
+    // Vorher IDXGIAdapter3::QueryVideoMemoryInfo: das liefert laut Doku nur den Verbrauch des
+    // AUFRUFENDEN Prozesses (also von K-Toolz, nicht vom Spiel).
+    if (PdhAddEnglishCounterW(g_pdhQ, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &g_pdhVram) != ERROR_SUCCESS) g_pdhVram = nullptr;
     // % Processor Performance = Ist-Takt-Faktor (kann >100 = Boost) * Basis-MHz -> CPU-Takt
     // OHNE Afterburner (genau der vom User gemeldete fehlende clock-Wert). Registrierung
     // ging beim git-Reset verloren; readCpuNative nutzt g_pdhCpuPerf, es war aber nullptr.
@@ -3332,24 +3435,29 @@ static json readMahm();       // MSI-Afterburner-Sensoren (Definition weiter unt
 static json readSenseCpu();   // PawnIO-Broker (Definition weiter unten)
 static bool g_osdEdit = false; // Live-Edit (Alt+Shift+O): Overlay faengt die Maus
 static json readCpuNative() {
-    // Marke/Modell aus der Registry, Bereinigung wie readCpu in main.js
-    wchar_t nm[128] = {}; DWORD sz = sizeof(nm);
-    RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, nm, &sz);
-    std::string raw = narrow(nm), low = raw; for (auto& c : low) c = (char)tolower((unsigned char)c);
-    std::string brand = low.find("intel") != std::string::npos ? "INTEL" : (low.find("amd") != std::string::npos || low.find("ryzen") != std::string::npos) ? "AMD" : "CPU";
-    std::string model = std::regex_replace(raw, std::regex("\\((R|TM)\\)", std::regex::icase), "");
-    model = std::regex_replace(model, std::regex("^AMD\\s+|^Intel\\s+", std::regex::icase), "");
-    model = std::regex_replace(model, std::regex("\\s+w/.*$|\\s+with\\s+.*$|\\s+\\d+-Core Processor.*$|\\s+CPU.*$", std::regex::icase), "");
-    size_t a = model.find_first_not_of(' '), b2 = model.find_last_not_of(' ');
-    if (a != std::string::npos) model = model.substr(a, b2 - a + 1);
+    // Marke/Modell/Basis-Takt aus der Registry, Bereinigung wie readCpu in main.js. Aendert sich
+    // zur Laufzeit nicht -> EINMAL ermitteln (vorher je 200-ms-Tick zwei Registry-Lesungen + drei Regex-Bauten).
+    static std::string brand, model; static DWORD baseMhz = 0; static bool cpuIdOk = false;
+    if (!cpuIdOk) {
+        cpuIdOk = true;
+        wchar_t nm[128] = {}; DWORD sz = sizeof(nm);
+        RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, nm, &sz);
+        std::string raw = narrow(nm), low = raw; for (auto& c : low) c = (char)tolower((unsigned char)c);
+        brand = low.find("intel") != std::string::npos ? "INTEL" : (low.find("amd") != std::string::npos || low.find("ryzen") != std::string::npos) ? "AMD" : "CPU";
+        model = std::regex_replace(raw, std::regex("\\((R|TM)\\)", std::regex::icase), "");
+        model = std::regex_replace(model, std::regex("^AMD\\s+|^Intel\\s+", std::regex::icase), "");
+        model = std::regex_replace(model, std::regex("\\s+w/.*$|\\s+with\\s+.*$|\\s+\\d+-Core Processor.*$|\\s+CPU.*$", std::regex::icase), "");
+        size_t a = model.find_first_not_of(' '), b2 = model.find_last_not_of(' ');
+        if (a != std::string::npos) model = model.substr(a, b2 - a + 1);
+        DWORD msz = sizeof(baseMhz);
+        RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"~MHz", RRF_RT_REG_DWORD, nullptr, &baseMhz, &msz);
+    }
     json load = nullptr;
     PDH_FMT_COUNTERVALUE v;
     if (g_pdhCpu && PdhGetFormattedCounterValue(g_pdhCpu, PDH_FMT_DOUBLE, nullptr, &v) == ERROR_SUCCESS)
         load = (int)(std::min)(100.0, v.doubleValue + 0.5);
     MEMORYSTATUSEX ms{ sizeof(ms) }; GlobalMemoryStatusEx(&ms);
     json clock = nullptr;   // Ist-Takt = Basis-MHz (Registry ~MHz) * % Processor Performance
-    DWORD baseMhz = 0, msz = sizeof(baseMhz);
-    RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"~MHz", RRF_RT_REG_DWORD, nullptr, &baseMhz, &msz);
     if (g_pdhCpuPerf && baseMhz && PdhGetFormattedCounterValue(g_pdhCpuPerf, PDH_FMT_DOUBLE, nullptr, &v) == ERROR_SUCCESS && v.doubleValue > 0)
         clock = (int)(baseMhz * v.doubleValue / 100.0 + 0.5);
     // CPU-Temp/Takt/Power-Kette 1:1 wie Electrons readCpu: Afterburner (MAHM) hat
@@ -3380,7 +3488,6 @@ struct SenseShmFull { uint32_t magic, brokerTick; int32_t tempX10, powerX10; uin
 static const uint32_t FPS_MAGIC = 0x4C4F5344, SENSE_MAGIC = 0x4C4F5345;   // 'LOSD'/'LOSE'
 struct ShmMap { HANDLE h = nullptr; };
 static ShmMap g_fpsShm, g_senseShm;
-static ULONGLONG g_brokerSpawnAt = 0;
 static bool shmOpen(ShmMap& m, const char* name) {
     if (m.h) return true;
     m.h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 64, name);
@@ -3469,8 +3576,15 @@ static uint32_t netPidByExe(const std::string& exeLow) {
 // beim Spielende ueber net-session doch wieder auf dem Konto an.
 static uint64_t g_netNullIn = 0, g_netNullOut = 0;
 static bool netRawRead(uint64_t& in, uint64_t& out, bool& an) {
-    uint32_t w[16] = {};
+    // Der Broker schreibt die 64-bit-Zaehler in zwei 32-bit-Haelften ohne Sequenznummer.
+    // Leserseitig konsistent: zweimal lesen, bis beide Lesungen uebereinstimmen (Layout bleibt).
+    uint32_t w[16] = {}, w2[16] = {};
     if (!shmOpen(g_fpsShm, "Local\\KToolzOSDFps") || !shmPeek16(g_fpsShm, w)) return false;
+    for (int versuch = 0; versuch < 4; ++versuch) {
+        if (!shmPeek16(g_fpsShm, w2)) return false;
+        if (memcmp(w + 9, w2 + 9, 5 * sizeof(uint32_t)) == 0) break;
+        memcpy(w, w2, sizeof(w));
+    }
     in = ((uint64_t)w[10] << 32) | w[9];
     out = ((uint64_t)w[12] << 32) | w[11];
     an = w[13] != 0;
@@ -3479,6 +3593,9 @@ static bool netRawRead(uint64_t& in, uint64_t& out, bool& an) {
 static json netStatSnapshot() {   // {an, inBytes, outBytes} - an=false, wenn der Broker (noch) nicht zaehlt
     uint64_t in = 0, out = 0; bool an = false;
     if (!netRawRead(in, out, an)) return nullptr;
+    // Zaehler unter dem Nullpunkt = Broker hat neu angefangen (neue Ziel-PID, Broker-Neustart):
+    // dann gilt der alte Nullpunkt nicht mehr.
+    if (in < g_netNullIn || out < g_netNullOut) g_netNullIn = g_netNullOut = 0;
     in = in > g_netNullIn ? in - g_netNullIn : 0;
     out = out > g_netNullOut ? out - g_netNullOut : 0;
     return { {"an", an}, {"inBytes", (double)in}, {"outBytes", (double)out}, {"gamePath", g_netGamePath} };
@@ -3510,8 +3627,13 @@ static void netStatTick() {
     if (!shmOpen(g_fpsShm, "Local\\KToolzOSDFps")) return;
     shmWriteApp(g_fpsShm, 1);              // Heartbeat: Broker lebt, solange gezaehlt wird
     shmPoke(g_fpsShm, 8, pid);
-    // Neues Spiel: der Broker faengt bei 0 an, also muss auch der Nullpunkt weg.
-    if (g_netGamePath != path) { g_netGamePath = path; g_netNullIn = g_netNullOut = 0; }
+    // Neues Spiel: der Broker faengt bei 0 an, also muss auch der Nullpunkt weg. Massgeblich
+    // ist die PID (der Broker setzt bei jeder neuen Ziel-PID zurueck, NetTrace::setTarget) -
+    // ein Neustart DESSELBEN Spiels (gleicher Pfad) behielt sonst den alten Nullpunkt und
+    // zeigte 0, bis die neue Sitzung die geloeschte Menge wieder ueberholt hatte.
+    static uint32_t netPidLast = 0;
+    if (g_netGamePath != path || netPidLast != pid) { g_netGamePath = path; g_netNullIn = g_netNullOut = 0; }
+    netPidLast = pid;
     if (!fpsBrokerAlive() && GetTickCount64() - g_netSpawnAt > 8000) {
         g_netSpawnAt = GetTickCount64();
         std::thread([]() { runTask(L"K-Toolz-FPS"); }).detach();
@@ -3527,26 +3649,29 @@ static void netSessionFinish(const std::string& gamePath) {
 }
 
 // FPS-Quelle waehlen (osdFpsSource, 1:1 main.js): 'rtss' -> RTSS, 'presentmon' ->
-// PresentMon-Broker, 'auto' -> RTSS wenn verfuegbar, sonst Broker. g_fpsUseRtss
-// merkt sich die Wahl fuer osdDataTick (nur dann brokersEnsure).
+// PresentMon-Broker, 'auto' -> RTSS, WENN es gerade einen frischen Wert liefert, sonst Broker.
+// Vorher nahm 'auto' RivaTuner schon, sobald dessen Shared Memory existierte - auch ohne
+// gehookte Anwendung (OSD zeigte dann dauerhaft "..."). g_fpsUseRtss merkt sich, ob der
+// letzte Wert von RTSS kam (osdFpsTick startet den Broker nur, wenn nicht).
 static bool g_fpsUseRtss = false;
-static ULONGLONG g_fpsSrcAt = 0;
-static json readFps() {   // ~30 Hz aufrufbar: Quelle nur 2x/s aus den Settings lesen (kein Datei-I/O je Frame)
-    ULONGLONG now = GetTickCount64();
-    if (!g_fpsSrcAt || now - g_fpsSrcAt > 500) {
-        std::string src = loadSettings().value("osdFpsSource", std::string("auto"));
-        g_fpsUseRtss = (src == "rtss") ? true : (src == "presentmon") ? false : lurtss::available();
-        g_fpsSrcAt = now;
-    }
-    if (g_fpsUseRtss) {
+static json readFps() {   // ~30 Hz aufrufbar: Quelle aus dem 2x/s-Settings-Cache (kein Datei-I/O je Frame)
+    std::string src = osdSensorSettings().fpsSrc;
+    if (src != "presentmon") {   // 'rtss' oder 'auto'
         lurtss::FpsOut r = lurtss::readFps();
-        return r.ok ? json{ {"fps", r.fps}, {"frametime", r.frametime} } : json(nullptr);
+        if (r.ok) { g_fpsUseRtss = true; return json{ {"fps", r.fps}, {"frametime", r.frametime} }; }
+        if (src == "rtss") { g_fpsUseRtss = true; return json(nullptr); }
     }
+    g_fpsUseRtss = false;
     return readBrokerFps();
 }
 // MSI Afterburner "MAHMSharedMemory" (1:1 aus main.js readMahmRaw): laeuft Afterburner,
-// liefert es CPU-Temp/-Takt/-Watt. Header {sig 'MAHM', ver, headerSize, numEntries,
-// entrySize}; Eintrag = 5x char[260] (Name zuerst), float bei +5*260. 150ms-Cache.
+// liefert es CPU-Temp/-Takt/-Watt. Layout laut MAHMSharedMemory.h (Afterburner-SDK):
+// Header {dwSignature 'MAHM', dwVersion, dwHeaderSize, dwNumEntries, dwEntrySize, time,
+// ab v2.0: dwNumGpuEntries, dwGpuEntrySize}; Eintrag = szSrcName, szSrcUnits, szLocalized-
+// SrcName, szLocalizedSrcUnits, szRecommendedFormat (je char[260]), float data @1300,
+// minLimit, maxLimit, dwFlags, ab v2.0 dwGpu @1316 + dwSrcId @1320. GPU-Eintraege folgen dem
+// Hauptfeld (szGpuId, szFamily, szDevice @520, ...). 150ms-Cache.
+static std::mutex g_mahmMx;   // readMahm laeuft im UI-Thread UND im Einrichtungs-Thread (sensorsNeedSetup)
 static json g_mahmVal = nullptr; static ULONGLONG g_mahmValAt = 0;
 static json readMahmRaw() {
     HANDLE h = OpenFileMappingA(FILE_MAP_READ, FALSE, "MAHMSharedMemory");
@@ -3554,18 +3679,69 @@ static json readMahmRaw() {
     json out = nullptr;
     void* base = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
     if (base) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        uint64_t region = VirtualQuery(base, &mbi, sizeof(mbi)) ? (uint64_t)mbi.RegionSize : 0;
+        const uint8_t* b = (const uint8_t*)base;
         const uint32_t* hdr = (const uint32_t*)base;
-        if (hdr[0] == 0x4D41484D && hdr[3]) {
+        const uint64_t E_DATA = 5 * 260, E_GPU = E_DATA + 16, E_SRCID = E_DATA + 20, E_V2 = E_DATA + 24;
+        // Kopf gegen den abgebildeten Bereich pruefen, bevor irgendein Feld gelesen wird
+        if (region >= 20 && hdr[0] == 0x4D41484D /*'MAHM'*/ && hdr[3] && hdr[2] >= 20 && hdr[4] >= E_DATA + 4) {
             uint32_t headerSize = hdr[2], numEntries = hdr[3], entrySize = hdr[4];
+            if ((uint64_t)headerSize + (uint64_t)numEntries * entrySize > region)
+                numEntries = (uint32_t)((region > headerSize ? region - headerSize : 0) / entrySize);
+            bool v2 = (hdr[1] >> 16) >= 2 && entrySize >= E_V2 && headerSize >= 32 && region >= 32;
+            // Ab v2.0 Quell-ID + GPU-Index (MONITORING_SOURCE_ID_* aus dem SDK): eindeutig auch bei
+            // mehreren GPUs ("GPU1 temperature"...) und trennt Leistung in W (GPU_ABS_POWER 0x61)
+            // von Leistung in % (GPU_REL_POWER 0x60). Bei mehreren GPUs gewinnt die mit dem
+            // KLEINSTEN Index (vorher: der zuletzt gelesene Eintrag).
+            static const std::pair<const char*, uint32_t> GPU_ID[] = {
+                {"gpuTemp", 0x00}, {"gpuClock", 0x20}, {"gpuPower", 0x61}, {"gpuLoad", 0x30}, {"gpuVram", 0x31} };
+            // v1 bzw. CPU-Werte: per Name; Leistung nur mit Einheit "W" (Afterburners "Power" ist je nach Karte Prozent)
             static const std::pair<const char*, const char*> WANT[] = {
                 {"cpuTemp", "CPU temperature"}, {"cpuClock", "CPU clock"}, {"cpuPower", "CPU power"},
                 {"gpuTemp", "GPU temperature"}, {"gpuClock", "Core clock"}, {"gpuPower", "Power"},
                 {"gpuLoad", "GPU usage"}, {"gpuVram", "Memory usage"} };
             json o = json::object();
+            // Vorlauf (v2): EINE GPU waehlen (kleinster Index mit GPU-Quellen), damit Temperatur, Takt,
+            // Last usw. nicht von verschiedenen Karten gemischt werden
+            uint32_t gpuChosen = 0xFFFFFFFF;
+            if (v2) for (uint32_t i = 0; i < numEntries; ++i) {
+                const char* e = (const char*)b + headerSize + (size_t)i * entrySize;
+                uint32_t gpu, srcId; memcpy(&gpu, e + E_GPU, 4); memcpy(&srcId, e + E_SRCID, 4);
+                for (auto& gi : GPU_ID) if (srcId == gi.second && gpu != 0xFFFFFFFF) gpuChosen = (std::min)(gpuChosen, gpu);
+            }
             for (uint32_t i = 0; i < numEntries; ++i) {
-                const char* e = (const char*)base + headerSize + (size_t)i * entrySize;
-                for (auto& [key, name] : WANT)
-                    if (strncmp(e, name, 260) == 0) { float f = *(const float*)(e + 5 * 260); o[key] = (int)(f >= 0 ? f + 0.5f : f - 0.5f); }
+                const char* e = (const char*)b + headerSize + (size_t)i * entrySize;
+                float f; memcpy(&f, e + E_DATA, 4);
+                // FLT_MAX = "gerade nicht verfuegbar" (SDK-Kommentar zu data); als int ergab das -2147483648
+                if (!std::isfinite(f) || f >= (std::numeric_limits<float>::max)() || std::fabs(f) > 1.0e7f) continue;
+                int iv = (int)(f >= 0 ? f + 0.5f : f - 0.5f);
+                char name[261] = {}, units[261] = {};
+                memcpy(name, e, 260); memcpy(units, e + 260, 260);
+                bool unitW = _stricmp(units, "W") == 0;
+                if (v2) {
+                    uint32_t gpu, srcId; memcpy(&gpu, e + E_GPU, 4); memcpy(&srcId, e + E_SRCID, 4);
+                    bool gpuQuelle = false;
+                    if (gpu != 0xFFFFFFFF) for (auto& [key, id] : GPU_ID) if (srcId == id) {
+                        gpuQuelle = true;
+                        if (gpu == gpuChosen) o[key] = iv;   // nur die gewaehlte Karte
+                    }
+                    if (gpuQuelle) continue;   // GPU-Werte ab v2.0 nur ueber Quell-ID + Index
+                }
+                for (auto& [key, nm] : WANT) {
+                    if (strcmp(name, nm) != 0 || o.contains(key)) continue;   // erster Treffer gewinnt
+                    if ((strcmp(key, "cpuPower") == 0 || strcmp(key, "gpuPower") == 0) && !unitW) continue;
+                    o[key] = iv;   // (ein spaeterer v2-Eintrag mit passender Quell-ID ueberschreibt)
+                }
+            }
+            // Modellname der GPU, deren Werte gezeigt werden (szDevice des GPU-Eintrags) - sonst
+            // stuende bei mehreren Karten der Name der ersten DXGI-Karte neben fremden Werten
+            if (v2 && gpuChosen != 0xFFFFFFFF && hdr[6] > gpuChosen && hdr[7] >= 3 * 260) {
+                uint64_t off = (uint64_t)headerSize + (uint64_t)hdr[3] * entrySize + (uint64_t)gpuChosen * hdr[7] + 2 * 260;
+                if (off + 260 <= region) {
+                    char dev[261] = {}; memcpy(dev, b + off, 260);
+                    if (dev[0]) o["gpuName"] = std::string(dev);
+                }
             }
             if (!o.empty()) out = o;
         }
@@ -3575,19 +3751,11 @@ static json readMahmRaw() {
     return out;
 }
 static json readMahm() {
+    std::lock_guard<std::mutex> lk(g_mahmMx);
     ULONGLONG now = GetTickCount64();
     if (g_mahmValAt && now - g_mahmValAt < 150) return g_mahmVal;
     g_mahmVal = readMahmRaw(); g_mahmValAt = now;
     return g_mahmVal;
-}
-static json readSenseCpu() {   // CPU-Temp/-Watt vom PawnIO-Broker
-    if (!shmOpen(g_senseShm, "Local\\KToolzOSDSense")) return nullptr;
-    uint32_t now = GetTickCount();
-    shmWriteApp(g_senseShm, 1);
-    SenseShmFull s{};
-    if (shmRead(g_senseShm, s) && s.magic == SENSE_MAGIC && (uint32_t)(now - s.brokerTick) <= 3000 && s.tempX10 > 0)
-        return { {"temp", s.tempX10 / 10.0}, {"power", s.powerX10 > 0 ? json(s.powerX10 / 10.0) : json(nullptr)} };
-    return nullptr;
 }
 // Laeuft der Sensor-Broker gerade (frischer brokerTick)? Fuer die Quellen-Anzeige.
 static bool senseBrokerAlive() {
@@ -3595,17 +3763,55 @@ static bool senseBrokerAlive() {
     SenseShmFull s{}; uint32_t now = GetTickCount();
     return shmRead(g_senseShm, s) && s.magic == SENSE_MAGIC && (uint32_t)(now - s.brokerTick) <= 3000;
 }
-static void brokersEnsure() {   // beide Aufgaben anstossen (idempotent, 4s-Spawn-Sperre)
-    // Das wanted=1-Flag IMMER setzen (billig) - sonst zeigt das OSD bei schnellem Aus/An innerhalb
-    // der 4s-Sperre kurz keine Werte, weil hideOsd wanted=0 schrieb und der fruehere Early-Return
-    // das Wiederherstellen uebersprang. Nur der (teure) TASK-Start bleibt gedrosselt.
+// --- Broker-Starts nur bei Bedarf ---------------------------------------------
+// Vorher startete brokersEnsure alle 4 s BEIDE Aufgaben (schtasks.exe + je ein erhoehter
+// Broker-Prozess), sobald keine FPS kamen - also ohne laufendes Spiel dauerhaft, obwohl der
+// FPS-Broker laengst lief (er beendet sich als Zweitinstanz sofort wieder). Jetzt: Aufgabe nur,
+// wenn der zugehoerige Broker NICHT lebt; kommt er nicht hoch (Aufgabe fehlt, CPU/PawnIO nicht
+// da), verdoppelt sich der Abstand bis 60 s. Der Sensor-Broker wird nur gestartet, wenn er
+// ueberhaupt etwas liefern kann und Afterburner die CPU-Temperatur nicht schon hat.
+static bool pawnioInstalled();   // (weiter unten definiert)
+struct BrokerSpawn { ULONGLONG at = 0, gap = 4000; };
+static std::mutex g_spawnMx;
+static BrokerSpawn g_fpsSpawn, g_senseSpawn;
+static bool brokerSpawnDue(BrokerSpawn& s, bool alive) {
+    std::lock_guard<std::mutex> lk(g_spawnMx);
+    ULONGLONG now = GetTickCount64();
+    if (alive) { s.gap = 4000; return false; }
+    if (s.at && now - s.at < s.gap) return false;
+    if (s.at) s.gap = (std::min)(s.gap * 2, (ULONGLONG)60000);
+    s.at = now;
+    return true;
+}
+static void brokerSpawnReset() { std::lock_guard<std::mutex> lk(g_spawnMx); g_fpsSpawn = {}; g_senseSpawn = {}; }
+static void senseEnsure() {
+    if (!lubroker::cpuSensorModule() || !pawnioInstalled()) return;   // Broker koennte nichts liefern
+    json m = readMahm();
+    if (m.is_object() && m.contains("cpuTemp")) return;              // Afterburner liefert bereits
+    if (brokerSpawnDue(g_senseSpawn, senseBrokerAlive())) std::thread([]() { runTask(L"K-Toolz-Sensors"); }).detach();
+}
+static json readSenseCpu() {   // CPU-Temp/-Watt vom PawnIO-Broker
+    if (!shmOpen(g_senseShm, "Local\\KToolzOSDSense")) return nullptr;
+    uint32_t now = GetTickCount();
+    shmWriteApp(g_senseShm, 1);
+    SenseShmFull s{};
+    bool frisch = shmRead(g_senseShm, s) && s.magic == SENSE_MAGIC && (uint32_t)(now - s.brokerTick) <= 3000;
+    if (frisch && s.tempX10 > 0)
+        return { {"temp", s.tempX10 / 10.0}, {"power", s.powerX10 > 0 ? json(s.powerX10 / 10.0) : json(nullptr)} };
+    // Broker weg (beendet/abgestuerzt) waehrend das OSD laeuft: wieder anstossen - vorher geschah
+    // das nur ueber den FPS-Pfad und nie, solange FPS ankamen (gedrosselt, siehe brokerSpawnDue)
+    if (!frisch) senseEnsure();
+    return nullptr;
+}
+static void brokersEnsure() {   // Broker anstossen, die nicht laufen (idempotent, gedrosselt)
+    // Das wanted=1-Flag IMMER setzen (billig) - sonst zeigt das OSD bei schnellem Aus/An kurz keine
+    // Werte, weil hideOsd wanted=0 schrieb. Nur der (teure) TASK-Start ist bedingt/gedrosselt.
     // WICHTIG (wie Electrons startBroker): Sections App-first erstellen UND wanted=1 VOR dem
     // Task-Start schreiben - der Broker prueft das Flag beim Hochkommen und beendet sich sonst sofort.
     shmOpen(g_fpsShm, "Local\\KToolzOSDFps"); shmWriteApp(g_fpsShm, 1);
     shmOpen(g_senseShm, "Local\\KToolzOSDSense"); shmWriteApp(g_senseShm, 1);
-    if (GetTickCount64() - g_brokerSpawnAt < 4000) return;   // nur der Task-Start ist gedrosselt
-    g_brokerSpawnAt = GetTickCount64();
-    std::thread([]() { runTask(L"K-Toolz-FPS"); runTask(L"K-Toolz-Sensors"); }).detach();
+    if (brokerSpawnDue(g_fpsSpawn, fpsBrokerAlive())) std::thread([]() { runTask(L"K-Toolz-FPS"); }).detach();
+    senseEnsure();
 }
 
 // --- OSD-Ersteinrichtung (EIN Erklaer-Dialog, EIN UAC) ------------------------
@@ -3711,7 +3917,7 @@ static void netEnsureTask() {
             L"Es wird KEIN Treiber installiert.";
         if (MessageBoxW(g_hwnd, dlg.c_str(), L"Netzwerk-Statistik einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
             // Schalter zuruecknehmen - sonst fragt jeder Spielstart erneut
-            json s = loadSettings(); s["netStats"] = false; writeFile(settingsPath(), s.dump(2));
+            settingsAendern([&](json& s) { s["netStats"] = false; });
             sendToUi("net-stat-off", nullptr);
             laeuft = false; return;
         }
@@ -3757,8 +3963,9 @@ static void ensureOsdSetup() {
         else if (needSense) parts += L"• CPU-Temperatur & -Verbrauch: Hintergrunddienst für den PawnIO-Treiber\n";
         std::wstring dlg = L"Damit das OSD alle Werte anzeigen kann, richtet " + appDisplayName() + L" einmalig ein:\n\n" + parts +
             L"\nGleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte). Danach läuft alles automatisch – ohne weitere Nachfragen.";
-        if (MessageBoxW(g_hwnd, dlg.c_str(), L"PlainOSD einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
-            json s = loadSettings(); s["osdSetupDeclined"] = true; writeFile(settingsPath(), s.dump(2));
+        // Bei offenem Live-Editor (topmost Vollbildfenster) lag der Dialog sonst unsichtbar dahinter.
+        if (MessageBoxW(g_hwnd, dlg.c_str(), L"PlainOSD einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND | (g_osdEdit ? MB_TOPMOST : 0)) != IDOK) {
+            settingsAendern([&](json& s) { s["osdSetupDeclined"] = true; });
             sendToUi("osd-fps-off", nullptr);   // Schalter zurueck auf "aus", nicht staendig neu fragen
             g_osdSetupRunning = false; return;
         }
@@ -3829,7 +4036,7 @@ static void ensureOsdSetup() {
         }
         statusDone(ok ? "OSD-Einrichtung abgeschlossen - alle Werte kommen gleich rein. ✓"
                       : "OSD-Einrichtung nicht abgeschlossen - erneut ueber Einstellungen → Overlay.");
-        g_brokerSpawnAt = 0; brokersEnsure();   // Broker sofort anwerfen (Spawn-Sperre zuruecksetzen)
+        brokerSpawnReset(); brokersEnsure();   // Broker sofort anwerfen (Spawn-Sperre/Backoff zuruecksetzen)
         g_osdSetupChecked = true;   // in dieser Sitzung nicht erneut die PowerShell-Checks fahren
         g_osdSetupRunning = false;
     }).detach();
@@ -4120,7 +4327,7 @@ static void ensureVigemSetup() {
             L"• Virtueller-Gamepad-Treiber ViGEmBus (signierter Open-Source-Treiber, liegt dem Paket bei, Signatur wird geprüft)\n\n"
             L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte). Der Treiber lässt sich jederzeit über Apps & Features wieder deinstallieren.").c_str(),
             L"WheelToPad einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
-            json s = loadSettings(); s["inputBridgeSetupDeclined"] = true; writeFile(settingsPath(), s.dump(2));
+            settingsAendern([&](json& s) { s["inputBridgeSetupDeclined"] = true; });
             statusOff();   // Schalter zurueck, nicht staendig neu fragen
             g_vigemSetupRunning = false; return;
         }
@@ -4187,9 +4394,11 @@ static struct {
 // NVIDIA-Namen kuerzen (1:1 aus main.js:341): "NVIDIA "- und "GeForce "-Vorbau weg,
 // sonst passt "RTX 4080 SUPER" nicht in die OSD-/Anzeige-Breite (Electron hatte das schon).
 static std::string cleanNvidiaName(const std::string& raw) {
+    // Regex einmal bauen (statisch) statt bei jedem Sensor-Tick
+    static const std::regex reNv("^NVIDIA\\s+", std::regex::icase), reGf("GeForce\\s+", std::regex::icase);
     std::string n = raw;
-    n = std::regex_replace(n, std::regex("^NVIDIA\\s+", std::regex::icase), "");
-    n = std::regex_replace(n, std::regex("GeForce\\s+", std::regex::icase), "");
+    n = std::regex_replace(n, reNv, "");
+    n = std::regex_replace(n, reGf, "");
     size_t a = n.find_first_not_of(" \t"), b = n.find_last_not_of(" \t");
     return a == std::string::npos ? std::string("NVIDIA") : n.substr(a, b - a + 1);
 }
@@ -4235,89 +4444,149 @@ static json readNvmlHandle(void* h, const std::string& model) {
         if (it != g_nvmlLast.end() && now - it->second.second < NVML_HOLD_MS) return it->second.first;
         return nullptr;
     }
+    // Jeden Rueckgabecode pruefen (0 = NVML_SUCCESS): ein fehlgeschlagener Aufruf (z. B.
+    // NVML_ERROR_NOT_SUPPORTED fuer Leistung auf manchen Notebook-GPUs) ergab vorher "0 W"/"0 Grad".
+    // Jetzt bleibt das Feld null -> das OSD zeigt den Strich.
     unsigned int t = 0, mw = 0, c = 0; NvmlMem mem{};
-    if (g_nvml.temp) g_nvml.temp(h, 0, &t);          // 0 = NVML_TEMPERATURE_GPU
-    if (g_nvml.power) g_nvml.power(h, &mw);
-    if (g_nvml.clock) g_nvml.clock(h, 0, &c);        // 0 = NVML_CLOCK_GRAPHICS
-    if (g_nvml.mem) g_nvml.mem(h, &mem);
-    json r = { {"brand", "NVIDIA"}, {"name", model}, {"load", u.gpu}, {"temp", t},
-               {"power", (double)((int)(mw / 100.0 + 0.5)) / 10.0},   // W mit 1 Nachkommastelle wie main.js
-               {"clock", c}, {"vram", (long long)(mem.used / 1048576)} };
+    bool tOk = g_nvml.temp && g_nvml.temp(h, 0, &t) == 0;           // 0 = NVML_TEMPERATURE_GPU
+    bool pOk = g_nvml.power && g_nvml.power(h, &mw) == 0;
+    bool cOk = g_nvml.clock && g_nvml.clock(h, 0, &c) == 0;         // 0 = NVML_CLOCK_GRAPHICS
+    bool mOk = g_nvml.mem && g_nvml.mem(h, &mem) == 0;
+    json r = { {"brand", "NVIDIA"}, {"name", model}, {"load", u.gpu},
+               {"temp", tOk ? json(t) : json(nullptr)},
+               {"power", pOk ? json((double)((int)(mw / 100.0 + 0.5)) / 10.0) : json(nullptr)},   // W mit 1 Nachkommastelle wie main.js
+               {"clock", cOk ? json(c) : json(nullptr)},
+               {"vram", mOk ? json((long long)(mem.used / 1048576)) : json(nullptr)} };
     g_nvmlLast[h] = { r, GetTickCount64() };
     return r;
 }
 // AMD-Namen bereinigen (wie main.js): (R)/(TM) raus, "AMD "-Prefix + " Graphics"-Suffix weg.
 static std::string cleanAmdName(const std::string& raw) {
+    static const std::regex reRtm("\\((R|TM)\\)", std::regex::icase), reAmd("^AMD\\s+", std::regex::icase),
+                            reGfx("\\s+Graphics$", std::regex::icase);   // einmal bauen statt je Tick
     std::string n = raw;
-    n = std::regex_replace(n, std::regex("\\((R|TM)\\)", std::regex::icase), "");
-    n = std::regex_replace(n, std::regex("^AMD\\s+", std::regex::icase), "");
-    n = std::regex_replace(n, std::regex("\\s+Graphics$", std::regex::icase), "");
+    n = std::regex_replace(n, reRtm, "");
+    n = std::regex_replace(n, reAmd, "");
+    n = std::regex_replace(n, reGfx, "");
     size_t a = n.find_first_not_of(" \t"), b = n.find_last_not_of(" \t");
     return a == std::string::npos ? std::string() : n.substr(a, b - a + 1);
 }
-// VRAM (MB) des ersten DXGI-Adapters einer VendorID - ADL-PMLog liefert kein VRAM.
-static json readVramMbForVendor(UINT vendorId) {
-    ComPtr<IDXGIFactory1> fac; CreateDXGIFactory1(IID_PPV_ARGS(&fac));
-    if (!fac) return nullptr;
-    for (UINT i = 0;; ++i) {
-        ComPtr<IDXGIAdapter1> ad; if (fac->EnumAdapters1(i, &ad) != S_OK) break;
-        DXGI_ADAPTER_DESC1 d; ad->GetDesc1(&d);
-        if (d.VendorId != vendorId) continue;
-        ComPtr<IDXGIAdapter3> a3; ad.As(&a3);
-        if (a3) { DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
-            if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi))) return (long long)(mi.CurrentUsage / 1048576); }
-        break;
-    }
-    return nullptr;
-}
-// Name des ersten echten (nicht Software-)DXGI-Adapters, fuer den MAHM-Zweig.
-static std::string gpuNameFirst() {
+// --- DXGI-Adapterliste (gecacht) + PDH-Werte je Adapter-LUID ---------------------
+// Adapter aendern sich zur Laufzeit praktisch nie; vorher entstand je 200-ms-Tick bis zu
+// zweimal eine neue DXGI-Fabrik. Jetzt alle 30 s neu einlesen. luidKey = Praefix der PDH-
+// Instanznamen ("luid_0x<HighPart>_0x<LowPart>", 8 Hex-Stellen je Teil).
+struct GpuAdapterInfo { UINT vendor = 0; std::string name; std::wstring luidKey; };   // name gekuerzt wie im OSD
+static std::mutex g_dxgiAdMx;
+static std::vector<GpuAdapterInfo> g_dxgiAd; static ULONGLONG g_dxgiAdAt = 0;
+static std::vector<GpuAdapterInfo> dxgiAdapters() {
+    std::lock_guard<std::mutex> lk(g_dxgiAdMx);
+    ULONGLONG now = GetTickCount64();
+    if (g_dxgiAdAt && now - g_dxgiAdAt < 30000) return g_dxgiAd;
+    g_dxgiAdAt = now; g_dxgiAd.clear();
     ComPtr<IDXGIFactory1> fac; CreateDXGIFactory1(IID_PPV_ARGS(&fac));
     if (fac) for (UINT i = 0;; ++i) {
         ComPtr<IDXGIAdapter1> ad; if (fac->EnumAdapters1(i, &ad) != S_OK) break;
-        DXGI_ADAPTER_DESC1 d; ad->GetDesc1(&d);
+        DXGI_ADAPTER_DESC1 d{}; if (FAILED(ad->GetDesc1(&d))) continue;
         if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        wchar_t k[64]; swprintf_s(k, L"luid_0x%08X_0x%08X", (unsigned)d.AdapterLuid.HighPart, (unsigned)d.AdapterLuid.LowPart);
         // Vorbau kuerzen wie in den NVML-/ADL-Zweigen (Anzeige-Breite)
-        return cleanNvidiaName(cleanAmdName(narrow(d.Description)));
+        g_dxgiAd.push_back({ d.VendorId, cleanNvidiaName(cleanAmdName(narrow(d.Description))), k });
     }
-    return "GPU";
+    return g_dxgiAd;
 }
-// ADL-Sensoren eines Adapters -> GPU-JSON (temp/clock/power/load), VRAM via DXGI.
-// GPU-3D-Last wie der Taskmanager: Summe der 3D-Engine-Instanzen (PDH, Delta ueber den 200-ms-Tick). null = Zaehler nicht da.
-static json pdhGpuLoad() {
-    if (!g_pdhGpu) return nullptr;
+// Name des ersten echten (nicht Software-)DXGI-Adapters, fuer den MAHM-Zweig (Rueckfall).
+static std::string gpuNameFirst() {
+    auto ads = dxgiAdapters();
+    return ads.empty() ? std::string("GPU") : ads[0].name;
+}
+// GPU-3D-Last EINES Adapters wie der Taskmanager (busiest 3D-Engine; Auswertung in
+// lubroker::pdhGpu3dLast) - vorher Summe ueber alle Engines und alle Grafikkarten.
+// Einzelne ungueltige Lesungen ueberbrueckt der letzte gute Wert (2 s), statt sofort auf den
+// springenden ADL-Wert zurueckzufallen. null = kein Wert.
+static json pdhGpuLoad(const std::wstring& luidKey) {
+    static std::map<std::wstring, std::pair<int, ULONGLONG>> last;
+    ULONGLONG now = GetTickCount64();
+    double v = 0;
+    if (g_pdhGpu && lubroker::pdhGpu3dLast(g_pdhGpu, luidKey.empty() ? nullptr : luidKey.c_str(), v)) {
+        int iv = (int)(v + 0.5); last[luidKey] = { iv, now }; return iv;
+    }
+    auto it = last.find(luidKey);
+    if (it != last.end() && now - it->second.second < 2000) return it->second.first;
+    return nullptr;
+}
+// VRAM-Belegung (MB) eines Adapters ueber "\GPU Adapter Memory(luid_..._phys_N)\Dedicated Usage":
+// Adapter-Zaehler (Instanz ohne pid) = alle Prozesse, wie die Taskmanager-Leistungsansicht.
+// null = Zaehler fehlt oder Adapter unbekannt (lieber kein Wert als der falsche).
+static json pdhVramMb(const std::wstring& luidKey) {
+    if (!g_pdhVram || luidKey.empty()) return nullptr;
     DWORD bs = 0, cnt = 0;
-    PdhGetFormattedCounterArrayW(g_pdhGpu, PDH_FMT_DOUBLE, &bs, &cnt, nullptr);
-    if (!bs) return nullptr;
+    PDH_STATUS st = PdhGetFormattedCounterArrayW(g_pdhVram, PDH_FMT_LARGE, &bs, &cnt, nullptr);
+    if (((DWORD)st != PDH_MORE_DATA && st != ERROR_SUCCESS) || !bs) return nullptr;
     std::vector<uint8_t> buf(bs);
     auto* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)buf.data();
-    if (PdhGetFormattedCounterArrayW(g_pdhGpu, PDH_FMT_DOUBLE, &bs, &cnt, items) != ERROR_SUCCESS) return nullptr;
-    double sum = 0; for (DWORD i = 0; i < cnt; ++i) sum += items[i].FmtValue.doubleValue;
-    return (int)(std::min)(100.0, sum + 0.5);
+    if (PdhGetFormattedCounterArrayW(g_pdhVram, PDH_FMT_LARGE, &bs, &cnt, items) != ERROR_SUCCESS) return nullptr;
+    long long sum = 0; bool any = false;
+    for (DWORD i = 0; i < cnt; ++i) {
+        DWORD cs = items[i].FmtValue.CStatus;
+        if (cs != PDH_CSTATUS_VALID_DATA && cs != PDH_CSTATUS_NEW_DATA) continue;
+        if (!items[i].szName || _wcsnicmp(items[i].szName, luidKey.c_str(), luidKey.size()) != 0) continue;
+        sum += items[i].FmtValue.largeValue; any = true;   // je physischem Teiladapter (phys_N) desselben LUID
+    }
+    return any ? json(sum / 1048576) : json(nullptr);
 }
+// DXGI-Adapter (LUID) zu einem ADL-Adapter: per Namen (ADL-Adaptername vs. DXGI-Description,
+// beide gleich gekuerzt). Eindeutiger Treffer -> dessen LUID; sonst, wenn es nur EINEN AMD-
+// Adapter gibt, dieser; sonst leer. Vorher galt pauschal der ERSTE AMD-Adapter - bei APU +
+// Radeon also oft die APU, waehrend Name/Temperatur von der Radeon kamen.
+static std::wstring amdLuidForAdlName(const std::string& adlName) {
+    std::string want = cleanNvidiaName(cleanAmdName(adlName));
+    std::wstring hit, only; int nHit = 0, nAmd = 0;
+    for (auto& a : dxgiAdapters()) {
+        if (a.vendor != 0x1002) continue;
+        nAmd++; only = a.luidKey;
+        if (_stricmp(a.name.c_str(), want.c_str()) == 0) { nHit++; hit = a.luidKey; }
+    }
+    if (nHit == 1) return hit;
+    if (nAmd == 1) return only;
+    return std::wstring();
+}
+// ADL-Sensoren eines Adapters -> GPU-JSON (temp/clock/power/load), Last + VRAM per PDH desselben Adapters.
 static json readAdlGpu(int idx, const std::string& rawName) {
+    // Einzelne ADL-Lesefehler ueberbruecken wie bei NVML (NVML_HOLD_MS) - sonst sprang das OSD
+    // fuer einen Tick auf den MAHM-/PDH-Zweig (anderer Name, Felder weg).
+    static std::map<int, std::pair<json, ULONGLONG>> last;
+    ULONGLONG now = GetTickCount64();
     luadl::GpuVals v = luadl::read(idx, rawName);
-    if (!v.ok) return nullptr;
+    if (!v.ok) {
+        auto it = last.find(idx);
+        if (it != last.end() && now - it->second.second < NVML_HOLD_MS) return it->second.first;
+        return nullptr;
+    }
     // Auslastung: ADL liefert gfxActivity als Momentaufnahme - auf APUs springt sie zwischen 0, 66 und 99 (Befund
-    // 02.11., Taskmanager zeigte stetig 13-15 %). Deshalb zuerst die 3D-Engine-Last des Systems (Taskmanager-Metrik),
-    // der Treiberwert nur als Ersatz, wenn der Zaehler fehlt.
-    json load = pdhGpuLoad();
+    // 02.11., Taskmanager zeigte stetig 13-15 %). Deshalb zuerst die 3D-Engine-Last DIESES Adapters (Taskmanager-
+    // Metrik), der Treiberwert nur als Ersatz, wenn Zaehler oder Adapterzuordnung fehlen.
+    std::wstring luid = amdLuidForAdlName(v.name);
+    json load = luid.empty() ? json(nullptr) : pdhGpuLoad(luid);
     if (load.is_null() && v.hasLoad) load = v.load;
-    return { {"brand", "AMD"}, {"name", cleanAmdName(v.name)},
-             {"load", load},
-             {"temp", v.hasTemp ? json(v.temp) : json(nullptr)},
-             {"power", v.hasPower ? json(v.power) : json(nullptr)},
-             {"clock", v.hasClock ? json(v.clock) : json(nullptr)},
-             {"vram", readVramMbForVendor(0x1002)} };
+    json r = { {"brand", "AMD"}, {"name", cleanAmdName(v.name)},
+               {"load", load},
+               {"temp", v.hasTemp ? json(v.temp) : json(nullptr)},
+               {"power", v.hasPower ? json(v.power) : json(nullptr)},
+               {"clock", v.hasClock ? json(v.clock) : json(nullptr)},
+               {"vram", pdhVramMb(luid)} };
+    last[idx] = { r, now };
+    return r;
 }
 // Automatik: NVIDIA (NVML) -> AMD (ADL) -> Afterburner (MAHM) -> DXGI/PDH.
 // Feste Auswahl (osdGpu nvml:N / adl:N) hat Vorrang, faellt sonst auf Automatik.
 static json readGpuNative() {
     nvmlInitOnce();
-    std::string sel = loadSettings().value("osdGpu", "auto");
-    std::smatch sm;
-    if (sel != "auto" && std::regex_match(sel, sm, std::regex("^(nvml|adl):(\\d+)$"))) {
-        std::string kind = sm[1].str(); int n = atoi(sm[2].str().c_str());
+    std::string sel = osdSensorSettings().gpuSel;   // 2x/s-Cache statt Datei je Tick
+    // "nvml:N" / "adl:N" ohne Regex zerlegen (vorher je Tick ein neu gebauter std::regex)
+    size_t colon = sel.find(':');
+    if (sel != "auto" && colon != std::string::npos && colon + 1 < sel.size() && sel.size() - colon - 1 <= 6
+        && sel.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
+        std::string kind = sel.substr(0, colon); int n = atoi(sel.c_str() + colon + 1);
         if (kind == "nvml" && g_nvml.ok && (size_t)n < g_nvml.devices.size()) {
             json r = readNvmlHandle(g_nvml.devices[n].first, g_nvml.devices[n].second); if (!r.is_null()) return r;
         }
@@ -4330,7 +4599,10 @@ static json readGpuNative() {
     if (luadl::available()) { json r = readAdlGpu(luadl::activeIdx(), luadl::activeName()); if (!r.is_null()) return r; }
     json m = readMahm();
     if (!m.is_null() && m.contains("gpuTemp")) {
-        return { {"brand", "GPU"}, {"name", gpuNameFirst()},
+        // Name der GPU, von der Afterburner die Werte liefert (szDevice), sonst erste DXGI-Karte
+        std::string nm = m.contains("gpuName") && m["gpuName"].is_string()
+            ? cleanNvidiaName(cleanAmdName(m["gpuName"].get<std::string>())) : gpuNameFirst();
+        return { {"brand", "GPU"}, {"name", nm},
                  {"load", m.value("gpuLoad", json(nullptr))}, {"temp", m["gpuTemp"]},
                  {"power", m.value("gpuPower", json(nullptr))}, {"clock", m.value("gpuClock", json(nullptr))},
                  {"vram", m.value("gpuVram", json(nullptr))} };
@@ -4338,26 +4610,20 @@ static json readGpuNative() {
     return readGpuPdh();
 }
 static json readGpuPdh() {
-    ComPtr<IDXGIFactory1> fac; CreateDXGIFactory1(IID_PPV_ARGS(&fac));
-    ComPtr<IDXGIAdapter1> pick; DXGI_ADAPTER_DESC1 pd{};
-    if (fac) { ComPtr<IDXGIAdapter1> nv, amd, intel;
-        for (UINT i = 0;; ++i) { ComPtr<IDXGIAdapter1> ad; if (fac->EnumAdapters1(i, &ad) != S_OK) break; DXGI_ADAPTER_DESC1 d; ad->GetDesc1(&d);
-            if (d.VendorId == 0x10DE && !nv) nv = ad; else if (d.VendorId == 0x1002 && !amd) amd = ad; else if (d.VendorId == 0x8086 && !intel) intel = ad; }
-        pick = nv ? nv : amd ? amd : intel;
+    // Erste NVIDIA-, sonst AMD-, sonst Intel-Karte (wie bisher); Last UND VRAM von genau dieser
+    // Karte (LUID) - vorher Last aller Karten summiert und VRAM des eigenen Prozesses.
+    auto ads = dxgiAdapters();
+    const GpuAdapterInfo* pick = nullptr;
+    for (UINT want : { 0x10DEu, 0x1002u, 0x8086u }) {
+        for (auto& a : ads) if (a.vendor == want) { pick = &a; break; }
+        if (pick) break;
     }
     if (!pick) return nullptr;
-    pick->GetDesc1(&pd);
-    // Namen GENAUSO kuerzen wie die NVML-/ADL-Zweige: wechselt die Quelle (z. B. NVML-
-    // Aussetzer -> PDH), darf der angezeigte Name nicht zwischen "RTX 2060" und
-    // "NVIDIA GeForce RTX 2060" springen.
-    std::string name = cleanNvidiaName(cleanAmdName(narrow(pd.Description)));
-    std::string brand = pd.VendorId == 0x10DE ? "NVIDIA" : pd.VendorId == 0x1002 ? "AMD" : pd.VendorId == 0x8086 ? "INTEL" : "GPU";
-    json load = pdhGpuLoad(), vram = nullptr;   // GPU-3D-Last: Summe aller 3D-Engine-Instanzen (Taskmanager-Metrik)
-    ComPtr<IDXGIAdapter3> a3; pick.As(&a3);   // echter VRAM-Verbrauch (wie Taskmanager)
-    if (a3) { DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
-        if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi))) vram = (long long)(mi.CurrentUsage / 1048576);
-    }
-    return { {"brand", brand}, {"name", name}, {"load", load}, {"temp", nullptr}, {"power", nullptr}, {"clock", nullptr}, {"vram", vram} };
+    // Name ist (in dxgiAdapters) GENAUSO gekuerzt wie in den NVML-/ADL-Zweigen: wechselt die Quelle
+    // (z. B. NVML-Aussetzer -> PDH), springt der Name nicht zwischen Kurzname und "NVIDIA GeForce ..."-Langname.
+    std::string brand = pick->vendor == 0x10DE ? "NVIDIA" : pick->vendor == 0x1002 ? "AMD" : pick->vendor == 0x8086 ? "INTEL" : "GPU";
+    return { {"brand", brand}, {"name", pick->name}, {"load", pdhGpuLoad(pick->luidKey)}, {"temp", nullptr},
+             {"power", nullptr}, {"clock", nullptr}, {"vram", pdhVramMb(pick->luidKey)} };
 }
 static void osdDataTick() {
     // Auch bei OFFENEM Edit-Fenster liefern (Overlay ist dann versteckt): sonst zeigt der
@@ -4389,7 +4655,7 @@ static void osdDataTick() {
     PdhCollectQueryData(g_pdhQ);   // frisches Sample fuer die Delta-Zaehler
     json payload = { {"gpu", readGpuNative()}, {"cpu", readCpuNative()} };
     // Bei abgelehnter Einrichtung sendet der schnelle FPS-Tick nichts -> hier "—".
-    if (loadSettings().value("osdSetupDeclined", false)) payload["fps"] = "\xE2\x80\x94";
+    if (osdSensorSettings().declined) payload["fps"] = "\xE2\x80\x94";
     // Netzwerk-Statistik ins OSD: Rate aus dem Zaehlerstand ableiten (1-s-Fenster -
     // der 200-ms-Tick selbst waere zu zappelig) und fertige Texte schicken, damit
     // OSD und Bibliothek dieselbe Formatierung zeigen. null = Gruppe ausblenden.
@@ -4434,12 +4700,15 @@ static void osdDataTick() {
 // Zahlen drosselt osd.html selbst auf lesbare ~4 Hz (1:1 aus main.js startFps).
 static void osdFpsTick() {
     if (!g_osdEdit && !g_osdPrevData && (!g_osdHwnd || !IsWindowVisible(g_osdHwnd))) return;   // Edit-Fenster und Reiter-Vorschau brauchen die FPS ebenfalls
-    if (loadSettings().value("osdSetupDeclined", false)) return;   // dann liefert der Sensor-Tick fps:"—"
+    if (osdSensorSettings().declined) return;   // dann liefert der Sensor-Tick fps:"—" (Settings-Cache statt Datei je 33-ms-Tick)
     json f = readFps();   // RTSS oder PresentMon-Broker je nach osdFpsSource (Quelle gecacht)
     json d = f.is_object() ? json{ {"fps", f["fps"]}, {"frametime", f["frametime"]} } : json{ {"fps", "\xE2\x80\xA6"} };
     sendToOsd("osd-data", d);
     if (g_osdPrevData) sendToUi("osd-data", d);
-    if (!f.is_object() && !g_fpsUseRtss) brokersEnsure();
+    // Broker-Pruefung hoechstens 1x/s (Heartbeat schreibt readBrokerFps ohnehin bei jedem Tick);
+    // ob wirklich eine Aufgabe startet, entscheidet brokersEnsure (nur wenn der Broker nicht lebt)
+    static ULONGLONG lastEnsure = 0;
+    if (!f.is_object() && !g_fpsUseRtss && GetTickCount64() - lastEnsure >= 1000) { lastEnsure = GetTickCount64(); brokersEnsure(); }
 }
 // Live-Edit-Fenster (windowed WebView2, eigene Instanz von osd.html im Edit-Zustand).
 static HWND g_osdEditHwnd = nullptr;
@@ -4450,13 +4719,14 @@ static void sendToOsd(const std::string& channel, const json& payload) {   // th
     // Daten/Config an BEIDE Instanzen (Anzeige-Overlay + Edit-Fenster). Das 'osd-edit'-Signal
     // geht NIE hier durch (nur gezielt ans Edit-Fenster) - sonst haengt das Anzeige-Overlay
     // im Edit-Zustand fest (real passiert: Editbar im kleinen Panel, keine Werte mehr).
-    if (g_osdHwnd) PostMessageW(g_osdHwnd, WM_SHELL_OSDMSG, 0, (LPARAM)new std::wstring(widen(m.dump())));
-    if (g_osdEditHwnd) PostMessageW(g_osdEditHwnd, WM_SHELL_OSDMSG, 0, (LPARAM)new std::wstring(widen(m.dump())));
+    std::string d = m.dump();
+    postWStr(g_osdHwnd, WM_SHELL_OSDMSG, d);
+    postWStr(g_osdEditHwnd, WM_SHELL_OSDMSG, d);
 }
 static void sendToOsdEdit(const std::string& channel, const json& payload) {   // NUR ans Edit-Fenster
     if (!g_osdEditHwnd) return;
     json m = { {"channel", channel}, {"payload", payload} };
-    PostMessageW(g_osdEditHwnd, WM_SHELL_OSDMSG, 0, (LPARAM)new std::wstring(widen(m.dump())));
+    postWStr(g_osdEditHwnd, WM_SHELL_OSDMSG, m.dump());
 }
 static void applyOsdConfig() {
     if (!g_osdWv && !g_osdEditWv) return;
@@ -4472,7 +4742,8 @@ static void applyOsdConfig() {
                               {"palette", s.value("osdPalette", "standard")}, {"colors", s.value("osdColors", json())},
                               {"limits", s.value("osdLimits", json())}, {"layout", s.value("osdLayout", json())},
                               {"font", s.value("osdFont", "")},     // Schriftart ('' = Standard)
-                              {"profil", opAktivName()} });         // Name des aktiven PlainOSD-Profils (Editor-Leiste)
+                              {"profil", opAktivName()},          // Name des aktiven PlainOSD-Profils (Editor-Leiste)
+                              {"uiLang", narrow(uiLang())} });     // Sprache fuer Editorleiste/Farbwaehler/Profil-Hinweis im Overlay
 }
 static ComPtr<IDCompositionDevice> g_dcompDev;
 static ComPtr<IDCompositionTarget> g_dcompTarget;
@@ -4582,6 +4853,7 @@ static void createOsdWindow() {
                             comp->QueryInterface(IID_PPV_ARGS(&g_osdCtrl));   // gleiches Objekt als ICoreWebView2Controller
                             if (!g_osdCtrl) return E_NOINTERFACE;
                             g_osdCtrl->get_CoreWebView2(&g_osdWv);
+                            if (!g_osdWv) { bcLogStream("osd: get_CoreWebView2 leer"); return E_NOINTERFACE; }   // sonst Nullzeiger bei den folgenden Aufrufen
                             ComPtr<ICoreWebView2Controller2> c2; g_osdCtrl.As(&c2);
                             if (c2) { COREWEBVIEW2_COLOR clr{ 0, 0, 0, 0 }; c2->put_DefaultBackgroundColor(clr); }   // voll transparent (nur mit Composition!)
                             // DirectComposition-Baum: Device -> Target(hwnd) -> Visual(WebView2-Inhalt)
@@ -4610,6 +4882,21 @@ static void createOsdWindow() {
                                 }).Get(), nullptr);
                             g_osdWv->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
                                 [](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT { g_osdLoaded = true; bcLogStream("osd: osd.html geladen"); applyOsdConfig(); osdMakeChildrenClickThrough(); return S_OK; }).Get(), nullptr);
+                            // Renderer-Absturz (z. B. nach Grafiktreiber-Reset) wie beim Hauptfenster abfangen und
+                            // neu laden - ohne Handler blieb das OSD bis zum App-Neustart leer. NavigationCompleted
+                            // spielt danach Config und Click-through wieder ein.
+                            g_osdWv->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
+                                [](ICoreWebView2* wv, ICoreWebView2ProcessFailedEventArgs* a) -> HRESULT {
+                                    COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+                                    if (a) a->get_ProcessFailedKind(&kind);
+                                    bcLogStream("osd: WebView-Prozess ausgefallen (kind=" + std::to_string((int)kind) + ")");
+                                    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE) {
+                                        g_osdLoaded = false;
+                                        if (wv) wv->Reload();
+                                    }
+                                    return S_OK;
+                                }).Get(), nullptr);
                             g_osdWv->Navigate(L"https://app.k-toolz/osd.html");
                             osdMakeChildrenClickThrough();   // Chromium-Eingabe-Kinder existieren ab jetzt - sofort durchlaessig machen
                             return S_OK;
@@ -4845,6 +5132,12 @@ static bool captureDesktopPixels(std::vector<uint8_t>& px, int& w, int& h) {
         if (FAILED(h1) || !out1) return fail("IDXGIOutput1", h1);
         h1 = out1->DuplicateOutput(dev.Get(), &dup);
         if (FAILED(h1) || !dup) return fail("DuplicateOutput", h1); }
+    // Gedrehter Monitor: Desktop Duplication liefert das Bild in der Ausrichtung, die
+    // DXGI_OUTDUPL_DESC::Rotation beschreibt, hier wurde es aber 1:1 uebernommen (Hintergrund verzerrt/
+    // gedreht). Statt eine Drehrichtung nachzubauen -> GDI-Weg, der das Bild immer in Desktop-Ausrichtung liefert.
+    { DXGI_OUTDUPL_DESC dd{}; dup->GetDesc(&dd);
+      if (dd.Rotation != DXGI_MODE_ROTATION_IDENTITY && dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED)
+          return fail("Monitor gedreht (Rotation) -> GDI", (HRESULT)dd.Rotation); }
     // Statischer Desktop: AcquireNextFrame meldet nur AENDERUNGEN - ohne Aenderung laeuft alles in
     // Timeouts. Einmal den ganzen Desktop neu zeichnen lassen erzwingt einen Frame (Standard-Trick).
     InvalidateRect(nullptr, nullptr, FALSE);
@@ -4930,11 +5223,22 @@ static bool captureDesktopBmp(const std::wstring& path) {
     fwrite(&bfh, sizeof(bfh), 1, f); fwrite(&bih, sizeof(bih), 1, f); fwrite(px.data(), 1, px.size(), f);
     fclose(f); return true;
 }
+static void setOsdEditMode(bool on);
 static LRESULT CALLBACK osdEditWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_SHELL_OSDMSG: { auto* s = (std::wstring*)l; if (s) { if (g_osdEditWv) g_osdEditWv->PostWebMessageAsJson(s->c_str()); delete s; } return 0; }
     case WM_SIZE: if (g_osdEditCtrl) { RECT rc; GetClientRect(h, &rc); g_osdEditCtrl->put_Bounds(rc); } return 0;
-    case WM_DESTROY: return 0;
+    // Alt+F4 (oder Schliessen aus der Taskleiste): frueher zerstoerte DefWindowProc das Fenster, der
+    // Editor-Zustand blieb aber gesetzt -> Overlay blieb versteckt, Daten-Posts an das tote Fenster
+    // leckten, der naechste Editor-Hotkey schloss nur. Jetzt regulaer ueber den Editor-Ausstieg.
+    case WM_CLOSE: setOsdEditMode(false); return 0;
+    case WM_DESTROY:
+        drainWStrMsgs(h, WM_SHELL_OSDMSG);   // noch wartende Texte freigeben
+        if (g_osdEditHwnd == h) {            // von aussen zerstoert (nicht ueber destroyOsdEditWindow)
+            g_osdEditHwnd = nullptr;
+            PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0);
+        }
+        return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -4943,30 +5247,46 @@ static LRESULT CALLBACK osdEditWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 // createOsdEditWindow/createWerkbankWindow + Hauptfenster (wWinMain). Ausfuehrliche Begruendung und die
 // real passierten Faelle stehen ueber createDoormanWindow. Wer hier etwas aendert,
 // prueft die anderen fuenf.
+// Desktop-Schnappschuss VOR dem Fenster (sonst ist das Edit-Fenster selbst im Bild). Laeuft in einem
+// Worker: captureDesktopPixels wartet bei ruhigem Desktop bis zu 12 x 250 ms auf einen Frame - frueher
+// blockierte das den UI-Thread bis 3 s. Fertig -> WM_SHELL_OSDEDITBG -> createOsdEditWindowJetzt().
+static bool g_osdEditCapturing = false;
 static void createOsdEditWindow() {
-    if (g_osdEditHwnd) return;
+    if (g_osdEditHwnd || g_osdEditCapturing) return;
+    g_osdEditCapturing = true;
+    std::thread([]() {
+        captureDesktopBmp(dataDir() + L"\\osd-edit-bg.bmp");
+        PostMessageW(g_hwnd, WM_SHELL_OSDEDITBG, 0, 0);
+    }).detach();
+}
+static void createOsdEditWindowJetzt() {
+    g_osdEditCapturing = false;
+    if (!g_osdEdit || g_osdEditHwnd) {   // Editor waehrend des Schnappschusses schon wieder beendet
+        if (!g_osdEdit) DeleteFileW((dataDir() + L"\\osd-edit-bg.bmp").c_str());
+        return;
+    }
     static bool reg = false;
     if (!reg) { WNDCLASSW wc{}; wc.lpfnWndProc = osdEditWndProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"KToolzOsdEdit"; wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); RegisterClassW(&wc); reg = true; }
-    // Desktop-Schnappschuss VOR dem Fenster (sonst ist das Edit-Fenster selbst im Bild).
-    captureDesktopBmp(dataDir() + L"\\osd-edit-bg.bmp");
     RECT mon = osdMonitorRect();
     g_osdEditHwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         L"KToolzOsdEdit", L"PlainOSD", WS_POPUP | WS_VISIBLE,
         mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top - 1,
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!g_osdEditHwnd) { bcLogStream("osd-edit: CreateWindowExW fehlgeschlagen err=" + std::to_string(GetLastError())); return; }
+    // Start fehlgeschlagen -> Editor-Zustand per WM_SHELL_OSDEDITGONE beenden. Frueher blieb dann ein
+    // schwarzes, topmost Vollbildfenster ohne Inhalt stehen (bzw. ohne Fenster ein verstecktes Overlay).
+    if (!g_osdEditHwnd) { bcLogStream("osd-edit: CreateWindowExW fehlgeschlagen err=" + std::to_string(GetLastError())); PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0); return; }
     SetForegroundWindow(g_osdEditHwnd);   // best effort; Fenster ist topmost + klickbar, erster Klick aktiviert sonst
     std::wstring userData = webviewDataDir();
-    CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
+    HRESULT hrEnv = CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [](HRESULT res, ICoreWebView2Environment* env) -> HRESULT {
-                if (FAILED(res) || !env || !g_osdEditHwnd) { bcLogStream("osd-edit: Environment fehlt " + std::to_string(res)); return res; }
-                env->CreateCoreWebView2Controller(g_osdEditHwnd,
+                if (FAILED(res) || !env || !g_osdEditHwnd) { bcLogStream("osd-edit: Environment fehlt " + std::to_string(res)); if (g_osdEditHwnd) PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0); return res; }
+                HRESULT hrC = env->CreateCoreWebView2Controller(g_osdEditHwnd,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                         [](HRESULT r2, ICoreWebView2Controller* ctrl) -> HRESULT {
-                            if (FAILED(r2) || !ctrl || !g_osdEditHwnd) { bcLogStream("osd-edit: Controller-Init " + std::to_string(r2)); return r2; }
+                            if (FAILED(r2) || !ctrl || !g_osdEditHwnd) { bcLogStream("osd-edit: Controller-Init " + std::to_string(r2)); if (g_osdEditHwnd) PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0); return r2; }
                             g_osdEditCtrl = ctrl; g_osdEditCtrl->get_CoreWebView2(&g_osdEditWv);
-                            if (!g_osdEditWv) return E_NOINTERFACE;
+                            if (!g_osdEditWv) { bcLogStream("osd-edit: get_CoreWebView2 leer"); PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0); return E_NOINTERFACE; }
                             RECT rc; GetClientRect(g_osdEditHwnd, &rc); g_osdEditCtrl->put_Bounds(rc);
                             { json s = loadSettings();
                               double z = (std::max)(0.4, (std::min)(3.0, s.value("osdScale", 1.0)));
@@ -4996,13 +5316,16 @@ static void createOsdEditWindow() {
                             g_osdEditWv->Navigate(L"https://app.k-toolz/osd.html?editbg=1");
                             return S_OK;
                         }).Get());
+                if (FAILED(hrC)) { bcLogStream("osd-edit: CreateCoreWebView2Controller " + std::to_string(hrC)); PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0); }
                 return S_OK;
             }).Get());
+    if (FAILED(hrEnv)) { bcLogStream("osd-edit: CreateCoreWebView2EnvironmentWithOptions " + std::to_string(hrEnv)); PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0); }
 }
 static void destroyOsdEditWindow() {
     if (g_osdEditCtrl) g_osdEditCtrl->Close();
     g_osdEditWv = nullptr; g_osdEditCtrl = nullptr;
-    if (g_osdEditHwnd) { DestroyWindow(g_osdEditHwnd); g_osdEditHwnd = nullptr; }
+    // Global ZUERST loeschen: WM_DESTROY erkennt daran den regulaeren Abbau.
+    if (g_osdEditHwnd) { HWND e = g_osdEditHwnd; g_osdEditHwnd = nullptr; DestroyWindow(e); }
     DeleteFileW((dataDir() + L"\\osd-edit-bg.bmp").c_str());   // Schnappschuss nicht liegen lassen
 }
 
@@ -5220,8 +5543,12 @@ static void showOsd() {
     brokersEnsure();
 }
 static void hideOsd() {
-    KillTimer(g_hwnd, TIMER_OSDDATA); KillTimer(g_hwnd, TIMER_OSDFPS);
-    shmWriteApp(g_fpsShm, 0); shmWriteApp(g_senseShm, 0);
+    // Datenquellen nur stoppen, wenn weder Reiter-Vorschau noch Live-Editor sie brauchen (gleiche Regel
+    // wie osdPreviewData). Vorher fror die Reiter-Vorschau ein, sobald das OSD ausgeschaltet wurde.
+    if (!g_osdPrevData && !g_osdEdit) {
+        KillTimer(g_hwnd, TIMER_OSDDATA); KillTimer(g_hwnd, TIMER_OSDFPS);
+        shmWriteApp(g_fpsShm, 0); shmWriteApp(g_senseShm, 0);
+    }
     if (g_osdHwnd && IsWindowVisible(g_osdHwnd)) {
         osdFadeVisual(false);                            // schnell ausblenden (DComp, 0.11s)
         SetTimer(g_hwnd, TIMER_OSDHIDE, 130, nullptr);   // Fenster kurz NACH dem schnellen Fade verstecken
@@ -5265,8 +5592,9 @@ static void opOverlayKurzZeigen() {
 static void setOsdEditMode(bool on) {
     if (on) {
         if (g_osdEditHwnd) return;   // laeuft bereits
-        json s = loadSettings();
-        if (!s.value("osdEnabled", false)) { s["osdEnabled"] = true; writeFile(settingsPath(), s.dump(2)); sendToUi("osd-config", nullptr); }
+        { std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
+          json s = loadSettings();
+          if (!s.value("osdEnabled", false)) { s["osdEnabled"] = true; writeFile(settingsPath(), s.dump(2)); sendToUi("osd-config", nullptr); } }
         g_osdEdit = true;
         // Anzeige-Overlay SOFORT verstecken (VOR dem Desktop-Schnappschuss - sonst ist das
         // Overlay selbst im Hintergrundbild), Datenquellen weiterlaufen lassen.
@@ -5289,6 +5617,7 @@ static void toggleOsdSetting() {   // wie Electrons toggleOverlay (Hotkey/Gamepa
     // Sicht-Pfad (showOsd/hideOsd) jetzt nur noch die BILLIGE Arbeit macht (Fenster zeigen/verstecken
     // + DComp-Fade); die teure Einrichtung (ensureOsdSetup mit PowerShell-Checks) laeuft im
     // Hintergrund und nur einmal. Keine Buendelung mehr noetig -> reagiert unmittelbar auf die Eingabe.
+    std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
     json s = loadSettings(); bool newOn = !s.value("osdEnabled", false); s["osdEnabled"] = newOn;
     writeFile(settingsPath(), s.dump(2));
     sendToUi("osd-config", nullptr);   // UI-Checkbox darf sofort nachziehen (liest Settings neu)
@@ -5327,6 +5656,7 @@ static void doStreamHotkey(HWND fg) {
         if (wasActive) { g_bcCopyPending.clear(); stopBroadcast(); }
         else {
             if (fg && IsWindow(fg)) {
+                std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
                 json s2 = loadSettings(); s2["streamSource"] = "window:" + std::to_string((long long)(intptr_t)fg);
                 writeFile(settingsPath(), s2.dump(2));
                 sendToUi("stream-source-changed", json::object());   // UI zieht die Quellen-Anzeige nach
@@ -5408,6 +5738,7 @@ static void componentUpdateOnce() {
     bool restartRequired = false;
     std::string applied = luupd::runOnce(d, exeDir(), effectiveVersion(), &restartRequired);
     if (!applied.empty()) {
+        std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
         json s = loadSettings(); s["componentsVersion"] = applied;
         writeFile(settingsPath(), s.dump(2));
         // Wurde die Shell selbst getauscht, laeuft dieser Prozess noch die alte Version.
@@ -5439,6 +5770,7 @@ static void setupAutoUpdate() {
         // Komponenten-Update stimmen EXE-Version und componentsVersion ueberein (die Shell wird
         // bei jedem Release mit neuer Versionsressource gebaut) - Ungleichheit = veralteter Rest.
         {
+            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings();
             std::string cv = s.value("componentsVersion", "");
             if (!cv.empty() && cmpVer(shellVersion(), cv) != 0) {
@@ -5531,7 +5863,22 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "get-app-settings") return loadSettings();
     if (channel == "set-app-settings") {                      // Merge wie Object.assign in main.js
         if (args.size() >= 1 && args[0].is_object()) {
-            json s = loadSettings(); s.update(args[0]);
+            json upd = args[0];   // veraenderbare Kopie (osdProfilBasis wird entfernt, ggf. veraltete Profilschluessel)
+            // Profil-Basis: Der PlainOSD-Reiter schickt mit, fuer welches Profil seine osd*-Werte gelten.
+            // Hat die Automatik inzwischen ein anderes Profil aktiviert, sind diese Werte veraltet - sie
+            // wuerden sonst ueber opSync ins NEUE Profil gespiegelt. Dann nur die Profilschluessel verwerfen.
+            if (upd.contains("osdProfilBasis")) {
+                json basis = upd["osdProfilBasis"]; upd.erase("osdProfilBasis");
+                std::string aktiv = osdprof::str(opLaden(), "aktiv");
+                if (basis.is_string() && !aktiv.empty() && basis.get<std::string>() != aktiv) {
+                    std::vector<std::string> weg;
+                    for (auto& [k, v] : upd.items()) if (osdprof::istProfilSchluessel(k)) weg.push_back(k);
+                    for (auto& k : weg) upd.erase(k);
+                    if (!weg.empty()) bcLogStream("osdprof: " + std::to_string(weg.size()) + " veraltete Reiter-Werte (Profil " + basis.get<std::string>() + ", aktiv " + aktiv + ") verworfen");
+                }
+            }
+            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
+            json s = loadSettings(); s.update(upd);
             writeFile(settingsPath(), s.dump(2));
             // Stream-Einstellung geaendert, waehrend gestreamt wird: Encoder-Parameter live
             // nachziehen (bcApplyCfg = nahtlose Bitrate/Quelle; Vollneustart nur fps/scaleH).
@@ -5540,28 +5887,28 @@ static json handleChannel(const std::string& channel, const json& args) {
                 "streamTurnUrl", "streamTurnUser", "streamTurnPass", "streamTurnForce", "streamForceIPv6",
                 "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman" };
             bool touch = false;
-            for (auto& [k, v] : args[0].items()) if (k.rfind("stream", 0) == 0 && !noRestart.count(k)) touch = true;
-            if (args[0].value("streamAdaptive", true) == false && g_adaptLevel > 0 && g_bcState.value("active", false)) {
+            for (auto& [k, v] : upd.items()) if (k.rfind("stream", 0) == 0 && !noRestart.count(k)) touch = true;
+            if (upd.value("streamAdaptive", true) == false && g_adaptLevel > 0 && g_bcState.value("active", false)) {
                 g_adaptLevel = 0; g_adaptUpAt = 0; g_adaptUpHold = 0; touch = true;   // zurueck zur vollen Bitrate
             }
             if (touch && g_bcState.value("active", false)) SetTimer(g_hwnd, TIMER_BCAPPLY, 500, nullptr);   // debounced
             // Systemseitige Einstellungen sofort anwenden (wie der Electron-Handler)
-            if (args[0].contains("autostart") || args[0].contains("startMinimized")) applyAutostart();
-            if (args[0].contains("minimizeToTray")) { if (args[0].value("minimizeToTray", false)) createTray(); else destroyTray(); }
-            if (args[0].contains("activeModules")) {   // Name/Icon folgen der Modulwahl; abgeschaltete Module sofort stilllegen
+            if (upd.contains("autostart") || upd.contains("startMinimized")) applyAutostart();
+            if (upd.contains("minimizeToTray")) { if (upd.value("minimizeToTray", false)) createTray(); else destroyTray(); }
+            if (upd.contains("activeModules")) {   // Name/Icon folgen der Modulwahl; abgeschaltete Module sofort stilllegen
                 applyIdentity(); syncOsdVisibility();
                 if (!moduleActive(s, "stutter")) analyzeStop();
                 if (!moduleActive(s, "wheel")) { g_bridgeAutoGame.clear(); lubridge::stop("modul-aus"); }
                 sendToUi("app-identity", appIdentityJson());
             }
             // OSD-Einstellung dabei? Overlay-Sichtbarkeit + Konfiguration live nachziehen (wie Electron)
-            for (auto& [k, v] : args[0].items()) if (k.rfind("osd", 0) == 0) { syncOsdVisibility(); applyOsdConfig(); break; }
+            for (auto& [k, v] : upd.items()) if (k.rfind("osd", 0) == 0) { syncOsdVisibility(); applyOsdConfig(); break; }
             // Darstellung geaendert -> ins aktive PlainOSD-Profil zurueckspiegeln
-            for (auto& [k, v] : args[0].items()) if (osdprof::istProfilSchluessel(k)) { opSync(); break; }
+            for (auto& [k, v] : upd.items()) if (osdprof::istProfilSchluessel(k)) { opSync(); break; }
             // Netzwerk-Statistik frisch eingeschaltet: Messdienst ggf. einmalig einrichten
-            if (args[0].value("netStats", false)) netEnsureTask();
+            if (upd.value("netStats", false)) netEnsureTask();
             // Analyse-Einstellungen live nachziehen: Regler wirken sofort (auch in der Vorschau)
-            for (auto& [k, v] : args[0].items()) if (k.rfind("analyze", 0) == 0) {
+            for (auto& [k, v] : upd.items()) if (k.rfind("analyze", 0) == 0) {
                 g_anSense = loadSettings().value("analyzeSense", 1);
                 applyAnalyzeOsdConfig();
                 break;
@@ -5639,7 +5986,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         std::string acc = args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "";
         std::string which = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
         std::string key = which == "osd" ? "osdHotkey" : which == "osdEdit" ? "osdEditHotkey" : which == "osdAb" ? "osdAbHotkey" : which == "osdProf" ? "osdProfHotkey" : which == "stream" ? "streamHotkey" : which == "analyze" ? "analyzeHotkey" : "toggleHotkey";
-        json s = loadSettings(); s[key] = acc; writeFile(settingsPath(), s.dump(2));
+        settingsAendern([&](json& s) { s[key] = acc; });
         return { {"ok", registerHotkeys()} };
     }
     if (channel == "save-games" && args.size() >= 1 && args[0].is_string()) {   // UI liefert fertigen JSON-String
@@ -5712,6 +6059,7 @@ static json handleChannel(const std::string& channel, const json& args) {
           if (mode == "allow") { if (it != g_knocks.end()) it->second.status = "granted"; }
           else if (mode == "deny") { if (it != g_knocks.end()) { it->second.status = "denied"; it->second.deniedAt = GetTickCount64(); } }
           else if (mode == "always" || mode == "ban") {
+              std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
               json s = loadSettings();
               if (mode == "always") { s["streamRegulars"][vid] = { {"name", nm}, {"since", (long long)time(nullptr) * 1000} }; if (s.contains("streamBanned")) s["streamBanned"].erase(vid); if (it != g_knocks.end()) it->second.status = "granted"; }
               else { s["streamBanned"][vid] = { {"name", nm}, {"since", (long long)time(nullptr) * 1000} }; if (s.contains("streamRegulars")) s["streamRegulars"].erase(vid); if (it != g_knocks.end()) { it->second.status = "denied"; it->second.deniedAt = GetTickCount64(); } }
@@ -5729,6 +6077,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         return { {"regulars", toArr(s.value("streamRegulars", json::object()))}, {"banned", toArr(s.value("streamBanned", json::object()))} };
     }
     if (channel == "doorman-remove" && args.size() >= 2 && args[0].is_string() && args[1].is_string()) {
+        std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
         json s = loadSettings();
         std::string kind = args[0].get<std::string>(), vid = args[1].get<std::string>();
         if (kind == "regular" && s.contains("streamRegulars")) s["streamRegulars"].erase(vid);
@@ -5751,6 +6100,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     }
     if (channel == "set-hdr-tonemap") {
         if (args.size() >= 1 && args[0].is_object()) {
+            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings(); json u;
             if (args[0].contains("mode")) u["streamHdrMode"] = (std::max)(0, (std::min)(3, args[0].value("mode", 0)));
             if (args[0].contains("exposure")) u["streamHdrExposure"] = (std::max)(0.05, (std::min)(3.0, args[0].value("exposure", 0.3937)));
@@ -5778,7 +6128,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         json self = groupSelfEntry();
         json r = groupRelay("update", { {"code", c.value("code", "")} }, &self);
         if (r.is_object() && r.value("ok", false)) g_group["members"] = r.value("members", json::array());
-        json s = loadSettings(); s["groupLastCode"] = c.value("code", ""); writeFile(settingsPath(), s.dump(2));
+        settingsAendern([&](json& s) { s["groupLastCode"] = c.value("code", ""); });
         SetTimer(g_hwnd, TIMER_GROUP, 8000, nullptr);
         lulan::beaconStart(g_group.value("code", ""), groupDisplayName(), groupMemberId());   // eigene Gruppe im LAN bewerben
         groupPushState();
@@ -6105,6 +6455,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     }
     if (channel == "osd-edit-done") { setOsdEditMode(false); return true; }
     if (channel.rfind("osd-edit-", 0) == 0 && args.size() >= 1) {
+        std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
         json s = loadSettings();
         if (channel == "osd-edit-corner" && args[0].is_string()) s["osdCorner"] = args[0];
         else if (channel == "osd-edit-opacity" && args[0].is_number()) s["osdOpacity"] = args[0];
@@ -6157,7 +6508,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         return true;
     }
     if (channel == "setup-osd") {   // Einstellungen -> Overlay -> "OSD einrichten": Dialog+UAC sofort anbieten
-        json s = loadSettings(); s["osdSetupDeclined"] = false; writeFile(settingsPath(), s.dump(2));
+        json s = settingsAendern([&](json& x) { x["osdSetupDeclined"] = false; });
         ensureOsdSetup();   // zeigt nur, was wirklich fehlt (FPS-Task/PawnIO/Sensor-Task)
         return s;
     }
@@ -6177,7 +6528,7 @@ static json handleChannel(const std::string& channel, const json& args) {
             : declined ? "nicht eingerichtet (nur Last/RAM/Takt)"
             : "Einrichtung folgt beim OSD-Start (bis dahin Last/RAM/Takt)";
         std::string src = s.value("osdFpsSource", std::string("auto"));
-        bool useRtss = (src == "rtss") ? true : (src == "presentmon") ? false : lurtss::available();
+        bool useRtss = (src == "rtss") ? true : (src == "presentmon") ? false : lurtss::readFps().ok;   // wie readFps: "auto" nur bei echten RTSS-Daten
         std::string fps = useRtss ? "RTSS/Afterburner"
             : schtaskPresentUi(L"K-Toolz-FPS") ? "K-Toolz FPS-Dienst (ETW)"
             : declined ? "nicht eingerichtet"
@@ -6193,7 +6544,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     }
     if (channel == "input-bridge-start") {   // slow channel: kann Setup-Dialog + Download anstossen
         if (!lubridge::busInstalled()) {
-            json s = loadSettings(); s["inputBridgeSetupDeclined"] = false; writeFile(settingsPath(), s.dump(2));
+            settingsAendern([&](json& s) { s["inputBridgeSetupDeclined"] = false; });
             // Profil merken + Merker setzen: nach dem Setup startet ensureVigemSetup die Bruecke
             // automatisch, damit der EINE "Aktivieren"-Klick reicht (kein zweiter noetig).
             g_bridgePendingProfile = args.size() >= 1 && args[0].is_object() ? args[0] : json::object();
@@ -6279,7 +6630,10 @@ static bool isSlowChannel(const std::string& c) {
            c == "group-start" || c == "group-join" || c == "group-leave" || c == "group-status" ||
            c == "test-connectivity" ||   // STUN+UPnP-Proben ~10s   // Vermittlungs-Netz
            c == "analyze-share" || c == "analyze-unshare" ||   // HTTP zum Berichts-Endpunkt
-           c == "input-bridge-start" || c == "input-bridge-list-devices";   // ViGEm-Connect / HID-Handles
+           c == "input-bridge-start" || c == "input-bridge-list-devices" ||   // ViGEm-Connect / HID-Handles
+           // PlainOSD-Profile: Fensterliste (enumSources wie list-sources) bzw. Verknuepfungen aufloesen
+           // (ShellLink je Bibliothekseintrag) - blockierte sonst den UI-Thread.
+           c == "osd-profile-windows" || c == "osd-profile-library" || c == "osd-profile-exe-of";
 }
 static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
     json msg = json::parse(narrow(raw), nullptr, false);
@@ -6307,7 +6661,7 @@ static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
             json result = nullptr;
             try { result = handleChannel(channel, args); } catch (...) {}
             json resp = { {"id", id}, {"result", result} };
-            PostMessageW(replyWnd, replyMsg, 0, (LPARAM)new std::wstring(widen(resp.dump())));
+            postWStr(replyWnd, replyMsg, resp.dump());
             CoUninitialize();
         }).detach();
         return;
@@ -6316,7 +6670,7 @@ static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
     try { result = handleChannel(channel, args); } catch (...) {}
     if (id > 0) {
         json resp = { {"id", id}, {"result", result} };
-        PostMessageW(replyWnd, replyMsg, 0, (LPARAM)new std::wstring(widen(resp.dump())));
+        postWStr(replyWnd, replyMsg, resp.dump());   // Fenster evtl. schon zu (Editor schliesst sich per invoke)
     }
 }
 
@@ -6386,6 +6740,18 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     switch (m) {
+    case WM_SHELL_OSDEDITBG: createOsdEditWindowJetzt(); return 0;
+    case WM_SHELL_OSDEDITGONE:
+        if (g_osdEdit) { bcLogStream("osd-edit: Fenster von aussen zerstoert -> Editor-Zustand beendet"); setOsdEditMode(false); }
+        return 0;
+    case WM_DISPLAYCHANGE:
+        // Aufloesung/Hauptmonitor gewechselt: OSD-Fenster neu an der Ecke des (neuen) Hauptmonitors
+        // ausrichten. Vorher blieb es an der alten Position/Groesse stehen, bis sich das Panel aenderte.
+        if (g_osdEdit && g_osdEditHwnd) {
+            RECT mon = osdMonitorRect();
+            SetWindowPos(g_osdEditHwnd, HWND_TOPMOST, mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top - 1, SWP_NOACTIVATE);
+        } else applyOsdWindowGeometry();
+        return DefWindowProcW(h, m, w, l);
     case WM_SHELL_LAUNCHWAKE:
         // Spielprozess ist beendet (Exit-Wait): sofort pruefen statt aufs Polling-Raster
         // zu warten - HDR/Session-Ende folgen dadurch in ~1-3s statt ~6-12s.
@@ -6525,6 +6891,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (w == TIMER_FIRSTSETUP) {   // StutterHunter-Erstinstallation: Mess-Dienst jetzt einrichten (Dialog + eine UAC-Abfrage)
             KillTimer(h, TIMER_FIRSTSETUP);
+            std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings();
             if (s.value("analyzeSetupPending", false)) { s.erase("analyzeSetupPending"); writeFile(settingsPath(), s.dump(2)); if (moduleActive(s, "stutter")) ensureAnalyzeSetup(); }
             return 0;
@@ -6563,9 +6930,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_HOTKEY_CMD:   // vom Hotkey-Poll-Thread gepostet -> die (teure) Aktion laeuft hier auf dem UI-Thread
         switch (w) {
             case HKC_MAIN:    toggleMainWindow(); break;
-            case HKC_OSD:     toggleOsdSetting(); break;
-            case HKC_OSDEDIT: setOsdEditMode(!g_osdEdit); break;
-            case HKC_AB:      lurtss::toggleAbOsd(); break;
+            // OSD-Hotkeys nur mit aktivem PlainOSD-Modul (wie HKC_PROF) - sonst oeffnete z. B. ein reiner
+            // StreamToFriend-Nutzer per Alt+Shift+O den Editor samt Einrichtungsdialog mit UAC-Abfrage.
+            // Ein offener Editor laesst sich immer schliessen.
+            case HKC_OSD:     if (moduleActive(loadSettings(), "osd")) toggleOsdSetting(); break;
+            case HKC_OSDEDIT: if (g_osdEdit || moduleActive(loadSettings(), "osd")) setOsdEditMode(!g_osdEdit); break;
+            case HKC_AB:      if (moduleActive(loadSettings(), "osd")) lurtss::toggleAbOsd(); break;
             case HKC_STREAM:  doStreamHotkey((HWND)l); break;
             case HKC_PROF:    if (moduleActive(loadSettings(), "osd")) opNaechstes(1, true); break;   // Modul aus = wirkungslos
             case HKC_ANALYZE: if (moduleActive(loadSettings(), "stutter")) analyzeToggle(); break;   // Modul aus = Hotkey wirkungslos
@@ -6600,9 +6970,9 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_HOTKEY:
         if (w == HK_TOGGLE) { toggleMainWindow(); return 0; }
-        if (w == HK_OSD) { toggleOsdSetting(); return 0; }
-        if (w == HK_OSDEDIT) { setOsdEditMode(!g_osdEdit); return 0; }
-        if (w == HK_OSDAB) { lurtss::toggleAbOsd(); return 0; }   // Alt+B: Afterburner-OSD (RTSS) toggeln
+        if (w == HK_OSD) { if (moduleActive(loadSettings(), "osd")) toggleOsdSetting(); return 0; }   // nur mit PlainOSD-Modul (s. WM_HOTKEY_CMD)
+        if (w == HK_OSDEDIT) { if (g_osdEdit || moduleActive(loadSettings(), "osd")) setOsdEditMode(!g_osdEdit); return 0; }
+        if (w == HK_OSDAB) { if (moduleActive(loadSettings(), "osd")) lurtss::toggleAbOsd(); return 0; }   // Alt+B: Afterburner-OSD (RTSS) toggeln
         if (w == HK_STREAM) {   // Stream-Hotkey: an/aus (im Worker, blockiert den Hotkey nicht)
             std::thread([]() { if (g_bcState.value("active", false)) stopBroadcast(); else startBroadcast(); }).detach();
             return 0;

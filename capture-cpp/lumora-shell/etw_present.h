@@ -36,6 +36,8 @@ public:
     // Gemeinsame QPC-Basis mit anderen Quellen (0 = eigenes t0 beim ersten Event)
     void setT0(int64_t t0) { t0_ = t0; }
     int64_t t0() const { return t0_; }
+    // Fehlercode von EnableTraceEx2 (0 = beide Provider aktiv; sonst der erste Fehler)
+    ULONG enableError() const { return enableErr_; }
 
     bool start(Callback cb) {
         cb_ = std::move(cb);
@@ -55,11 +57,15 @@ public:
         p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
         if (StartTraceW(&session_, name_.c_str(), p) != ERROR_SUCCESS) return false;
 
-        // Beide Present-Provider aktivieren (alle Keywords; gefiltert wird im Callback per Event-ID)
-        EnableTraceEx2(session_, &GUID_DXGI, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                       TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
-        EnableTraceEx2(session_, &GUID_D3D9, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                       TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
+        // Beide Present-Provider aktivieren (alle Keywords; gefiltert wird im Callback per Event-ID).
+        // Rueckgabe pruefen: scheitern BEIDE, kaeme nie ein Event - dann ehrlich false statt einer
+        // stummen Session (der Aufrufer meldet das als "kein FPS-Broker").
+        ULONG e1 = EnableTraceEx2(session_, &GUID_DXGI, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                  TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
+        ULONG e2 = EnableTraceEx2(session_, &GUID_D3D9, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                  TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
+        enableErr_ = e1 != ERROR_SUCCESS ? e1 : e2;
+        if (e1 != ERROR_SUCCESS && e2 != ERROR_SUCCESS) { stop(); return false; }
 
         EVENT_TRACE_LOGFILEW lf{};
         lf.LoggerName = (LPWSTR)name_.c_str();
@@ -117,6 +123,7 @@ private:
     std::vector<char> propsBuf_;
     std::thread thread_;
     int64_t qpf_ = 1, t0_ = 0;
+    ULONG enableErr_ = 0;
 };
 
 // PID -> Exe-Name (lowercase, ohne Pfad) mit kleinem Cache - fuer den pmIgnore-Filter.

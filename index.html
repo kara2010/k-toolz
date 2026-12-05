@@ -565,10 +565,10 @@
               </div>
               <div class="osd-limits">
                 <div class="osd-limit osd-limit-head"><span></span><b>Warnung</b><b>Alarm</b><i></i></div>
-                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimGpuTempOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> GPU-Temperatur</label></span><input type="number" id="setOsdLimGpuTempWarn" min="30" max="120" value="75" onchange="onOsdSettingChange()"><input type="number" id="setOsdLimGpuTemp" min="30" max="120" value="85" onchange="onOsdSettingChange()"><i>°C</i></div>
-                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimCpuTempOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> CPU-Temperatur</label></span><input type="number" id="setOsdLimCpuTempWarn" min="30" max="120" value="80" onchange="onOsdSettingChange()"><input type="number" id="setOsdLimCpuTemp" min="30" max="120" value="90" onchange="onOsdSettingChange()"><i>°C</i></div>
-                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimLoadOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> Auslastung</label></span><input type="number" id="setOsdLimLoadWarn" min="10" max="100" value="85" onchange="onOsdSettingChange()"><input type="number" id="setOsdLimLoad" min="10" max="100" value="95" onchange="onOsdSettingChange()"><i>%</i></div>
-                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimFpsOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> FPS unter</label></span><input type="number" id="setOsdLimFps" min="5" max="500" value="60" onchange="onOsdSettingChange()"><input type="number" id="setOsdLimFpsCrit" min="1" max="500" value="30" onchange="onOsdSettingChange()"><i>FPS</i></div>
+                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimGpuTempOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> GPU-Temperatur</label></span><input type="number" id="setOsdLimGpuTempWarn" min="30" max="120" value="75" onchange="onOsdLimInput(this)"><input type="number" id="setOsdLimGpuTemp" min="30" max="120" value="85" onchange="onOsdLimInput(this)"><i>°C</i></div>
+                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimCpuTempOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> CPU-Temperatur</label></span><input type="number" id="setOsdLimCpuTempWarn" min="30" max="120" value="80" onchange="onOsdLimInput(this)"><input type="number" id="setOsdLimCpuTemp" min="30" max="120" value="90" onchange="onOsdLimInput(this)"><i>°C</i></div>
+                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimLoadOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> Auslastung</label></span><input type="number" id="setOsdLimLoadWarn" min="10" max="100" value="85" onchange="onOsdLimInput(this)"><input type="number" id="setOsdLimLoad" min="10" max="100" value="95" onchange="onOsdLimInput(this)"><i>%</i></div>
+                <div class="osd-limit"><span><label class="osd-lim-on" title="Grenzwert aktiv"><input type="checkbox" id="setOsdLimFpsOn" checked onchange="osdLimRowsSync(); onOsdSettingChange()"> FPS unter</label></span><input type="number" id="setOsdLimFps" min="5" max="500" value="60" onchange="onOsdLimInput(this)"><input type="number" id="setOsdLimFpsCrit" min="1" max="500" value="30" onchange="onOsdLimInput(this)"><i>FPS</i></div>
               </div>
             </div>
 
@@ -2829,6 +2829,8 @@ function applyI18n() {
       hideContextMenu()
       if (document.getElementById('detailNameInput').style.display !== 'none') { cancelRename(); return }
       if (document.getElementById('lumoraModalOverlay').style.display === 'flex') { _lumoraModalCancel(); return }
+      // 'Programm waehlen' (PlainOSD-Profile) liegt ueber den Einstellungen: nur den Dialog schliessen, nicht die Einstellungen
+      if (document.getElementById('osdProfPickOverlay').style.display === 'flex') { osdProfPickClose(); return }
       if (document.getElementById('overlay').style.display === 'flex') hideAddDialog()
       if (document.getElementById('scanOverlay').style.display === 'flex') hideScanDialog()
       if (document.getElementById('aboutOverlay').style.display === 'flex') hideAbout()
@@ -4389,7 +4391,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           // Verzoegert stylen, sonst uebernimmt das Geisterbild schon die Zieh-Optik
           setTimeout(() => el.classList.add('osd-zieht'), 0)
         })
-        el.addEventListener('dragend', () => osdDropFertig())
+        el.addEventListener('dragend', e => osdDropFertig(e))
       })
       box.querySelectorAll('.osd-griff').forEach(griff => {
         const grp = griff.closest('.osd-grp')
@@ -4399,8 +4401,12 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           e.dataTransfer.setDragImage(grp, 24, 16)   // die GANZE Karte als Geisterbild
           setTimeout(() => grp.classList.add('osd-zieht'), 0)
         })
-        griff.addEventListener('dragend', () => osdDropFertig())
+        griff.addEventListener('dragend', e => osdDropFertig(e))
       })
+      // Die Box selbst bleibt ueber alle Neuaufbauten dieselbe -> ihre Lauscher nur EINMAL binden
+      // (sonst kam bei jedem renderOsdFields ein weiteres dragover/drop-Paar dazu)
+      if (box.dataset.dnd) return
+      box.dataset.dnd = '1'
       box.addEventListener('dragover', e => {
         if (!osdDrag) return
         e.preventDefault()
@@ -4423,9 +4429,15 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       })
       box.addEventListener('drop', e => e.preventDefault())
     }
-    function osdDropFertig() {
+    function osdDropFertig(e) {
       if (!osdDrag) return
       osdDrag.el.classList.remove('osd-zieht')
+      // Abgebrochen (Escape, ausserhalb losgelassen): die Live-Umordnung verwerfen, nichts speichern
+      if (e && e.dataTransfer && e.dataTransfer.dropEffect === 'none') {
+        osdDrag = null
+        renderOsdFields(osdFieldsState, osdOrderState)
+        return
+      }
       const box = document.getElementById('osdFieldsUi')
       // Endstand direkt aus dem DOM ablesen - die Ansicht IST das Ergebnis
       osdOrderState = [...box.querySelectorAll('.osd-grp')].map(g => g.dataset.cat)
@@ -4448,6 +4460,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // einem Live-Edit im Spiel (osd-settings-changed) tun muss - sonst hielt er den alten Stand
     // und der naechste Klick (z. B. 'Dicht') schickte das veraltete Design zurueck ans Overlay.
     function fillOsdUi(s) {
+      // Offenen Farbwaehler ZUERST verwerfen (ohne Speichern): schloss er erst nach dem Befuellen, hielt er die
+      // neuen Kachelwerte fuer eigene Aenderungen und erzwang 'Eigene Farben' im gerade geladenen Profil
+      osdPickerDrop()
       document.getElementById('setOsdEnabled').checked = !!s.osdEnabled
       document.getElementById('setOsdTheme').value = s.osdTheme || 'bar'
       // Paket 1: Palette, eigene Farben, Layout-Baukasten, Grenzwerte
@@ -4497,8 +4512,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         setOsdCorner(oc, false) }
       osdFontOptionsFill(s.osdFont || '')   // synchron: Standard + Bordschriften + gespeicherter Wert; installierte Schriften kommen nachtraeglich
       osdMenuInit('setOsdTheme', 'theme'); osdMenuInit('setOsdFont', 'font'); osdMenuSync()   // Menues (idempotent) + Knopftext nachziehen; Palette laeuft ueber Chips
-      osdSwatchInit(); osdPickerClose(false)   // Farbkacheln (idempotent), offenen Farbwaehler schliessen
+      osdSwatchInit()   // Farbkacheln (idempotent); ein offener Farbwaehler wurde oben schon verworfen
       osdLastCfg = buildOsdCfg()   // Bezugsstand fuer das Differenz-Senden
+      osdWerteBasis = osdProfiles ? osdProfiles.aktiv : null   // Profil, zu dem die geladenen Werte gehoeren
       osdPrevInit(); osdPrevSend()   // Vorschau-Overlay (iframe) laden bzw. auf den geladenen Stand bringen
     }
     // Echte Messwerte der Shell (Sensoren 5 Hz, FPS 30 Hz) -> Vorschau-Overlay; die Shell liefert sie nur bei gemeldetem Reiter
@@ -4508,7 +4524,14 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     document.addEventListener('visibilitychange', () => { if (settingsTab !== 'overlay') return; if (document.visibilityState === 'hidden') osdPrevData(false); else osdPrevData(true) })   // Fenster im Infobereich: keine Daten anfordern
     ipcRenderer.on('osd-settings-changed', async () => {   // Shell: Live-Edit hat Settings geschrieben
       if (settingsTab !== 'overlay') return
-      try { fillOsdUi(await ipcRenderer.invoke('get-app-settings')) } catch (e) {}
+      // Hat der Reiter WAEHREND der Abfrage selbst etwas gesendet (z. B. Profilklick, gleich danach Ecke),
+      // ist die Antwort aelter als die eigene Aenderung -> neu abfragen statt den alten Stand anzuzeigen
+      try {
+        for (let n = 0; n < 3; n++) {
+          const gen = osdSendGen, s = await ipcRenderer.invoke('get-app-settings')
+          if (gen === osdSendGen || n === 2) { fillOsdUi(s); break }
+        }
+      } catch (e) {}
     })
     // ---- PlainOSD-Profile ------------------------------------------------------------
     // Die Shell haelt die Profile (osd-profiles.json); die osd*-Einstellungen bleiben die
@@ -4676,13 +4699,42 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // --- OSD-Layout (live): jede Änderung wirkt sofort aufs Overlay ------------
     let osdCorner = 'tl', osdForm = 'rund'
     function limZahl(id, min, max, std) { const el = document.getElementById(id); let n = parseInt(el.value, 10); if (!Number.isFinite(n)) n = std; n = Math.max(min, Math.min(max, n)); el.value = n; return n }
+    // Warn-/Alarmschwelle als Paar halten, wie osd.html (limitStufe) sie erwartet: Temperatur/Last Warnung < Alarm,
+    // FPS Alarm < Warnung (niedriger ist schlechter). Sonst ersetzte das Overlay die Warnung stillschweigend durch
+    // Alarm-10 bzw. den Alarm durch die halbe Warnung. Das bearbeitete Feld gewinnt, das andere weicht aus.
+    const OSD_LIM_PAARE = {   // id -> [Feld mit dem niedrigeren Wert, Feld mit dem hoeheren Wert, min, max]
+      setOsdLimGpuTempWarn: ['setOsdLimGpuTempWarn', 'setOsdLimGpuTemp', 30, 120], setOsdLimGpuTemp: ['setOsdLimGpuTempWarn', 'setOsdLimGpuTemp', 30, 120],
+      setOsdLimCpuTempWarn: ['setOsdLimCpuTempWarn', 'setOsdLimCpuTemp', 30, 120], setOsdLimCpuTemp: ['setOsdLimCpuTempWarn', 'setOsdLimCpuTemp', 30, 120],
+      setOsdLimLoadWarn: ['setOsdLimLoadWarn', 'setOsdLimLoad', 10, 100], setOsdLimLoad: ['setOsdLimLoadWarn', 'setOsdLimLoad', 10, 100],
+      setOsdLimFpsCrit: ['setOsdLimFpsCrit', 'setOsdLimFps', 1, 500], setOsdLimFps: ['setOsdLimFpsCrit', 'setOsdLimFps', 5, 500],
+    }
+    function onOsdLimInput(el) {
+      const p = OSD_LIM_PAARE[el.id]
+      if (p) {
+        const lo = document.getElementById(p[0]), hi = document.getElementById(p[1])
+        const loMin = parseInt(lo.min, 10), hiMax = parseInt(hi.max, 10)
+        let a = parseInt(lo.value, 10), b = parseInt(hi.value, 10)
+        if (Number.isFinite(a) && Number.isFinite(b) && a >= b) {
+          if (el === lo) { a = Math.min(a, hiMax - 1); b = a + 1 }   // unteres Feld bearbeitet -> oberes drueber schieben
+          else { b = Math.max(b, loMin + 1); a = b - 1 }             // oberes Feld bearbeitet -> unteres drunter schieben
+          lo.value = a; hi.value = b
+        }
+      }
+      onOsdSettingChange()
+    }
     function osdColorsRowShow() { osdSwatchSyncAll() }   // Kacheln zeigen immer die wirksamen Farben (Palette oder eigene); frueher: Zeile nur bei 'eigen'
     function onOsdPaletteChange() { osdPalChipsSync(); osdColorsRowShow(); onOsdSettingChange() }
     function onOsdColorInput() { document.getElementById('setOsdPalette').value = 'eigen'; osdPalChipsSync(); osdSwatchSyncAll(); onOsdSettingChange() }   // Farbe anfassen = eigene Palette
     // Standardwerte je Kachel (= Standardpalette in osd.html); Hauptwerte/Beschriftungen/Einheiten sind 'Auto'-Rollen: ohne eigenen Wert gilt der Design-Standard
     const OSD_COL_STD = { setOsdColGpu: '#74e857', setOsdColCpu: '#ff8a1e', setOsdColFps: '#4bd6ff', setOsdColNet: '#c79bff', setOsdColVal: '#ffe100', setOsdColMain: '#ffffff', setOsdColLbl: '#9aa0aa', setOsdColUnit: '#c8c8c8', setOsdColAcc: '#74e857' }
     const OSD_COL_AUTO = ['setOsdColMain', 'setOsdColLbl', 'setOsdColUnit', 'setOsdColAcc']   // Rahmen = Akzent (Neon-Rahmen, HUD-Ecken, Leuchtrahmen, Terminal-Rahmen)
-    function osdColorReset(id) { const inp = document.getElementById(id); inp.value = OSD_COL_STD[id]; if (OSD_COL_AUTO.includes(id)) inp.dataset.auto = '1'; onOsdColorInput() }   // zurueck auf Werkseinstellung bzw. Automatisch
+    // Feste Palette -> deren wirksame Farben in die Kacheln uebernehmen (Ausgangspunkt fuer 'Eigene Farben'); bei 'eigen' nichts
+    function osdPalInKacheln() {
+      const pal = document.getElementById('setOsdPalette').value
+      if (pal !== 'eigen' && OSD_PALETTES[pal]) for (const [iid, k] of Object.entries(OSD_COL_KEY)) { const x = document.getElementById(iid); if (OSD_PALETTES[pal][k]) { x.value = OSD_PALETTES[pal][k]; if (OSD_COL_AUTO.includes(iid)) x.dataset.auto = '0' } else if (OSD_COL_AUTO.includes(iid)) { x.dataset.auto = '1'; x.value = OSD_COL_STD[iid] } }
+    }
+    // Vor dem Ruecksetzen die sichtbaren Palettenfarben uebernehmen - sonst sprangen beim Wechsel auf 'eigen' alle anderen Kacheln
+    function osdColorReset(id) { osdPalInKacheln(); const inp = document.getElementById(id); inp.value = OSD_COL_STD[id]; if (OSD_COL_AUTO.includes(id)) inp.dataset.auto = '1'; onOsdColorInput() }   // zurueck auf Werkseinstellung bzw. Automatisch
     function setOsdForm(f, apply = true) { osdForm = f; document.querySelectorAll('#osdFormSeg button').forEach(b => b.classList.toggle('active', b.dataset.form === f)); if (apply) onOsdSettingChange() }
     // Welche Layout-Option in welchem Design wirkt - KOPIE von LAY_CAPS in osd.html (dort gemessen), muss identisch bleiben.
     const OSD_LAY_CAPS = {
@@ -4703,8 +4755,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     let osdFontsInstalled = null   // einmal pro Sitzung abgefragt
     function osdFontOptionsFill(cur) {
       const sel = document.getElementById('setOsdFont')
-      const build = (installed) => {
-        const keep = sel.options.length ? sel.value : cur   // beim Nachfuellen die inzwischen gewaehlte Schrift behalten
+      const build = (installed, keep) => {   // keep = danach gewaehlte Schrift
         const seen = new Set(), add = (v, txt) => { if (seen.has(v)) return; seen.add(v); const o = document.createElement('option'); o.value = v; o.textContent = txt || v; sel.appendChild(o) }
         sel.innerHTML = ''; add('', window.tr('Standard (Consolas)'))
         OSD_FONTS_STD.forEach(f => add(f))
@@ -4712,10 +4763,13 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         if (keep && !seen.has(keep)) add(keep)   // gespeicherte Schrift, die hier (noch) nicht gelistet ist
         sel.value = keep
       }
-      build(osdFontsInstalled)
+      // Befuellen aus den Einstellungen (Laden, Profilwechsel, Live-Edit): immer der uebergebene Wert -
+      // frueher gewann ab dem zweiten Aufruf der alte Menuewert
+      build(osdFontsInstalled, cur)
       if (osdFontsInstalled === null) {
         osdFontsInstalled = []   // laeuft genau einmal
-        ipcRenderer.invoke('list-fonts').then(list => { if (Array.isArray(list)) { osdFontsInstalled = list; build(list); osdMenuSync() } }).catch(() => {})
+        // Nachfuellen mit den installierten Schriften: die inzwischen gewaehlte Schrift behalten
+        ipcRenderer.invoke('list-fonts').then(list => { if (Array.isArray(list)) { osdFontsInstalled = list; build(list, sel.value); osdMenuSync() } }).catch(() => {})
       }
     }
     // --- Eigenes Aufklappmenue fuer Design + Palette mit Hover-Vorschau im Overlay ---------------
@@ -4728,6 +4782,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       sel.dataset.menu = '1'
       const wrap = document.createElement('div'); wrap.className = 'osd-menu'; wrap.style.flex = sel.style.flex || ''
       const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'osd-menu-btn'; btn.setAttribute('aria-haspopup', 'listbox')
+      btn._osdSel = sel   // Fokus-Engine (Gamepad): A/Links/Rechts schalten direkt am versteckten <select> weiter, ohne Aufklappen
       const list = document.createElement('div'); list.className = 'osd-menu-list'; list.setAttribute('role', 'listbox')
       wrap.append(btn, list); sel.parentNode.insertBefore(wrap, sel); sel.style.display = 'none'
       let open = false, hovered = null, hl = -1
@@ -4761,12 +4816,15 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       list.addEventListener('mouseover', e => { const it = e.target.closest('.osd-menu-item'); if (it) { setHl(items().indexOf(it), false); preview(it.dataset.v) } })
       list.addEventListener('mouseleave', () => { if (open) preview(null) })
       list.addEventListener('click', e => { const it = e.target.closest('.osd-menu-item'); if (it) choose(it.dataset.v) })
+      // Behandelte Tasten nicht weiterreichen: sonst schloss Escape zusaetzlich die Einstellungen und
+      // Pfeile/Enter liefen zusaetzlich durch die Fokus-Engine (document-keydown)
       wrap.addEventListener('keydown', e => {
-        if (!open) { if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); show(true) } return }
+        if (!open) { if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); show(true) } return }
         if (e.key === 'ArrowDown') { e.preventDefault(); setHl(hl + 1, true) }
         else if (e.key === 'ArrowUp') { e.preventDefault(); setHl(hl - 1, true) }
         else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); const it = items()[hl]; if (it) choose(it.dataset.v) }
         else if (e.key === 'Escape' || e.key === 'Tab') { show(false) }
+        if (e.key !== 'Tab') e.stopPropagation()   // offenes Menue: alle Tasten bleiben hier (auch Links/Rechts)
       })
       document.addEventListener('pointerdown', e => { if (open && !wrap.contains(e.target)) show(false) })
       sel.addEventListener('change', render)
@@ -4841,7 +4899,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       }
       function commit(auto) {   // speichert (Palette -> eigen), dann gespeicherten Stand anwenden; auto = Rolle zurueck auf Design-Standard
         if (OSD_COL_AUTO.includes(osdPick.id)) osdPick.inp.dataset.auto = auto ? '1' : '0'
-        osdPick.saved = osdPick.inp.value; osdPick.savedAuto = osdPick.inp.dataset.auto || ''
+        osdPick.saved = osdPick.inp.value; osdPick.savedAuto = osdPick.inp.dataset.auto || ''; osdPick.committed = true   // ab jetzt ist ein Zwischenstand gespeichert
         onOsdColorInput(); ipcRenderer.invoke('osd-preview-cfg', null)
       }
       el._commitIfDraft = () => { if (osdPick && (osdPick.inp.value !== osdPick.saved || (osdPick.inp.dataset.auto || '') !== osdPick.savedAuto)) commit(false) }
@@ -4862,7 +4920,13 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       chips.addEventListener('click', e => { const c = e.target.closest('.osd-pick-chip'); if (c) { osdPick.hsv = hexToHsv(c.dataset.c); paint(); commit(false) } })
       chips.addEventListener('mouseover', e => { const c = e.target.closest('.osd-pick-chip'); if (!c) return; const keep = osdPick.inp.value; osdPick.inp.value = c.dataset.c; previewNow(); osdPick.inp.value = keep })   // Chip nur zeigen
       chips.addEventListener('mouseleave', () => { if (osdPick) previewNow() })   // zurueck zur aktuellen Auswahl
-      el.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); osdPickerClose(true) } else if (e.key === 'Enter' && e.target !== hex) { e.preventDefault(); osdPickerClose(false) } })
+      // Tasten im Waehler bleiben im Waehler: Escape schloss sonst zusaetzlich die Einstellungen (globaler Escape-Handler),
+      // Pfeile/Enter bewegten bzw. klickten zusaetzlich ueber die Fokus-Engine (document-keydown)
+      el.addEventListener('keydown', e => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); osdPickerClose(true) }
+        else if (e.key === 'Enter') { e.stopPropagation(); if (e.target !== hex) { e.preventDefault(); osdPickerClose(false) } }
+        else if (e.key.startsWith('Arrow')) e.stopPropagation()
+      })
       document.addEventListener('pointerdown', e => { if (osdPick && !el.contains(e.target) && !e.target.closest('.osd-swatch, .osd-color-nm label')) osdPickerClose(false) })
     }
     // id = Kachel; anchor = Rechteck (Viewport) aus der Vorschau, sonst die Kachel; startColor = gerade gerenderte Farbe einer Auto-Rolle
@@ -4873,10 +4937,10 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const inp = document.getElementById(id), el = document.getElementById('osdPicker'), host = document.getElementById('osdColorBody')
       // Schnappschuss aller Kacheln (Escape stellt alles zurueck) - denn der Start aus einer festen Palette uebernimmt deren Farben in die Kacheln
       const snap = {}; for (const iid of Object.keys(OSD_COL_KEY)) { const x = document.getElementById(iid); snap[iid] = { v: x.value, a: x.dataset.auto || '' } }
-      const pal = document.getElementById('setOsdPalette').value
-      if (pal !== 'eigen' && OSD_PALETTES[pal]) for (const [iid, k] of Object.entries(OSD_COL_KEY)) { const x = document.getElementById(iid); if (OSD_PALETTES[pal][k]) x.value = OSD_PALETTES[pal][k]; else if (OSD_COL_AUTO.includes(iid)) { x.dataset.auto = '1'; x.value = OSD_COL_STD[iid] } }
+      const snapPal = document.getElementById('setOsdPalette').value   // Palette gehoert zum Zustand: Escape stellt auch sie zurueck
+      osdPalInKacheln()
       if (/^#[0-9a-fA-F]{6}$/.test(startColor || '') && OSD_COL_AUTO.includes(id) && inp.dataset.auto === '1') inp.value = startColor   // Auto-Rolle: beim Design-Standard beginnen
-      osdPick = { el, inp, id, hsv: hexToHsv(inp.value), orig: inp.value, origAuto: inp.dataset.auto || '', saved: inp.value, savedAuto: inp.dataset.auto || '', snap }
+      osdPick = { el, inp, id, hsv: hexToHsv(inp.value), orig: inp.value, origAuto: inp.dataset.auto || '', saved: inp.value, savedAuto: inp.dataset.auto || '', snap, snapPal }
       const k = OSD_COL_KEY[id], seen = new Set(), list = []   // Schnellwahl: Standard zuerst, dann die Paletten, ohne Dubletten; Rollen ohne Palettenwert: Grundfarben
       for (const p of Object.values(OSD_PALETTES)) { const c = p[k]; if (c && !seen.has(c)) { seen.add(c); list.push(c) } }
       for (const c of OSD_PICK_GENERIC) if (list.length < 10 && !seen.has(c)) { seen.add(c); list.push(c) }
@@ -4907,17 +4971,38 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.querySelectorAll('.osd-swatch').forEach(s => s.classList.toggle('open', s.dataset.for === id))
       el._paint(); el.querySelector('.osd-pick-sv').focus()
     }
+    function osdPickSnapZurueck(p) {   // Kacheln + Palette auf den Schnappschuss vom Oeffnen
+      for (const [iid, x] of Object.entries(p.snap)) { const e = document.getElementById(iid); e.value = x.v; if (OSD_COL_AUTO.includes(iid)) e.dataset.auto = x.a }
+      document.getElementById('setOsdPalette').value = p.snapPal
+      osdPalChipsSync(); osdSwatchSyncAll()
+    }
+    // Waehler nur ausblenden, ohne zu speichern oder zurueckzuschreiben (die Kacheln werden gleich neu befuellt)
+    function osdPickerDrop() {
+      if (!osdPick) return
+      osdPick.el.style.display = 'none'
+      document.querySelectorAll('.osd-swatch.open').forEach(s => s.classList.remove('open'))
+      osdPick = null
+      osdPrevHl('')
+      ipcRenderer.invoke('osd-preview-cfg', null)
+      if (osdPrevOn) osdPreviewSoon(900)
+    }
     function osdPickerClose(revert) {
       if (!osdPick) return
-      const { el, inp, id, orig } = osdPick
+      const { el } = osdPick
       if (revert) {
-        const gespeichert = osdPick.saved !== osdPick.orig || osdPick.savedAuto !== osdPick.origAuto   // schon etwas uebernommen (Loslassen/Chip)? dann Rueckgaengig auch speichern
-        for (const [iid, x] of Object.entries(osdPick.snap)) { const e = document.getElementById(iid); e.value = x.v; if (OSD_COL_AUTO.includes(iid)) e.dataset.auto = x.a }
-        osdSwatchSyncAll()
-        if (gespeichert) { osdPick.saved = orig; onOsdColorInput() } else osdPrevSend()
+        // Escape: exakt den Stand vor dem Oeffnen herstellen - Kacheln UND Palette. War schon etwas uebernommen
+        // (Loslassen/Chip), geht per Differenz-Senden genau dieser alte Stand zurueck (nicht 'Eigene Farben')
+        osdPickSnapZurueck(osdPick)
+        if (osdPick.committed) onOsdSettingChange(); else osdPrevSend()
         ipcRenderer.invoke('osd-preview-cfg', null); osdPreviewSoon(600)
       }
-      else { el._commitIfDraft(); osdSwatchSyncAll(); osdPrevSend() }
+      else {
+        el._commitIfDraft()
+        // Nichts uebernommen: die beim Oeffnen aus der festen Palette in die Kacheln kopierten Farben wieder
+        // entfernen - sonst ueberschrieben sie beim naechsten Senden die gespeicherten eigenen Farben
+        if (!osdPick.committed) osdPickSnapZurueck(osdPick)
+        osdSwatchSyncAll(); osdPrevSend()
+      }
       el.style.display = 'none'
       document.querySelectorAll('.osd-swatch.open').forEach(s => s.classList.remove('open'))
       osdPick = null
@@ -4998,13 +5083,20 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // Sonst ueberschrieb jede Regler-Bewegung den per Alt+O gesetzten Zustand mit dem
     // (veralteten) Checkbox-Stand -> das eingeblendete OSD verschwand beim Schieben.
     let osdLastCfg = null
+    // Profil, fuer das die Reiterwerte geladen wurden. Geht mit jedem set-app-settings als osdProfilBasis mit:
+    // Hat die Profil-Automatik inzwischen umgeschaltet, verwirft die Shell die veralteten osd*-Werte, statt sie
+    // ins neue Profil zu spiegeln.
+    let osdWerteBasis = null
+    let osdSendGen = 0   // zaehlt eigene set-app-settings des Reiters (osd-settings-changed erkennt damit veraltete Antworten)
     function buildOsdCfg() {
       return {
         osdRenderer: 'window',
         osdTheme: document.getElementById('setOsdTheme').value,
         osdFont: document.getElementById('setOsdFont').value,
-        osdFields: osdFieldsState,
-        osdOrder: osdOrderState,
+        // KOPIEN, keine Referenzen: toggleOsdField/osdDropFertig aendern osdFieldsState direkt - mit Referenz
+        // aenderte sich osdLastCfg mit, der Differenzvergleich fand nie etwas und die Auswahl wurde nie gespeichert
+        osdFields: Object.fromEntries(Object.entries(osdFieldsState).map(([k, v]) => [k, Array.isArray(v) ? v.slice() : v])),
+        osdOrder: osdOrderState.slice(),
         osdFpsSource: document.getElementById('setOsdFpsSource').value,
         osdScale: parseFloat(document.getElementById('setOsdScale').value),
         osdOpacity: parseFloat(document.getElementById('setOsdOpacity').value),
@@ -5030,7 +5122,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       for (const k of Object.keys(cfg)) if (!osdLastCfg || JSON.stringify(cfg[k]) !== JSON.stringify(osdLastCfg[k])) send[k] = cfg[k]
       osdLastCfg = cfg
       if (fromEnabledToggle) send.osdEnabled = document.getElementById('setOsdEnabled').checked
-      if (Object.keys(send).length) ipcRenderer.invoke('set-app-settings', send)
+      if (Object.keys(send).length) { if (osdWerteBasis) send.osdProfilBasis = osdWerteBasis; osdSendGen++; ipcRenderer.invoke('set-app-settings', send) }
       osdPrevSend()   // Vorschau-Overlay im Reiter nachziehen
       // JEDE Layout-Aenderung (Design, Werte, FPS-Quelle, Regler, Ecke) zeigt das Overlay
       // kurz - sonst sieht man bei ausgeschaltetem OSD gar nicht, was die Aenderung bewirkt.
@@ -6654,6 +6746,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       ['coverSearchOverlay', () => hideCoverSearch()],
       ['updateOverlay', () => hideUpdateDialog()],
       ['reviewOverlay', () => hideReview()],
+      ['osdProfPickOverlay', () => osdProfPickClose()],   // PlainOSD-Profile: 'Programm waehlen'
     ]
     function navOpenOverlay() {
       for (const [id, hide] of NAV_OVERLAYS) {
@@ -6982,6 +7075,8 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         }
         return
       }
+      // PlainOSD-Menueknopf (Design/Schrift): Links/Rechts blaettert rueckwaerts/vorwaerts durch die Eintraege
+      if (fromEl._osdSel && (dir === 'left' || dir === 'right')) { navSelStep(fromEl._osdSel, dir === 'right' ? 1 : -1); return }
 
       const inDialog = !!(navOpenOverlay() || navContextOpen()) || settingsTab != null
       let best = null
@@ -7088,6 +7183,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         }
       }
     }
+    function navSelStep(sel, d) {   // <select> um d Eintraege weiterschalten (mit Umlauf) und 'change' ausloesen
+      const n = sel.options.length; if (!n) return
+      sel.selectedIndex = ((sel.selectedIndex < 0 ? 0 : sel.selectedIndex) + d + n) % n
+      sel.dispatchEvent(new Event('change'))
+    }
     function navActivate() {
       const el = navFocusEl
       if (!el) return
@@ -7099,6 +7199,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       }
       if (el.tagName === 'INPUT' && /^(text|search)$/.test(el.type || 'text')) { el.focus(); return }
       if (el.matches('.switch')) { const cb = el.querySelector('input'); if (cb) cb.click(); return }
+      // Eigenes Aufklappmenue (PlainOSD Design/Schrift): seine Eintraege sind keine Fokusziele -> wie frueher beim
+      // nativen <select> direkt zum naechsten Eintrag schalten statt ein per Gamepad unbedienbares Menue zu oeffnen
+      if (el._osdSel) { navSelStep(el._osdSel, 1); return }
       // A auf einem Spiel (Raster-Kachel ODER Listeneintrag) startet direkt – im
       // Raster ist es die Browse-Ansicht (▶-Symbol), in der Liste folgt das
       // Detailfenster ohnehin dem Fokus. Nur selectedIndex setzen und starten,

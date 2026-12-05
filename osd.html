@@ -534,11 +534,44 @@
   // (:nth-child), womit die Netzwerk-Gruppe gar keine bekam und jede Umsortierung
   // die Farben mitwanderte.
   const EB_FARBE = { gpu: '#74e857', cpu: '#ff8a1e', fps: '#4bd6ff', net: '#c79bff' };
+  // ---- Oberflaechensprache: Deutsch ist der Quelltext, Englisch per ?lang=en (Reiter-/Website-Vorschau) oder per
+  // Config-Schluessel uiLang ('de'/'en', von der Shell im osd-config). Ohne beides bleibt alles deutsch.
+  let UI_EN = /[?&]lang=en/.test(location.search);
+  const TX_EN = {
+    'Profil': 'Profile', 'Design': 'Design', 'Deckkraft': 'Opacity', 'Position': 'Position', 'Fertig': 'Done', 'Form': 'Shape',
+    'Rund': 'Round', 'Eckig': 'Square', 'Pille': 'Pill', 'Schrift': 'Font', 'Darstellung': 'Display',
+    'Beschriftungen': 'Labels', 'Einheiten': 'Units', 'Symbole': 'Icons', 'Trennlinien': 'Separators', 'Leuchtrahmen': 'Glow frame', 'Dicht': 'Dense',
+    'Palette': 'Palette', 'Farben': 'Colors', 'Im Overlay anklicken': 'Click in overlay', 'Standard': 'Default', 'Automatisch': 'Automatic',
+    'Vorheriges Profil': 'Previous profile', 'Nächstes Profil': 'Next profile', 'Vorheriges Design': 'Previous design', 'Nächstes Design': 'Next design',
+    'Vorherige Schrift': 'Previous font', 'Nächste Schrift': 'Next font',
+    'Dann einen Text im Overlay anklicken - alle Teile dieser Art bekommen eine neue Farbe': 'Then click a text in the overlay - all parts of that kind get a new color',
+    'Kompakt': 'Compact', 'Minimal': 'Minimal', 'Balken': 'Bars', 'Neon': 'Neon', 'Leiste': 'Strip', 'Kacheln': 'Tiles', 'Tacho': 'Gauge', 'Terminal': 'Terminal', 'Punkte': 'Dots', 'HUD': 'HUD',
+    'Monochrom': 'Monochrome', 'Dezent': 'Subtle', 'Pastell': 'Pastel', 'Amber': 'Amber', 'RGB-Gaming': 'RGB gaming', 'Eigene Farben': 'Custom colors',
+    'Last': 'Load', 'Temp': 'Temp', 'Watt': 'Watts', 'Takt': 'Clock', 'Rate': 'Rate', 'Summe': 'Total',
+    'Oben links': 'Top left', 'Oben mittig': 'Top center', 'Oben rechts': 'Top right', 'Unten links': 'Bottom left', 'Unten mittig': 'Bottom center', 'Unten rechts': 'Bottom right',
+    'In diesem Design ohne Wirkung': 'No effect in this design', 'Ganze Gruppe verschieben': 'Move whole group',
+    'Ziehen zum Verschieben, Klick blendet aus': 'Drag to move, click to hide', 'Ins Overlay aufnehmen': 'Add to overlay', 'nichts im Overlay': 'nothing in overlay',
+    'alle Teile dieser Art': 'all parts of this kind',
+  };
+  function tx(s) { return UI_EN && TX_EN[s] != null ? TX_EN[s] : s; }
+  // Statische Texte der Edit-Leiste umschalten (deutscher Originaltext bleibt in data-de/data-de-title)
+  function applyLang() {
+    document.documentElement.lang = UI_EN ? 'en' : 'de';
+    document.querySelectorAll('#editbar .eb-lbl, #ebForm button, #ebLay button, #editDone, #ebCmode').forEach(el => { if (el.dataset.de == null) el.dataset.de = el.textContent; el.textContent = tx(el.dataset.de); });
+    document.querySelectorAll('#editbar .eb-arrow[title], #ebCmode[title]').forEach(el => { if (el.dataset.deTitle == null) el.dataset.deTitle = el.title; el.title = tx(el.dataset.deTitle); });
+    const pk = document.querySelector('#ebPick .pk-title small'); if (pk) pk.textContent = tx('alle Teile dieser Art');
+    const ok = document.querySelector('#ebPick .pk-ok'); if (ok) ok.textContent = tx('Fertig');
+    if (editing) renderEditbar(false);   // nur nach dem Laden aufgerufen (applyConfig / Start unten)
+  }
   let data = { gpu: null, cpu: null, fps: null, frametime: null, api: null, net: null };
 
   const panel = document.getElementById('panel');
   const has = (cat, f) => (cfg.fields[cat] || []).includes(f);
-  const esc = s => String(s == null ? '' : s);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+  // Feldlisten aus Config/Nachrichten nur mit bekannten Werten uebernehmen: die Namen landen in data-role/data-row
+  // (innerHTML) - ein unbekannter String koennte dort Markup einschleusen (Vorschau liegt oeffentlich auf der Website)
+  function saubereFelder(f) { const o = {}; for (const cat of Object.keys(ALL)) o[cat] = Array.isArray(f[cat]) ? f[cat].filter(x => ALL[cat].includes(x)) : []; return o; }
+  const istFarbe = v => /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(v || '');
 
   // ---- Fenster-Groesse an den Panel-Inhalt melden -------------------------------------
   // Die Shell verkleinert das OSD-Fenster auf GENAU diese Flaeche (der WebView2-Inhalt
@@ -596,9 +629,9 @@
         + (total ? '<span class="m" style="font-size:13px"><span data-role="net.total">\u2013</span></span>' : '')
         + '</div>';
     if (kind === 'tile')  // Kacheln
-      return '<div class="tile fps grp-net"><div class="cap">NET</div>'
-        + '<div class="num" style="font-size:16px"><span data-role="net.rate">\u2013</span></div>'
-        + (total ? '<div class="sub"><span data-role="net.total">\u2013</span></div>' : '')
+      return '<div class="tile fps grp-net"><div class="cap">NET</div>'   // ohne Rate: Summe als Hauptwert
+        + '<div class="num" style="font-size:16px"><span data-role="net.' + (rate ? 'rate' : 'total') + '">\u2013</span></div>'
+        + (rate && total ? '<div class="sub"><span data-role="net.total">\u2013</span></div>' : '')
         + '</div>';
     if (kind === 'line')  // Minimal
       return '<div class="line grp-net"><span class="k fp">NET</span>'
@@ -649,18 +682,18 @@
     for (const cat of orderList()) {
       if (cat === 'net') { h += netSeg('line'); continue; }
       if (cat === 'fps') {
-        if (catList('fps').length && has('fps','fps'))
-          h += `<div class="line"><span class="k fp">FPS</span><span class="v big" data-role="fps.fps">–</span>${has('fps','frametime')?`<span class="sub">${val('fps.frametime','ms')}</span>`:''}</div>`;
+        if (has('fps','fps') || has('fps','frametime'))   // Frametime auch ohne FPS-Zahl
+          h += `<div class="line"><span class="k fp">FPS</span>${has('fps','fps')?'<span class="v big" data-role="fps.fps">–</span>':''}${has('fps','frametime')?`<span class="sub" data-row="fps.frametime">${val('fps.frametime','ms')}</span>`:''}</div>`;
         continue;
       }
       const rs = rowsFor(cat); if (!catList(cat).length) continue;
-      h += `<div class="line"><span class="k ${cat==='gpu'?'nv':'amd'}">${cat.toUpperCase()}</span>`;
+      h += `<div class="line" data-seps><span class="k ${cat==='gpu'?'nv':'amd'}">${cat.toUpperCase()}</span>`;
       const parts = [];
-      if (has(cat,'temp')) parts.push(`<span class="v">${val(cat+'.temp','°')}</span>`);
+      if (has(cat,'temp')) parts.push(`<span class="v" data-row="${cat}.temp">${val(cat+'.temp','°')}</span>`);
       const rest = rs.filter(f => f !== 'temp');
-      for (const f of rest) parts.push(`<span class="sub">${val(cat+'.'+f, UNIT[f]==='MHz'?'':'' )}<i>${UNIT[f]}</i></span>`);
+      for (const f of rest) parts.push(`<span class="sub" data-row="${cat}.${f}">${val(cat+'.'+f, UNIT[f]==='MHz'?'':'' )}<i>${UNIT[f]}</i></span>`);
       if (has(cat,'load')) parts.push(`<span class="sub">${val(cat+'.load','%')}</span>`);
-      h += parts.join('<span class="sub" style="opacity:.4">·</span>') + '</div>';
+      h += parts.join('<span class="sub osep" style="opacity:.4">·</span>') + '</div>';   // Trenner: fixSeps blendet sie neben ausgeblendeten Werten aus
     }
     return h + '</div>';
   }
@@ -743,7 +776,7 @@
       h += `<div class="tile ${cat==='gpu'?'nv':'amd'}"><div class="cap" data-role="${cat}.name">–</div>`;
       h += has(cat,'load') ? `<div class="num">${val(cat+'.load','%')}</div>` : `<div class="num">–</div>`;
       const subs = rowsFor(cat).map(f => `<span data-row="${cat}.${f}">${val(cat+'.'+f, UNIT[f]==='°C'?'°':UNIT[f]==='MHz'?'':'')}<i>${UNIT[f]==='°C'?'':UNIT[f]}</i></span>`);
-      if (subs.length) h += `<div class="sub">${subs.join(' · ')}</div>`;
+      if (subs.length) h += `<div class="sub" data-seps>${subs.join('<span class="osep"> · </span>')}</div>`;   // Trenner als Element: fixSeps
       h += `</div>`;
     }
     return h + '</div>';
@@ -765,7 +798,7 @@
         continue;
       }
       const nm = cat.toUpperCase();
-      if (has(cat,'load')) h += ring(cat + '.load', cat, val(cat + '.load', '%'), nm + ' Last');
+      if (has(cat,'load')) h += ring(cat + '.load', cat, val(cat + '.load', '%'), nm + ' ' + tx('Last'));
       if (has(cat,'temp')) h += ring(cat + '.temp', cat, val(cat + '.temp', '°'), nm + ' Temp');
       const rr = rowsFor(cat).filter(x => x !== 'temp');   // je Gruppe eine zentrierte Zeile unter den Ringen
       if (rr.length) rest += '<div class="rrow">' + rr.map(f => `<span class="row" data-row="${cat}.${f}" style="${gcs(cat)}"><span class="k">${nm} ${LABEL[f]}</span> ${val(cat+'.'+f, UNIT[f])}</span>`).join('') + '</div>';
@@ -791,7 +824,7 @@
   function buildDots() {
     let h = '<div class="osd t-dots">';
     for (const cat of orderList()) {
-      if (cat === 'net') { if (catList('net').length && has('net','rate')) h += `<span class="d grp-net" style="${gcs('net')}"><span class="k">NET</span><span class="v" data-role="net.rate">–</span></span>`; continue; }
+      if (cat === 'net') { if (has('net','rate') || has('net','total')) h += `<span class="d grp-net" style="${gcs('net')}"><span class="k">NET</span>${has('net','rate')?'<span class="v" data-role="net.rate">–</span>':''}${has('net','total')?'<span class="v" data-role="net.total">–</span>':''}</span>`; continue; }
       if (!catList(cat).length) continue;
       if (cat === 'fps') { h += `<span class="d fps" style="${gcs('fps')}">${has('fps','fps')?'<span class="v" data-role="fps.fps">–</span>':''}${has('fps','frametime')?` <span data-row="fps.frametime">${val('fps.frametime','ms')}</span>`:''}</span>`; continue; }
       h += `<span class="d ${cat==='gpu'?'nv':'amd'}" style="${gcs(cat)}"><span class="k">${cat.toUpperCase()}</span>`;
@@ -804,12 +837,12 @@
   function buildHud() {
     let h = '<div class="osd t-hud">';
     for (const cat of orderList()) {
-      if (cat === 'net') { if (catList('net').length) h += `<div class="m grp-net" style="${gcs('net')}"><span class="tl">NET</span><span></span><span class="val"><span data-role="net.rate">–</span></span>${has('net','total')?'<div class="sub">Σ <span class="v" data-role="net.total">–</span></div>':''}</div>`; continue; }
+      if (cat === 'net') { const nr = has('net','rate'), nt = has('net','total'); if (nr || nt) h += `<div class="m grp-net" style="${gcs('net')}"><span class="tl">NET</span><span></span><span class="val"><span data-role="net.${nr ? 'rate' : 'total'}">–</span></span>${nr && nt?'<div class="sub">Σ <span class="v" data-role="net.total">–</span></div>':''}</div>`; continue; }   // ohne Rate: Summe als Hauptwert
       if (!catList(cat).length) continue;
       if (cat === 'fps') { h += `<div class="m fps" style="${gcs('fps')}"><span class="tl">FPS</span><span class="ln"><span class="fill" data-role="fps.fpsbar"></span></span><span class="val big">${has('fps','fps')?'<span class="v" data-role="fps.fps">–</span>':'–'}</span>${has('fps','frametime')?`<div class="sub" data-row="fps.frametime">${val('fps.frametime','ms')}</div>`:''}</div>`; continue; }
       h += `<div class="m ${cat==='gpu'?'nv':'amd'}" style="${gcs(cat)}"><span class="tl">${cat.toUpperCase()}</span><span class="ln">${has(cat,'load')?`<span class="fill" data-role="${cat}.loadbar"></span>`:''}</span><span class="val">${has(cat,'load')?val(cat+'.load','%'):'–'}</span>`;
       const subs = rowsFor(cat).map(f => `<span data-row="${cat}.${f}"><span class="k">${LABEL[f]}</span> ${val(cat+'.'+f, UNIT[f])}</span>`);
-      if (subs.length) h += `<div class="sub">${subs.join(' · ')}</div>`;
+      if (subs.length) h += `<div class="sub" data-seps>${subs.join('<span class="osep"> · </span>')}</div>`;   // Trenner als Element: fixSeps
       h += '</div>';
     }
     return h + '</div>';
@@ -840,6 +873,7 @@
     drawFtGraph();
     lastFpsTextAt = -1e9;   // FPS-Zahl sofort setzen (nicht auf die Drosselung warten; 0 reichte nicht, wenn die Seite juenger als 240 ms war)
     paintValues();       // aktuelle Werte gleich einsetzen
+    if (crHl) { const r = crHl; crHl = ''; crHighlight(r); }   // Hervorhebung (Klick-Farbmodus) auf die neu gebauten Elemente uebertragen
     scheduleBounds();    // neue Panel-Groesse an die Shell (Fenster nachziehen)
   }
 
@@ -855,8 +889,25 @@
     const n = Number(v);
     return Number.isFinite(n) ? n.toFixed(d) : v;   // Nicht-Zahlen (z. B. "…") unveraendert
   }
-  function setRole(role, v) { panel.querySelectorAll(`[data-role="${role}"]`).forEach(el => { el.textContent = (v == null ? '–' : v); }); }
-  function setRing(role, anteil) { panel.querySelectorAll(`[data-ring="${role}"]`).forEach(el => { el.setAttribute('stroke-dashoffset', (RING_C * (1 - Math.max(0, Math.min(1, anteil)))).toFixed(1)); }); }
+  // Nur geaenderte Werte schreiben: jedes FPS-Paket (~30 Hz) laeuft durch paintValues, die meisten Werte bleiben gleich
+  function setRole(role, v) { const t = String(v == null ? '–' : v); panel.querySelectorAll(`[data-role="${role}"]`).forEach(el => { if (el.textContent !== t) el.textContent = t; }); }
+  // anteil keine Zahl (z. B. "…" ohne Spiel) -> leerer Ring statt NaN (NaN im Attribut zeichnete den vollen Ring)
+  function setRing(role, anteil) { const a = Number.isFinite(anteil) ? Math.max(0, Math.min(1, anteil)) : 0, o = (RING_C * (1 - a)).toFixed(1); panel.querySelectorAll(`[data-ring="${role}"]`).forEach(el => { if (el.getAttribute('stroke-dashoffset') !== o) el.setAttribute('stroke-dashoffset', o); }); }
+  // Balkenbreite in Prozent; keine Zahl -> leer (statt eingefroren auf dem letzten Wert)
+  function setBar(el, prozent) { if (!el) return; const w = (Number.isFinite(prozent) ? Math.max(0, Math.min(100, prozent)) : 0) + '%'; if (el.style.width !== w) el.style.width = w; }
+  // Trennpunkte (.osep) nur zwischen sichtbaren Werten: vor jedem sichtbaren Wert ausser dem ersten (Beschriftung .k zaehlt nicht)
+  function fixSeps() {
+    panel.querySelectorAll('[data-seps]').forEach(box => {
+      let erster = true, sep = null; const zeigen = new Set();
+      for (const el of box.children) {
+        if (el.classList.contains('osep')) { sep = el; continue; }
+        if (el.classList.contains('k') || el.classList.contains('hidden')) continue;
+        if (!erster && sep) zeigen.add(sep);
+        erster = false; sep = null;
+      }
+      for (const el of box.children) if (el.classList.contains('osep')) el.classList.toggle('hidden', !zeigen.has(el));   // toggle mit Zielwert: kein DOM-Schreiben ohne Aenderung
+    });
+  }
   // Grenzwert-Stufe fuer einen Wert: Warn- und Alarmschwelle getrennt. Hoch ist schlecht (Temperatur, Last):
   // 'warn' ab warn, 'crit' ab crit. Niedrig ist schlecht (FPS): 'warn' unter warn, 'crit' unter crit.
   // Fehlt die Warnschwelle (alte Einstellungen), gilt crit-10 bzw. bei FPS die Haelfte der Warnschwelle als Alarm.
@@ -892,7 +943,7 @@
         const v = d ? d[f] : null;
         setRole(cat+'.'+f, fmtVal(f, v));
         setRow(cat+'.'+f, v != null);            // Zeile aus, wenn Sensor nichts liefert
-        if (f === 'load') { const bar = panel.querySelector(`[data-role="${cat}.loadbar"]`); if (bar && v != null) bar.style.width = Math.max(0, Math.min(100, v)) + '%'; }
+        if (f === 'load') setBar(panel.querySelector(`[data-role="${cat}.loadbar"]`), v == null ? NaN : Number(v));   // Sensorausfall -> Balken leer
         if (f === 'load' || f === 'temp') setRing(cat + '.' + f, v == null ? 0 : Number(v) / 100);
       }
       // Grenzwerte: Temperatur und Last ab Warnschwelle gelb, ab Alarmschwelle rot (optional pulsierend)
@@ -900,6 +951,7 @@
       setLimit(cat + '.temp', (L[cat + 'TempOn'] === false || !d) ? null : d.temp, cat === 'gpu' ? L.gpuTempWarn : L.cpuTempWarn, cat === 'gpu' ? L.gpuTemp : L.cpuTemp, false);
       setLimit(cat + '.load', (L.loadOn === false || !d) ? null : d.load, L.loadWarn, L.load, false);
     }
+    fixSeps();   // nach setRow: Trennpunkte neben ausgeblendeten Zeilen weg
     // Netz: vorformatierte Texte aus der Shell; ohne laufende Zaehlung Gruppe weg
     {
       const n = data.net;
@@ -911,9 +963,9 @@
     if (nowMs() - lastFpsTextAt >= 240) {
       lastFpsTextAt = nowMs();
       if (data.fps != null) setRole('fps.fps', fmtVal('fps', data.fps));
-      if (data.frametime != null) setRole('fps.frametime', fmtVal('frametime', data.frametime));
+      setRole('fps.frametime', fmtVal('frametime', data.frametime));   // null -> '–' (Zeile ist dann ohnehin aus)
       setRow('fps.frametime', data.frametime != null);
-      if (data.fps != null) { setRing('fps.fps', Number(data.fps) / 240); const fb = panel.querySelector('[data-role="fps.fpsbar"]'); if (fb) fb.style.width = Math.max(0, Math.min(100, Number(data.fps) / 240 * 100)) + '%'; }
+      { const n = data.fps == null ? NaN : Number(data.fps); setRing('fps.fps', n / 240); setBar(panel.querySelector('[data-role="fps.fpsbar"]'), n / 240 * 100); }   // ohne Spiel ("…"/"—") leer
       setLimit('fps.fps', L.fpsOn === false ? null : data.fps, L.fpsMin, L.fpsCrit, true);
     }
   }
@@ -926,12 +978,13 @@
     if (d.api != null) data.api = d.api;
     if (d.fps != null) data.fps = d.fps;
     if (d.frametime != null) { data.frametime = d.frametime; pushFrametime(Number(d.frametime)); }
+    else if (d.fps != null && !Number.isFinite(Number(d.fps))) data.frametime = null;   // kein Spiel ("…"/"—" ohne Frametime): alte Frametime nicht stehen lassen
     paintValues();
   }
 
   // ===================== Config anwenden ================================
   // Profilname kurz ueber dem Panel zeigen. Position bei jedem Aufruf neu: Ecke/Groesse haengen am Profil.
-  let _profToastT = 0;
+  let _profToastT = 0, _profToastT2 = 0;
   function profToast(name) {
     const t = document.getElementById('profToast'); if (!t || !name) return;
     t.firstChild.textContent = (UI_EN ? 'Profile: ' : 'Profil: ') + name;
@@ -967,8 +1020,8 @@
       _toastW = W; _toastH = H; _lastB = { key: '', w: 0, h: 0 }; scheduleBounds();
     };
     requestAnimationFrame(() => requestAnimationFrame(zeig));   // erst nach dem Neuaufbau durch die neue Konfiguration messen
-    clearTimeout(_profToastT);
-    _profToastT = setTimeout(() => { t.classList.remove('an'); if (IS_PREVIEW) return; setTimeout(() => { _toastW = 0; _toastH = 0; panel.style.translate = ''; _lastB = { key: '', w: 0, h: 0 }; scheduleBounds(); }, 200); }, 1500);
+    clearTimeout(_profToastT); clearTimeout(_profToastT2);   // auch das innere Ende: ein zweiter Wechsel kurz danach darf nicht von der alten Einblendung zurueckgesetzt werden
+    _profToastT = setTimeout(() => { t.classList.remove('an'); if (IS_PREVIEW) return; _profToastT2 = setTimeout(() => { _toastW = 0; _toastH = 0; panel.style.translate = ''; _lastB = { key: '', w: 0, h: 0 }; scheduleBounds(); }, 200); }, 1500);
   }
   function applyConfig(c) {
     if (!c) return;
@@ -979,19 +1032,23 @@
     if (c.order === null && cfg.order) { delete cfg.order; rebuild = true; }
     if (c.layout === null) { cfg.layout = Object.assign({}, CFG_STD.layout); applyLayout(); }
     if (c.limits === null) cfg.limits = Object.assign({}, CFG_STD.limits);
-    if (c.profil !== undefined) { const pn = document.getElementById('ebProfName'); if (pn) pn.textContent = c.profil || 'Standard'; }
-    if (c.theme && c.theme !== cfg.theme) { cfg.theme = c.theme; rebuild = true; }
-    if (c.fields) { cfg.fields = c.fields; rebuild = true; }
+    // Oberflaechensprache (uiLang 'de'/'en' von der Shell); fehlt der Schluessel, bleibt die bisherige (Standard Deutsch bzw. ?lang=en)
+    if ((c.uiLang === 'en' || c.uiLang === 'de') && (c.uiLang === 'en') !== UI_EN) { UI_EN = c.uiLang === 'en'; applyLang(); rebuild = true; }
+    if (c.profil !== undefined) { const pn = document.getElementById('ebProfName'); if (pn) pn.textContent = c.profil || tx('Standard'); }
+    if (c.theme && BUILD[c.theme] && c.theme !== cfg.theme) { cfg.theme = c.theme; rebuild = true; }   // nur bekannte Designs (Name landet als Klasse am body)
+    if (c.fields && typeof c.fields === 'object') { cfg.fields = saubereFelder(c.fields); rebuild = true; }
     if (c.order) { cfg.order = c.order; rebuild = true; }
     if (c.accent) { cfg.accent = c.accent; }
     if (c.palette) cfg.palette = c.palette;
     if (c.colors !== undefined) cfg.colors = c.colors;
-    if (c.limits) cfg.limits = Object.assign({}, cfg.limits, c.limits);
+    // Grenzwerte kommen immer als kompletter Stand (Reiter/Shell/Website; Live-Edit schickt keine Teil-Grenzwerte):
+    // fehlende Schluessel = Werkswert, NICHT der Wert des vorherigen Profils (Vorlagen haben z. B. keine *On-Schalter)
+    if (c.limits && typeof c.limits === 'object') cfg.limits = Object.assign({}, CFG_STD.limits, c.limits);
     if (c.layout) { cfg.layout = Object.assign({}, cfg.layout, c.layout); applyLayout(); }
     if (c.font !== undefined) { cfg.font = c.font || ''; applyFont(); }
     applyFarben();
     document.body.classList.toggle('lim-pulse', !!(cfg.limits && cfg.limits.on !== false && cfg.limits.pulse !== false));
-    if (c.corner) { document.body.classList.remove('pos-tl','pos-tc','pos-tr','pos-bl','pos-bc','pos-br'); document.body.classList.add('pos-' + c.corner); }
+    if (['tl','tc','tr','bl','bc','br'].includes(c.corner)) { document.body.classList.remove('pos-tl','pos-tc','pos-tr','pos-bl','pos-bc','pos-br'); document.body.classList.add('pos-' + c.corner); }
     if (c.opacity != null) { cfg.opacity = c.opacity; document.documentElement.style.setProperty('--panel-op', c.opacity); }
     if (rebuild) renderPanel();
     else { paintValues(); scheduleBounds(); }   // Farben/Grenzwerte/Layout sofort anwenden; Ecke/Deckkraft: Fenster nachziehen
@@ -1021,9 +1078,10 @@
   // Klick liefert die Rolle: in der Reiter-Vorschau (?preview=1) ans Hauptfenster, im Live-Editor an den
   // eigenen Farbwaehler (#ebPick). Kein Element wird einzeln gefaerbt - immer die ganze Rolle.
   const IS_PREVIEW = /[?&]preview=1/.test(location.search);
-  const UI_EN = /[?&]lang=en/.test(location.search);   // Vorschau (Reiter/Website) auf Englisch: Rollennamen + Tipp
-  const CR_LABEL = UI_EN ? { nv: 'GPU', amd: 'CPU', fpc: 'FPS', netc: 'Net', main: 'Main values', val: 'Secondary values', lbl: 'Labels', unit: 'Units', accent: 'Frame' }
-                         : { nv: 'GPU', amd: 'CPU', fpc: 'FPS', netc: 'Netz', main: 'Hauptwerte', val: 'Nebenwerte', lbl: 'Beschriftungen', unit: 'Einheiten', accent: 'Rahmen' };
+  // Rollennamen je Sprache (UI_EN oben: ?lang=en oder uiLang aus der Config)
+  const CR_LABEL_EN = { nv: 'GPU', amd: 'CPU', fpc: 'FPS', netc: 'Net', main: 'Main values', val: 'Secondary values', lbl: 'Labels', unit: 'Units', accent: 'Frame' },
+        CR_LABEL_DE = { nv: 'GPU', amd: 'CPU', fpc: 'FPS', netc: 'Netz', main: 'Hauptwerte', val: 'Nebenwerte', lbl: 'Beschriftungen', unit: 'Einheiten', accent: 'Rahmen' };
+  const crLabel = r => (UI_EN ? CR_LABEL_EN : CR_LABEL_DE)[r];
   const CR_AUTO = ['main', 'lbl', 'unit', 'accent'];   // Rollen ohne eigenen Wert: Design-Standard bzw. (Rahmen) Palettenakzent
   const crTip = document.getElementById('crTip');
   let crMode = false, crHl = '';
@@ -1045,7 +1103,7 @@
     const role = crOf(e.target);
     crHighlight(role);
     if (!role) { crTip.style.display = 'none'; return; }
-    crTip.innerHTML = CR_LABEL[role] + (UI_EN ? '<small>Click = pick color</small>' : '<small>Klick = Farbe wählen</small>');
+    crTip.innerHTML = crLabel(role) + (UI_EN ? '<small>Click = pick color</small>' : '<small>Klick = Farbe wählen</small>');
     crTip.style.display = 'block';
     const x = Math.min(e.clientX + 16, window.innerWidth - crTip.offsetWidth - 8), y = Math.min(e.clientY + 18, window.innerHeight - crTip.offsetHeight - 8);
     crTip.style.left = x + 'px'; crTip.style.top = y + 'px';
@@ -1056,7 +1114,7 @@
     const role = crOf(e.target); if (!role) return;
     e.preventDefault(); e.stopPropagation();
     const c = crColor(role, e.target);
-    if (IS_PREVIEW) { const pr = panel.getBoundingClientRect(); window.parent.postMessage({ t: 'osd-pick', key: role, label: CR_LABEL[role], color: c.color, auto: c.auto, x: e.clientX, y: e.clientY, panel: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom } }, '*'); return; }   // panel: damit die Seite den Waehler NEBEN das Overlay setzt
+    if (IS_PREVIEW) { const pr = panel.getBoundingClientRect(); window.parent.postMessage({ t: 'osd-pick', key: role, label: crLabel(role), color: c.color, auto: c.auto, x: e.clientX, y: e.clientY, panel: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom } }, '*'); return; }   // panel: damit die Seite den Waehler NEBEN das Overlay setzt
     ebPickOpen(role, c, e.clientX, e.clientY);
   });
 
@@ -1073,10 +1131,10 @@
   function ebPickEl() {
     const el = document.getElementById('ebPick'); if (el.dataset.init) return el;   // Markup statisch (ui-check), Inhalt einmalig
     el.dataset.init = '1';
-    el.innerHTML = '<div class="pk-title"><span class="pk-name"></span><small>alle Teile dieser Art</small></div>'
+    el.innerHTML = '<div class="pk-title"><span class="pk-name"></span><small>' + tx('alle Teile dieser Art') + '</small></div>'
       + '<div class="pk-sv"><div class="pk-dot"></div></div><div class="pk-hue"><div class="pk-hd"></div></div>'
       + '<div class="pk-row"><span class="pk-prev"></span><input class="pk-hex" maxlength="7" spellcheck="false"><button type="button" class="pk-std"></button></div>'
-      + '<div class="pk-chips"></div><button type="button" class="pk-ok">Fertig</button>';
+      + '<div class="pk-chips"></div><button type="button" class="pk-ok">' + tx('Fertig') + '</button>';
     const sv = el.querySelector('.pk-sv'), hue = el.querySelector('.pk-hue'), hex = el.querySelector('.pk-hex');
     const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
     const normHex = t => { t = t.trim().toLowerCase(); if (!t.startsWith('#')) t = '#' + t; return /^#[0-9a-f]{6}$/.test(t) ? t : null; };
@@ -1092,11 +1150,13 @@
     el.querySelector('.pk-std').addEventListener('click', () => {   // Auto-Rollen: zurueck auf Design-Standard; Gruppen/Nebenwerte: Standardpalette
       const c = Object.assign({}, cfg.colors || {});
       if (CR_AUTO.includes(pk.role)) delete c[pk.role]; else c[pk.role] = PALETTES.standard[pk.role];
-      cfg.colors = c; applyFarben(); pk.hsv = hexToHsv(crColor(pk.role, panel).color); pkPaint(); pkSend();
+      // wie jede andere Aenderung im Waehler: wirkt nur in 'eigen' (bei fester Palette ignoriert farben() cfg.colors -
+      // ohne Umschalten blieb der Klick unsichtbar, ueberschrieb aber gespeicherte eigene Farben mit der Palettenbasis)
+      cfg.colors = c; cfg.palette = 'eigen'; applyFarben(); pk.hsv = hexToHsv(crColor(pk.role, panel).color); pkPaint(); renderEditbar(false); pkSend();
     });
     el.querySelector('.pk-chips').addEventListener('click', e => { const c = e.target.closest('.pk-chip'); if (c) { pk.hsv = hexToHsv(c.dataset.c); pkApply(false); } });
     el.querySelector('.pk-ok').addEventListener('click', () => ebPickClose(false));
-    el.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); ebPickClose(true); } else if (e.key === 'Enter' && e.target !== hex) { e.preventDefault(); ebPickClose(false); } });
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target !== hex) { e.preventDefault(); ebPickClose(false); } });   // Escape: globaler Lauscher unten (der Fokus liegt nach dem Oeffnen nicht im Waehler)
     el.addEventListener('pointerdown', e => e.stopPropagation());   // Panel-Drag/Klick nicht ausloesen
     el.addEventListener('wheel', e => e.stopPropagation());
     return el;
@@ -1124,8 +1184,8 @@
     const basis = cfg.palette === 'eigen' ? (cfg.colors || {}) : Object.assign({}, PALETTES[cfg.palette] || PALETTES.standard);
     pk = { role, hsv: hexToHsv(c.color), orig: cfg.colors ? JSON.parse(JSON.stringify(cfg.colors)) : null, origPal: cfg.palette, sent: false };
     if (cfg.palette !== 'eigen') cfg.colors = basis;
-    el.querySelector('.pk-name').textContent = CR_LABEL[role];
-    el.querySelector('.pk-std').textContent = CR_AUTO.includes(role) ? 'Automatisch' : 'Standard';
+    el.querySelector('.pk-name').textContent = crLabel(role);
+    el.querySelector('.pk-std').textContent = CR_AUTO.includes(role) ? tx('Automatisch') : tx('Standard');
     const seen = new Set(), list = [];
     for (const p of Object.values(PALETTES)) { const v = p[role]; if (v && !seen.has(v)) { seen.add(v); list.push(v); } }
     for (const v of PK_GENERIC) if (list.length < 10 && !seen.has(v)) { seen.add(v); list.push(v); }
@@ -1146,7 +1206,11 @@
     pk = null;
   }
   document.addEventListener('pointerdown', e => { if (pk && !e.target.closest('#ebPick')) ebPickClose(false); }, true);
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && crMode && !pk && editing) { crSet(false); renderEditbar(false); } });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (pk) { e.preventDefault(); ebPickClose(true); return; }   // erst den offenen Farbwaehler verwerfen, der naechste Escape beendet den Farbmodus
+    if (crMode && editing) { crSet(false); renderEditbar(false); }
+  });
 
   // ===================== Live-Edit + IPC ===============================
   let editing = false, drag = null;
@@ -1156,7 +1220,7 @@
 
   // --- Live-Edit-Leiste: Design durchschalten, Deckkraft, Werte an/aus ---------
   function renderEditbar(full) {
-    const tn = (EB_THEMES.find(t => t[0] === cfg.theme) || EB_THEMES[0])[1];
+    const tn = tx((EB_THEMES.find(t => t[0] === cfg.theme) || EB_THEMES[0])[1]);
     document.getElementById('ebThemeName').textContent = tn;
     if (full) document.getElementById('ebOpacity').value = cfg.opacity != null ? cfg.opacity : 0.55;
     // Positions-Knoepfe je Theme: horizontale Themes (Leiste/Kacheln) sitzen mittig
@@ -1165,35 +1229,37 @@
     // Sechs Positionen fuer jedes Design (vorher: horizontale Designs nur oben/unten mittig, alle anderen nur Ecken)
     const posSet = [['tl','◤','Oben links'],['tc','▀','Oben mittig'],['tr','◥','Oben rechts'],['bl','◣','Unten links'],['bc','▄','Unten mittig'],['br','◢','Unten rechts']];
     const ebc = document.getElementById('ebCorners');
-    ebc.innerHTML = posSet.map(([c, sym, ti]) => `<button class="eb-corner${c === cur ? ' on' : ''}" data-corner="${c}" title="${ti}">${sym}</button>`).join('');
+    ebc.innerHTML = posSet.map(([c, sym, ti]) => `<button class="eb-corner${c === cur ? ' on' : ''}" data-corner="${c}" title="${tx(ti)}">${sym}</button>`).join('');
     // Form + Darstellungsschalter spiegeln cfg.layout (Standardwerte wie in applyLayout)
     const lay = cfg.layout || {};
-    { const f = cfg.font || '', e = EB_FONTS.find(x => x[0] === f); document.getElementById('ebFontName').textContent = e ? e[1] : f; }
+    { const f = cfg.font || '', e = EB_FONTS.find(x => x[0] === f); document.getElementById('ebFontName').textContent = e ? tx(e[1]) : f; }
     // Paletten-Chips (drei Gruppenfarben als Streifen) + eigene Farben; Farbmodus-Knopf spiegelt crMode
-    document.getElementById('ebPal').innerHTML = EB_PAL.map(([k, nm]) => { const p = PALETTES[k]; return '<button data-pal="' + k + '" class="' + (k === 'eigen' ? 'eigen' : '') + (cfg.palette === k ? ' on' : '') + '" title="' + nm + '">' + (p ? '<span style="background:' + p.nv + '"></span><span style="background:' + p.amd + '"></span><span style="background:' + p.fpc + '"></span>' : '') + '</button>'; }).join('');
+    document.getElementById('ebPal').innerHTML = EB_PAL.map(([k, nm]) => { const p = PALETTES[k]; return '<button data-pal="' + k + '" class="' + (k === 'eigen' ? 'eigen' : '') + (cfg.palette === k ? ' on' : '') + '" title="' + tx(nm) + '">' + (p ? '<span style="background:' + p.nv + '"></span><span style="background:' + p.amd + '"></span><span style="background:' + p.fpc + '"></span>' : '') + '</button>'; }).join('');
     document.getElementById('ebCmode').classList.toggle('on', crMode);
-    document.getElementById('ebHint').innerHTML = crMode ? '<b>Klick</b> auf einen Text im Overlay = Farbe f\u00fcr alle Teile dieser Art &nbsp;\u00b7&nbsp; <b>Esc</b> = Farbmodus aus' : '<b>Ziehen</b> = Position &nbsp;\u00b7&nbsp; <b>Mausrad</b> = Gr\u00f6\u00dfe';
+    document.getElementById('ebHint').innerHTML = UI_EN
+      ? (crMode ? '<b>Click</b> a text in the overlay = color for all parts of that kind &nbsp;·&nbsp; <b>Esc</b> = color mode off' : '<b>Drag</b> = position &nbsp;·&nbsp; <b>Mouse wheel</b> = size')
+      : crMode ?'<b>Klick</b> auf einen Text im Overlay = Farbe f\u00fcr alle Teile dieser Art &nbsp;\u00b7&nbsp; <b>Esc</b> = Farbmodus aus' : '<b>Ziehen</b> = Position &nbsp;\u00b7&nbsp; <b>Mausrad</b> = Gr\u00f6\u00dfe';
     // Schalter ohne Wirkung im aktuellen Design sind gesperrt (LAY_CAPS)
-    document.querySelectorAll('#ebForm button').forEach(b => { b.classList.toggle('on', (lay.form || 'rund') === b.dataset.form); b.disabled = !layCan('form'); b.title = b.disabled ? 'In diesem Design ohne Wirkung' : ''; });
-    document.querySelectorAll('#ebLay button').forEach(b => { b.classList.toggle('on', ebLayAn(lay, b.dataset.lay)); b.disabled = !layCan(b.dataset.lay); b.title = b.disabled ? 'In diesem Design ohne Wirkung' : ''; });
+    document.querySelectorAll('#ebForm button').forEach(b => { b.classList.toggle('on', (lay.form || 'rund') === b.dataset.form); b.disabled = !layCan('form'); b.title = b.disabled ? tx('In diesem Design ohne Wirkung') : ''; });
+    document.querySelectorAll('#ebLay button').forEach(b => { b.classList.toggle('on', ebLayAn(lay, b.dataset.lay)); b.disabled = !layCan(b.dataset.lay); b.title = b.disabled ? tx('In diesem Design ohne Wirkung') : ''; });
     // Reihenfolge wie im Panel (orderList) - vorher stand hier stur die
     // Definitionsfolge, der Editor zeigte also eine ANDERE Reihenfolge als das OSD.
     const box = document.getElementById('ebFields');
     box.innerHTML = orderList().filter(cat => EB_FLD[cat]).map(cat => {
       const defs = EB_FLD[cat];
-      const lblOf = f => { const d = defs.find(x => x[0] === f); return d ? d[1] : f; };
+      const lblOf = f => { const d = defs.find(x => x[0] === f); return d ? tx(d[1]) : esc(f); };
       const an = (cfg.fields[cat] || []).filter(f => defs.some(d => d[0] === f));
       const aus = defs.map(d => d[0]).filter(f => !an.includes(f));
-      const farbe = farben()[GCK[cat]] || EB_FARBE[cat] || '#e8eaf2';   // wie im Overlay (Palette/eigene Farben)
+      const fw = farben()[GCK[cat]], farbe = istFarbe(fw) ? fw : (EB_FARBE[cat] || '#e8eaf2');   // wie im Overlay (Palette/eigene Farben); nur gueltige Hexfarben ins style-Attribut
       return `<div class="eb-frow" data-cat="${cat}" style="--gc:${farbe}">`
-        + `<span class="eb-griff" draggable="true" title="Ganze Gruppe verschieben">⠿</span>`
+        + `<span class="eb-griff" draggable="true" title="${tx('Ganze Gruppe verschieben')}">⠿</span>`
         + `<span class="eb-grp">${cat.toUpperCase()}</span>`
         + `<span class="eb-toks" data-cat="${cat}">`
         + (an.length
-            ? an.map(f => `<button class="eb-chip" draggable="true" data-cat="${cat}" data-f="${f}" title="Ziehen zum Verschieben, Klick blendet aus">`
+            ? an.map(f => `<button class="eb-chip" draggable="true" data-cat="${cat}" data-f="${f}" title="${tx('Ziehen zum Verschieben, Klick blendet aus')}">`
                 + `<span class="pkt">⠿</span>${lblOf(f)}</button>`).join('')
-            : `<span class="eb-leer">nichts im Overlay</span>`)
-        + aus.map(f => `<button class="eb-chip-aus" data-cat="${cat}" data-f="${f}" title="Ins Overlay aufnehmen">+ ${lblOf(f)}</button>`).join('')
+            : `<span class="eb-leer">${tx('nichts im Overlay')}</span>`)
+        + aus.map(f => `<button class="eb-chip-aus" data-cat="${cat}" data-f="${f}" title="${tx('Ins Overlay aufnehmen')}">+ ${lblOf(f)}</button>`).join('')
         + `</span></div>`;
     }).join('');
     ebDndWire(box);
@@ -1219,6 +1285,10 @@
       });
       griff.addEventListener('dragend', () => ebDropFertig());
     });
+    // Marken/Griffe sind bei jedem Neuzeichnen neue Elemente, die Box bleibt dieselbe: ihre Lauscher nur EINMAL binden
+    // (sonst sammelte jedes renderEditbar einen weiteren dragover-/drop-Lauscher an)
+    if (box.dataset.dnd) return;
+    box.dataset.dnd = '1';
     box.addEventListener('dragover', e => {
       if (!ebDrag) return;
       e.preventDefault(); e.dataTransfer.dropEffect = 'move';
@@ -1369,6 +1439,7 @@
   const live = { hw: false, fps: false, net: false };   // Vorschau: welche Teile schon echte Werte haben (Beispielwerte nur fuer den Rest)
   function demoTick() { if (live.hw && live.fps && live.net) return; if (!live.net) data.net = { rate: '↓ ' + (2.1 + Math.random() * 0.8).toFixed(1) + ' MB/s ↑ ' + (280 + Math.round(Math.random() * 60)) + ' KB/s', total: data.net ? data.net.total : '1.62 GB' }; if (!live.fps) { data.fps = 138 + Math.round(Math.random() * 12); data.frametime = +(1000 / data.fps).toFixed(1); pushFrametime(data.frametime); } if (!live.hw && data.gpu) data.gpu.load = 40 + Math.round(Math.random() * 20); paintValues(); }
   let ipcRenderer = null;
+  applyLang();   // statische Texte der Edit-Leiste in der Startsprache (?lang=en), spaeter ggf. per uiLang
   if (!IS_PREVIEW) try { ipcRenderer = require('electron').ipcRenderer; } catch (e) {}
   if (IS_PREVIEW) {
     // -------- Vorschau im Einstellungsreiter (iframe in index.html): Config per postMessage vom Hauptfenster,
@@ -1377,14 +1448,19 @@
     document.body.style.opacity = '1';
     data = JSON.parse(JSON.stringify(DEMO));
     window.addEventListener('message', (e) => {
-      const m = e.data || {};
-      if (m.t === 'cfg' && m.cfg) { applyConfig(m.cfg); if (m.cfg.scale != null) panel.style.zoom = String(m.cfg.scale); }   // scale: Website-Vorschau (in der App zoomt die Shell das Fenster)
+      // Nur das einbettende Fenster aus demselben Ursprung darf steuern: App-Reiter (index.html, gleicher App-Host)
+      // und Website-Demo (PlainOSD-Seite, gleicher Webserver). Alles andere (fremde Seiten, die die oeffentliche
+      // Demo einbetten oder per window.open steuern) wird ignoriert.
+      // Lokal als Datei geoeffnet (file://) meldet der Browser den Absender als 'null' - nur dort zusaetzlich zulassen.
+      if (e.source !== window.parent || window.parent === window || !(e.origin === location.origin || (location.protocol === 'file:' && e.origin === 'null'))) return;
+      const m = e.data && typeof e.data === 'object' ? e.data : {};
+      if (m.t === 'cfg' && m.cfg) { applyConfig(m.cfg); if (m.cfg.scale != null && Number(m.cfg.scale) > 0) panel.style.zoom = String(Number(m.cfg.scale)); }   // scale: Website-Vorschau (in der App zoomt die Shell das Fenster)
       else if (m.t === 'hl') crHighlight(m.key || '');
       else if (m.t === 'toast') profToast(m.name || '');   // Profilwechsel in der Website-Vorschau
       else if (m.t === 'data' && m.d) {   // echte Messwerte (Shell -> Hauptfenster -> hier): ersetzen die Beispielwerte Teil fuer Teil
         const d = Object.assign({}, m.d);
         if ('gpu' in d || 'cpu' in d) live.hw = true;
-        if (d.fps != null) { if (Number.isFinite(Number(d.fps))) live.fps = true; else { delete d.fps; delete d.frametime; } }   // ohne Spiel ('...'/'-'): Beispiel-FPS behalten, Graph lebt weiter
+        if (d.fps != null) { if (Number.isFinite(Number(d.fps))) live.fps = true; else { live.fps = false; delete d.fps; delete d.frametime; } }   // ohne Spiel ('...'/'-'): wieder Beispiel-FPS (demoTick belebt sie), Graph lebt weiter
         if ('net' in d) { if (d.net) live.net = true; else delete d.net; }   // Netz ohne laufende Zaehlung: Beispielwerte behalten
         updateOsd(d);
       }   // Zeigen auf eine Farbkachel im Reiter hebt die Rolle hier hervor

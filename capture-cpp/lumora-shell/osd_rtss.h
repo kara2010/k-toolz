@@ -66,20 +66,31 @@ inline FpsOut readFps() {
     if (!base) { CloseHandle(h); return out; }
     const uint8_t* b = (const uint8_t*)base;
     const Hdr* hdr = (const Hdr*)base;
+    // Signatur + Grenzen pruefen (RTSSSharedMemory.h des RTSS-SDK): 'RTSS' = gueltig, 0xDEAD =
+    // wird freigegeben; Version 2.x; jeder Eintrag muss komplett im abgebildeten Bereich liegen.
+    MEMORY_BASIC_INFORMATION mbi{};
+    size_t region = VirtualQuery(base, &mbi, sizeof(mbi)) ? mbi.RegionSize : 0;
+    bool hdrOk = region >= 68 && hdr->dwSignature == 0x52545353 /*'RTSS'*/ && (hdr->dwVersion >> 16) == 2
+                 && hdr->dwAppEntrySize >= sizeof(App) && hdr->dwAppArrOffset >= sizeof(Hdr);
+    auto entryAt = [&](uint32_t i) -> const App* {
+        uint64_t off = (uint64_t)hdr->dwAppArrOffset + (uint64_t)i * hdr->dwAppEntrySize;
+        return off + sizeof(App) <= region ? (const App*)(b + off) : nullptr;
+    };
     uint32_t now = GetTickCount();
-    auto fresh = [&](const App* e) { return e->dwProcessID && e->dwFrameTime && ((uint32_t)(now - e->dwTime1) <= 1500) && !isSelf(e); };
+    auto fresh = [&](const App* e) { return e && e->dwProcessID && e->dwFrameTime && ((uint32_t)(now - e->dwTime1) <= 1500) && !isSelf(e); };
     const App* best = nullptr;
-    if (hdr->dwVersion >= 0x20010 && hdr->dwAppEntrySize) {
+    if (hdrOk && hdr->dwVersion >= 0x20010) {
         uint32_t idx = *(const uint32_t*)(b + 64);   // dwLastForegroundApp
         if (idx < hdr->dwAppArrSize) {
-            const App* e = (const App*)(b + hdr->dwAppArrOffset + (size_t)idx * hdr->dwAppEntrySize);
+            const App* e = entryAt(idx);
             if (fresh(e)) best = e;
         }
     }
-    if (!best && hdr->dwAppEntrySize) {
+    if (!best && hdrOk) {
         uint32_t n = (std::min)(hdr->dwAppArrSize, 4096u);
         for (uint32_t i = 0; i < n; ++i) {
-            const App* e = (const App*)(b + hdr->dwAppArrOffset + (size_t)i * hdr->dwAppEntrySize);
+            const App* e = entryAt(i);
+            if (!e) break;
             if (!fresh(e)) continue;
             if (!best || e->dwTime1 > best->dwTime1) best = e;
         }

@@ -7,6 +7,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <pdh.h>
+#include <pdhmsg.h>      // PDH_MORE_DATA, PDH_CSTATUS_* (pdh.h bindet sie nicht ein)
 #include <intrin.h>
 #include <shlobj.h>      // SHGetKnownFolderPath (analyzeDir: %APPDATA% im elevated Broker)
 #include <knownfolders.h>
@@ -24,6 +25,39 @@
 #include "stutter_analyzer.h"
 
 namespace lubroker {
+
+// GPU-3D-Last aus dem PDH-Zaehler "\GPU Engine(*engtype_3D)\Utilization Percentage".
+// Instanzname je Prozess UND Engine: pid_<PID>_luid_0x<High>_0x<Low>_phys_<N>_eng_<M>_engtype_3D.
+// Je Engine (luid+phys+eng) werden die Prozessanteile summiert, dann das MAXIMUM ueber die
+// Engines genommen - wie der Taskmanager ("busiest engine", Microsoft DirectX-Blog "GPUs in
+// the Task Manager"). Vorher: Summe ueber ALLE Engines und Grafikkarten (APU + Radeon addiert).
+// luidPrefix (z. B. L"luid_0x00000000_0x0001ABCD") beschraenkt auf einen Adapter, nullptr = alle.
+// Instanzen mit ungueltigem CStatus werden uebersprungen. false = keine gueltige Instanz.
+inline bool pdhGpu3dLast(PDH_HCOUNTER c, const wchar_t* luidPrefix, double& out) {
+    if (!c) return false;
+    DWORD bs = 0, cnt = 0;
+    PDH_STATUS st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bs, &cnt, nullptr);
+    if (((DWORD)st != PDH_MORE_DATA && st != ERROR_SUCCESS) || !bs) return false;
+    std::vector<uint8_t> buf(bs);
+    auto* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)buf.data();
+    if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bs, &cnt, items) != ERROR_SUCCESS) return false;
+    size_t pl = luidPrefix ? wcslen(luidPrefix) : 0;
+    std::map<std::wstring, double> jeEngine;
+    for (DWORD i = 0; i < cnt; ++i) {
+        DWORD cs = items[i].FmtValue.CStatus;
+        if (cs != PDH_CSTATUS_VALID_DATA && cs != PDH_CSTATUS_NEW_DATA) continue;
+        const wchar_t* nm = items[i].szName; if (!nm) continue;
+        const wchar_t* l = wcsstr(nm, L"luid_"); if (!l) continue;
+        const wchar_t* e = wcsstr(l, L"_engtype_");
+        std::wstring key = e ? std::wstring(l, e) : std::wstring(l);
+        if (pl && (key.size() < pl || _wcsnicmp(key.c_str(), luidPrefix, pl) != 0)) continue;
+        jeEngine[key] += items[i].FmtValue.doubleValue;
+    }
+    if (jeEngine.empty()) return false;
+    double mx = 0; for (auto& kv : jeEngine) mx = (std::max)(mx, kv.second);
+    out = (std::min)(100.0, (std::max)(0.0, mx));
+    return true;
+}
 
 // === Ruckler-Blackbox: Mess-Broker (--analyze-broker) ==============================
 // Explizite Mess-Session: Shell setzt wanted=1 im Kontroll-SHM und startet die
@@ -179,18 +213,10 @@ inline int runAnalyzeBroker() {
                 struct { unsigned int gpu, mem; } ut{};
                 if (nv.util && nv.util(nv.dev, &ut) == 0) s.gpuLoadPct = (int)(ut.gpu > 100 ? 100 : ut.gpu);
             }
-            if (s.gpuLoadPct < 0 && pc) {   // Fallback: Summe aller 3D-Engine-Instanzen (AMD/Intel)
+            if (s.gpuLoadPct < 0 && pc) {   // Fallback (AMD/Intel): busiest 3D-Engine ueber alle Adapter
                 PdhCollectQueryData(pq);
-                DWORD bs = 0, cnt = 0;
-                PdhGetFormattedCounterArrayW(pc, PDH_FMT_DOUBLE, &bs, &cnt, nullptr);
-                if (bs) {
-                    std::vector<uint8_t> buf(bs);
-                    auto* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)buf.data();
-                    if (PdhGetFormattedCounterArrayW(pc, PDH_FMT_DOUBLE, &bs, &cnt, items) == ERROR_SUCCESS) {
-                        double sum = 0; for (DWORD i = 0; i < cnt; ++i) sum += items[i].FmtValue.doubleValue;
-                        s.gpuLoadPct = (int)(sum > 100 ? 100 : sum + 0.5);
-                    }
-                }
+                double v = 0;
+                if (pdhGpu3dLast(pc, nullptr, v)) s.gpuLoadPct = (int)(v + 0.5);
             }
             MEMORYSTATUSEX ms{ sizeof(ms) };
             if (GlobalMemoryStatusEx(&ms)) s.ramMB = (int64_t)((ms.ullTotalPhys - ms.ullAvailPhys) / 1048576);
@@ -510,6 +536,14 @@ inline int runFpsBroker(const std::wstring& binDir) {
     std::set<uint32_t> netFam;
 
     // 60-Hz-Schreibschleife: aktivsten Praesentierer der letzten 0,5 s -> FPS ins SHM.
+    // Zeitbasis "jetzt" = QPC relativ zu trace.t0() (Events tragen QPC-Zeitstempel, ClientContext=1).
+    // Das 0,5-s-Fenster haengt bewusst am JUENGSTEN EVENT DES PROZESSES, nicht an der Uhr: eine
+    // Realtime-Session liefert Puffer erst nach bis zu 1 s aus (FlushTimer 0 = 1 s, Microsoft Learn
+    // EVENT_TRACE_PROPERTIES) - ein Uhr-Fenster waere oft halb leer. Die Uhr entscheidet nur, ob
+    // ein Prozess noch praesentiert: Eintraege ohne Present seit FPS_STALE_S fliegen raus (vorher
+    // fror die letzte Rate ein, und die Tabelle wuchs mit jeder je gesehenen PID).
+    const double FPS_STALE_S = 2.0, FPS_WIN_S = 0.5;
+    LARGE_INTEGER qpfL; QueryPerformanceFrequency(&qpfL);
     uint32_t startTick = GetTickCount(), lastFreshApp = GetTickCount();
     for (;;) {
         Sleep(16);
@@ -517,7 +551,7 @@ inline int runFpsBroker(const std::wstring& binDir) {
         uint32_t appTick = mem[6];   // App-Heartbeat @24
         if (appTick && (uint32_t)(now - appTick) < 3000) lastFreshApp = now;
         if ((uint32_t)(now - startTick) > 8000 && (uint32_t)(now - lastFreshApp) > 5000) break;   // App zu / OSD aus
-        double tmax = 0; int outFps = 0, outFtX100 = 0; uint32_t bestPid = 0;
+        int outFps = 0, outFtX100 = 0; uint32_t bestPid = 0;
         // Vordergrundfenster bevorzugen (wie RTSS' dwLastForegroundApp): sonst gewinnt
         // "wer praesentiert am meisten" - ein staerker praesentierender Hintergrundprozess
         // (Overlay/Browser/Launcher) schlaegt dann ein absichtlich niedriger limitiertes
@@ -528,19 +562,36 @@ inline int runFpsBroker(const std::wstring& binDir) {
         std::string fgKey = fgPid ? std::to_string(fgPid) : std::string();
         {
             std::lock_guard<std::mutex> lk(mx);
-            for (auto& [pid, e] : frames) if (!e.times.empty()) tmax = (std::max)(tmax, e.times.back());
-            auto countRecent = [&](const Frames& e) { int c = 0; for (int i = (int)e.times.size() - 1; i >= 0 && e.times[i] >= tmax - 0.5; --i) c++; return c; };
-            int bestC = 0;
+            // t0 steht fest, sobald das erste Event kam (vor dem ersten Eintrag, unter demselben Mutex)
+            double nowT = 0;
+            if (!frames.empty()) { LARGE_INTEGER q; QueryPerformanceCounter(&q); nowT = (double)(q.QuadPart - trace.t0()) / (double)qpfL.QuadPart; }
+            for (auto it = frames.begin(); it != frames.end();) {
+                double last = 0; for (double t : it->second.times) last = (std::max)(last, t);
+                if (it->second.times.empty() || nowT - last > FPS_STALE_S) it = frames.erase(it); else ++it;
+            }
+            // Rate = (Frames im Fenster - 1) / (t_letzter - t_erster): Abstaende statt Zeitpunkte
+            // zaehlen (vorher n/0,5 s mit beidseitig offenem Fenster -> systematisch ~2 fps zu hoch,
+            // nur gerade Zahlen). Vollstaendiger Durchlauf statt Abbruch beim ersten aelteren Wert:
+            // Puffer verschiedener Kerne koennen ausser der Reihe ankommen.
+            struct Rate { int n = 0; double fps = 0; };
+            auto rateOf = [&](const Frames& e) {
+                Rate r; double tl = 0; for (double t : e.times) tl = (std::max)(tl, t);
+                double tf = tl;
+                for (double t : e.times) if (t > tl - FPS_WIN_S) { r.n++; tf = (std::min)(tf, t); }
+                if (r.n >= 2 && tl > tf) r.fps = (r.n - 1) / (tl - tf);
+                return r;
+            };
             auto fgIt = fgKey.empty() ? frames.end() : frames.find(fgKey);
-            if (fgIt != frames.end() && (bestC = countRecent(fgIt->second)) >= 2) {
-                outFps = (int)(bestC / 0.5 + 0.5); outFtX100 = (int)(fgIt->second.ft.back() * 100 + 0.5); bestPid = fgPid;
+            Rate fr;
+            if (fgIt != frames.end() && (fr = rateOf(fgIt->second)).n >= 2 && fr.fps > 0) {
+                outFps = (int)(fr.fps + 0.5); outFtX100 = (int)(fgIt->second.ft.back() * 100 + 0.5); bestPid = fgPid;
             } else {
-                bestC = 0;
+                int bestC = 0;
                 for (auto& [pid, e] : frames) {
-                    int c = countRecent(e);
-                    if (c > bestC) { bestC = c; outFps = (int)(c / 0.5 + 0.5); outFtX100 = (int)(e.ft.back() * 100 + 0.5); bestPid = (uint32_t)atoi(pid.c_str()); }
+                    Rate r = rateOf(e);
+                    if (r.n > bestC && r.fps > 0) { bestC = r.n; outFps = (int)(r.fps + 0.5); outFtX100 = (int)(e.ft.back() * 100 + 0.5); bestPid = (uint32_t)atoi(pid.c_str()); }
                 }
-                if (bestC < 2) { outFps = 0; outFtX100 = 0; }
+                if (bestC < 2) { outFps = 0; outFtX100 = 0; bestPid = 0; }
             }
         }
         mem[0] = FPS_MAGIC; mem[1] = now; mem[2] = (uint32_t)outFps; mem[3] = (uint32_t)outFtX100; mem[4] = 0; mem[5] = bestPid;
@@ -689,6 +740,28 @@ inline int runSensorBroker(const std::wstring& binDir) {
     int esu = 16; { uint64_t u; if (rd("ioctl_read_msr", amd ? 0xC0010299 : 0x606, u)) esu = (int)((u >> 8) & 0x1f); }
     double jPerTick = 1.0 / pow(2.0, esu);
 
+    // AMD: Tctl -> Tdie. Einige Zen-1/Zen+-Modelle melden Tctl mit festem Versatz (Luefter-
+    // steuerung); Tabelle + Abgleich 1:1 aus Linux drivers/hwmon/k10temp.c (tctl_offset_table:
+    // Familie 0x17 UND Teilstring des CPU-Markennamens, Tdie = Tctl - Versatz).
+    int tctlOffset = 0;
+    if (amd) {
+        int r1[4] = { 0 }; __cpuid(r1, 1);
+        int fam = (r1[0] >> 8) & 0xF; if (fam == 0xF) fam += (r1[0] >> 20) & 0xFF;
+        char brand[49] = { 0 }; int rb[4] = { 0 }; __cpuid(rb, (int)0x80000000);
+        if ((unsigned)rb[0] >= 0x80000004u)
+            for (int i = 0; i < 3; ++i) { __cpuid(rb, (int)(0x80000002u + i)); memcpy(brand + i * 16, rb, 16); }
+        static const struct { const char* id; int off; } TCTL[] = {
+            { "AMD Ryzen 5 1600X", 20 }, { "AMD Ryzen 7 1700X", 20 }, { "AMD Ryzen 7 1800X", 20 },
+            { "AMD Ryzen 7 2700X", 10 }, { "AMD Ryzen Threadripper 19", 27 }, { "AMD Ryzen Threadripper 29", 27 } };
+        if (fam == 0x17) for (auto& t : TCTL) if (strstr(brand, t.id)) { tctlOffset = t.off; break; }
+    }
+    // Intel: Package-Temperatur (IA32_PACKAGE_THERM_STATUS 0x1B1) statt des Kerns, auf dem der
+    // Broker-Thread gerade laeuft. Nur mit CPUID.06H:EAX[6] (PTS, wie Linux coretemp); das
+    // PawnIO-Modul IntelMSR erlaubt 0x1B1 in seiner Lese-Freigabeliste. Ohne gueltigen Wert
+    // (Bit 31) bleibt der bisherige Kernwert (0x19C) als Rueckfall.
+    bool pkgTherm = false;
+    if (!amd) { int r6[4] = { 0 }; __cpuid(r6, 0); if (r6[0] >= 6) { __cpuid(r6, 6); pkgTherm = ((r6[0] >> 6) & 1) != 0; } }
+
     bool haveLastE = false; uint32_t lastE = 0; ULONGLONG lastT = 0; double watts = -1;
     uint32_t startTick = GetTickCount(), lastFreshApp = GetTickCount();
     for (;;) {
@@ -704,11 +777,15 @@ inline int runSensorBroker(const std::wstring& binDir) {
             if (rd("ioctl_read_smn", 0x00059800, r)) {
                 uint32_t raw = (uint32_t)r;
                 double t = (raw >> 21) * 0.125;
-                if (raw & 0x80000) t -= 49;
+                // -49 Grad bei CUR_TEMP_RANGE_SEL (Bit 19) ODER TJ_SEL (Bits 17:16 = 11b), wie k10temp
+                if ((raw & 0x80000) || (raw & 0x30000) == 0x30000) t -= 49;
+                t -= tctlOffset;
                 if (t > -20 && t < 150) { temp = t; haveTemp = true; }
             }
         } else {
-            if (rd("ioctl_read_msr", 0x19C, r)) {
+            if (pkgTherm && rd("ioctl_read_msr", 0x1B1, r) && ((uint32_t)r & 0x80000000)) {
+                temp = tjMax - (double)(((uint32_t)r >> 16) & 0x7f); haveTemp = true;
+            } else if (rd("ioctl_read_msr", 0x19C, r)) {
                 uint32_t raw = (uint32_t)r;
                 if (raw & 0x80000000) { temp = tjMax - (double)((raw >> 16) & 0x7f); haveTemp = true; }   // Reading-Valid-Bit
             }
