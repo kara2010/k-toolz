@@ -2593,6 +2593,14 @@ static void bcUnregisterWatchLink() {
 #define TIMER_REFOCUS 117   // one-shot kurz nach showMainWindow: Fokus nochmal ins WebView holen
 static NOTIFYICONDATAW g_nid{};
 static bool g_trayOn = false, g_quitting = false;
+// Infobereich-Symbol soll da sein (unabhaengig davon, ob es gerade angelegt ist). Startet der Explorer neu,
+// raeumt Windows alle Symbole ab und schickt "TaskbarCreated" - ohne Auswertung blieb unser Symbol bis zum
+// App-Neustart weg (Befund 05.12.2026: Explorer 15:24 neu, K-Toolz seit 09:57, kein Symbol). Ebenso kann
+// NIM_ADD beim Autostart fehlschlagen, wenn der Infobereich noch nicht bereit ist -> Wiederholung per Timer.
+static bool g_trayWanted = false;
+static UINT g_wmTaskbarCreated = 0;
+static int g_trayRetries = 0;
+#define TIMER_TRAYRETRY 125
 static bool g_pendingRestart = false;   // Komponenten-Update hat die Shell getauscht -> Neustart offen
 
 // Fenster, dem wir beim Hochholen den Fokus genommen haben (i.d.R. das Spiel) -
@@ -3054,7 +3062,13 @@ static void createTray() {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_SHELL_TRAY;
     { json s = loadSettings(); g_nid.hIcon = appIcon(s, GetSystemMetrics(SM_CXSMICON)); wcscpy_s(g_nid.szTip, appDisplayName(s).c_str()); }
+    g_trayWanted = true;
     g_trayOn = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+    if (g_trayOn) { if (g_trayRetries) bcLogStream("tray: Symbol angelegt (Versuch " + std::to_string(g_trayRetries + 1) + ")"); g_trayRetries = 0; KillTimer(g_hwnd, TIMER_TRAYRETRY); }
+    else if (g_trayRetries < 40) {   // bis ~2 Minuten: Infobereich beim Autostart noch nicht bereit
+        if (!g_trayRetries) bcLogStream("tray: NIM_ADD fehlgeschlagen (Fehler " + std::to_string(GetLastError()) + ") - versuche es erneut");
+        ++g_trayRetries; SetTimer(g_hwnd, TIMER_TRAYRETRY, 3000, nullptr);
+    } else bcLogStream("tray: Symbol nach 40 Versuchen nicht angelegt");
 }
 // Anzeigename + Icon auf Hauptfenster und Tray anwenden - beim Start und nach jedem
 // Wechsel der aktiven Module (set-app-settings mit activeModules).
@@ -3075,6 +3089,7 @@ static void applyIdentity() {
     }
 }
 static void destroyTray() {
+    g_trayWanted = false; g_trayRetries = 0; KillTimer(g_hwnd, TIMER_TRAYRETRY);
     if (!g_trayOn) return;
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     g_trayOn = false;
@@ -6309,8 +6324,11 @@ static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
 // Drag laeuft ueber -webkit-app-region:drag (styles.css) via WebView2-NonClientRegionSupport;
 // Resize ueber einen schmalen Host-Randstreifen (WebView2-Bounds leicht eingerueckt, Farbe =
 // App-Hintergrund #0f0f0f -> unsichtbar). window-state.json wie in Electron persistiert.
-static const int GRIP = 6;      // Seiten/unten
-static const int GRIP_TOP = 3;  // oben schmaler (darueber beginnt die Drag-Titlebar im UI)
+// Groesse aendern: links/rechts/unten ueber den UNSICHTBAREN Windows-Groessenrand (bleibt in WM_NCCALCSIZE
+// Nicht-Client-Flaeche, DPI-gerecht, ausserhalb des sichtbaren Fensters). Frueher lag dort ein sichtbarer
+// 6-px-Streifen in #0f0f0f, der neben der Seitenleiste (#141414) als Luecke links/unten auffiel (4K-Befund).
+// Nur oben bleibt ein schmaler Host-Streifen fuer das Ziehen nach oben, in Titelleistenfarbe -> unsichtbar.
+static const int GRIP_TOP = 3;
 
 static std::wstring windowStatePath() { return dataDir() + L"\\window-state.json"; }
 // In DIP-Koordinaten speichern (wie Electron) - sonst laufen die Werte bei DPI-Skalierung
@@ -6357,11 +6375,16 @@ static void queueWindowStateSave() { SetTimer(g_hwnd, TIMER_WINSTATE, 800, nullp
 static void placeWebView(HWND h) {
     if (!g_controller) return;
     RECT rc; GetClientRect(h, &rc);
-    if (!IsZoomed(h)) { rc.left += GRIP; rc.right -= GRIP; rc.top += GRIP_TOP; rc.bottom -= GRIP; }
+    if (!IsZoomed(h)) rc.top += GRIP_TOP;   // links/rechts/unten: unsichtbarer Windows-Rand ausserhalb der Client-Flaeche
     g_controller->put_Bounds(rc);
 }
 
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (g_wmTaskbarCreated && m == g_wmTaskbarCreated) {   // Explorer neu gestartet: Symbol neu anlegen
+        bcLogStream(std::string("tray: TaskbarCreated - Symbol ") + (g_trayWanted ? "wird neu angelegt" : "nicht gewuenscht"));
+        if (g_trayWanted) { g_trayOn = false; g_trayRetries = 0; createTray(); }
+        return 0;
+    }
     switch (m) {
     case WM_SHELL_LAUNCHWAKE:
         // Spielprozess ist beendet (Exit-Wait): sofort pruefen statt aufs Polling-Raster
@@ -6380,6 +6403,16 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;   // weiter zu DefWindowProc (Broadcast normal behandeln lassen)
     case WM_NCCALCSIZE: {   // BEIDE wParam-Faelle behandeln: beim initialen Fensteraufbau kommt
         auto* pr = (RECT*)l;   // FALSE - unbehandelt blieb da die System-Titelleiste stehen (Start im Fenster-Modus)
+        if (!IsZoomed(h)) {
+            // Fenster-Modus: Windows den Standardrahmen berechnen lassen (unsichtbarer Groessenrand links/rechts/
+            // unten bleibt Nicht-Client, Windows macht dort Hit-Test und Cursor selbst), dann die Titelleiste
+            // entfernen, indem die Oberkante zurueckgesetzt wird. rgrc[0] bzw. der RECT liegen in beiden
+            // wParam-Faellen am Anfang von l.
+            LONG oben = pr->top;
+            DefWindowProcW(h, m, w, l);
+            pr->top = oben;
+            return 0;
+        }
         if (IsZoomed(h)) {
             // Maximiert schlaegt Windows das Fenster inklusive unsichtbarem Rahmen vor -
             // es ragt auf allen Seiten ueber die Arbeitsflaeche hinaus, unten also in die
@@ -6418,13 +6451,16 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_NCHITTEST: {   // Resize-Griffe auf dem Host-Randstreifen (der Rest gehoert dem WebView2)
         LRESULT def = DefWindowProcW(h, m, w, l);
         if (def != HTCLIENT || IsZoomed(h)) return def;
+        // Links/rechts/unten liefert DefWindowProc schon HTLEFT/HTRIGHT/HTBOTTOM... (Nicht-Client-Rand).
+        // Hier landet nur noch der obere Host-Streifen: Ecken so breit wie der Windows-Rand.
         POINT p{ GET_X_LPARAM(l), GET_Y_LPARAM(l) }; ScreenToClient(h, &p);
         RECT rc; GetClientRect(h, &rc);
-        bool L = p.x < GRIP, R = p.x >= rc.right - GRIP, T = p.y < GRIP, B = p.y >= rc.bottom - GRIP;
-        if (T && L) return HTTOPLEFT; if (T && R) return HTTOPRIGHT;
-        if (B && L) return HTBOTTOMLEFT; if (B && R) return HTBOTTOMRIGHT;
-        if (T) return HTTOP; if (B) return HTBOTTOM; if (L) return HTLEFT; if (R) return HTRIGHT;
-        return HTCLIENT;
+        if (p.y >= GRIP_TOP) return HTCLIENT;
+        UINT dpi = GetDpiForWindow(h); if (!dpi) dpi = 96;
+        int ecke = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        if (p.x < ecke) return HTTOPLEFT;
+        if (p.x >= rc.right - ecke) return HTTOPRIGHT;
+        return HTTOP;
     }
     case WM_GETMINMAXINFO: {   // wie Electron: minWidth 700 / minHeight 500 (DPI-skaliert)
         auto* mmi = (MINMAXINFO*)l;
@@ -6468,6 +6504,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_TIMER:
         if (w == TIMER_WINSTATE) { KillTimer(h, TIMER_WINSTATE); saveWindowState(h, "aenderung"); return 0; }
+        if (w == TIMER_TRAYRETRY) { KillTimer(h, TIMER_TRAYRETRY); if (g_trayWanted && !g_trayOn) createTray(); return 0; }
         if (w == TIMER_LAUNCH) { launchTick(); spielAktivPush(); return 0; }
         if (w == TIMER_EXTWATCH) { extWatchTick(); spielAktivPush(); return 0; }
         if (w == TIMER_NETSTAT) { netStatTick(); return 0; }
@@ -7334,8 +7371,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     adoptInstallModules();   // Modulwahl des Installers (einmalig) - vor Titel/Icon/Reitern
     WNDCLASSW wc{}; wc.lpfnWndProc = wndProc; wc.hInstance = hInst; wc.lpszClassName = L"KToolzShell";
     wc.hIcon = appIcon(loadSettings(), GetSystemMetrics(SM_CXICON)); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);   // Anzeigename-Regel
-    wc.hbrBackground = CreateSolidBrush(RGB(15, 15, 15));   // #0f0f0f wie Electron (auch Farbe der Resize-Randstreifen)
+    wc.hbrBackground = CreateSolidBrush(RGB(20, 20, 20));   // #141414 = Titelleiste: der obere Greifstreifen ist damit unsichtbar
     RegisterClassW(&wc);
+    g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     // Fensterzustand wie Electron aus window-state.json (Position nur, wenn noch auf einem Monitor sichtbar)
     std::string stRoh = readFile(windowStatePath());
     json st = json::parse(stRoh, nullptr, false);

@@ -365,8 +365,12 @@ if (Test-Path $signtool) {
 } else { Write-Warning "signtool fehlt - EXE bleiben UNSIGNIERT (Smart App Control blockiert sie!)" }
 
 # 3) NSIS-Installer bauen
-$makensis = (Get-ChildItem "$env:LOCALAPPDATA\electron-builder\Cache\nsis" -Recurse -Filter makensis.exe | Select-Object -First 1).FullName
-if (-not $makensis) { throw "makensis.exe nicht gefunden" }
+# NSIS fest im Projekt (_testlab\tools\nsis, offizielles ZIP 3.11, SHA1 ef7ff767e5cbd9edd22add3a32c9b8f4500bb10d).
+# Frueher nur aus dem electron-builder-Zwischenspeicher - der wurde auf dem Entwicklungs-PC geleert
+# (05.12.2026), der Bau brach im letzten Schritt ab. Der Zwischenspeicher bleibt nur Rueckfall.
+$makensis = "$root\_testlab\tools\nsis\makensis.exe"
+if (-not (Test-Path $makensis)) { $makensis = (Get-ChildItem "$env:LOCALAPPDATA\electron-builder\Cache\nsis" -Recurse -Filter makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName }
+if (-not $makensis) { throw "makensis.exe nicht gefunden (_testlab\tools\nsis)" }
 Push-Location $shell
 & $makensis "/DVERSION=$version" "/DSRCDIR=stage" installer.nsi
 Pop-Location
