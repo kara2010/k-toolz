@@ -139,7 +139,11 @@ public:
 
         EVENT_TRACE_LOGFILEW lf{};
         lf.LoggerName = (LPWSTR)SESSION_NAME;
-        lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        // RAW_TIMESTAMP: Zeitstempel so liefern, wie die Session sie schreibt (ClientContext=1 = QPC).
+        // Ohne das rechnet ProcessTrace sie in Systemzeit (FILETIME) um - gemessen 06.12.2026:
+        // Frame-t gegen einen QPC-Nullpunkt ergab 1,34e10 s. Der ganze Code teilt aber durch die
+        // QPC-Frequenz und mischt mit QueryPerformanceCounter (FPS-Broker: Veraltet-Pruefung).
+        lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         lf.EventRecordCallback = &KernelTrace::onEventStatic;
         lf.Context = this;
         consumer_ = OpenTraceW(&lf);
@@ -270,6 +274,8 @@ private:
                 // Routinen-Dauern auf einem konstanten Sockel. Also den Sockel selbst
                 // herauskalibrieren statt Epochen zu raten: kleinste beobachtete Differenz =
                 // kuerzeste Routine (~0 us). Kalibrierfenster 30 s gegen Uhren-Drift (NTP).
+                // Seit RAW_TIMESTAMP (06.12.2026) laufen beide auf QPC, der Sockel ist ~0; die
+                // Kalibrierung bleibt als Absicherung (anderer Zeitstempel-Modus, alte Sessions).
                 int64_t rawDelta = h.TimeStamp.QuadPart - init;
                 if (rawDelta < winMin_) winMin_ = rawDelta;
                 if (epochOff_ == INT64_MAX) { epochOff_ = winMin_; winStart_ = h.TimeStamp.QuadPart; }

@@ -8914,11 +8914,53 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             std::wstring pf = analyzeDirW() + L"\\" + nb;
             bool da = GetFileAttributesW(pf.c_str()) != INVALID_FILE_ATTRIBUTES;
             pruef("C (mit Rechten) gemeldeter Bericht existiert", da, narrow(nb));
+            if (da) {   // gemeinsame Zeitachse: Sensor-Spur (4 Hz) muss die ganze Dauer abdecken
+                json r = json::parse(readFile(pf), nullptr, false);
+                double durS = r.is_object() ? r.value("durS", 0.0) : 0.0;
+                size_t ng = (r.is_object() && r.contains("tracks") && r["tracks"].contains("gpu") && r["tracks"]["gpu"].is_array()) ? r["tracks"]["gpu"].size() : 0;
+                double ft0 = (r.is_object() && r.contains("ftFull") && r["ftFull"].is_object()) ? r["ftFull"].value("t0", 0.0) : -1;
+                char ib[160]; sprintf_s(ib, "durS=%.0f gpuSpur=%.2fs frames=%llu ftFull.t0=%.3f", durS, ng * 0.25, (unsigned long long)(r.is_object() ? r.value("frames", 0ull) : 0ull), ft0);
+                pruef("C Sensor-Spur auf gemeinsamer Zeitachse (deckt Dauer ab)", durS > 0 && ng * 0.25 >= durS - 1.5 && ng * 0.25 <= durS + 1.5, ib);
+                unsigned long long nf = r.is_object() ? r.value("frames", 0ull) : 0ull;
+                if (nf) pruef("C Frame-Zeiten auf derselben Achse (0 < ftFull.t0 < Dauer)", ft0 > 0 && ft0 < durS + 1.0, ib);
+                else res += "INFO C keine Frames im Testfenster (kein Programm praesentierte)\n";
+            }
             if (da) DeleteFileW(pf.c_str());   // Testbericht nicht im Verlauf lassen
         } else pruef("C (ohne Rechte) Fehlercode Messquelle", m[9] == 100 && m[2] == 2, "mem9=" + std::to_string(m[9]) + " state=" + std::to_string(m[2]));
         m[17] = 0; m[2] = 0; m[15] = 0; m[63] = 0;
         UnmapViewOfFile(m);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res + (fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "alle ok\n"));
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-fps-proto") == 0) {
+        // FPS-Broker (PlainOSD) mit dem ECHTEN Code, unelevated: liefert er mit QPC-Zeitstempeln
+        // (RAW_TIMESTAMP) weiter eine plausible Rate? Laeuft schon ein Broker, wird nicht getestet.
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::wstring outF = std::wstring(tmp) + L"\\k-toolz-test.txt";
+        HANDLE sh = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 64, "Local\\KToolzOSDFps");
+        uint32_t* m = sh ? (uint32_t*)MapViewOfFile(sh, FILE_MAP_ALL_ACCESS, 0, 0, 0) : nullptr;
+        if (!m) { writeFile(outF, "FEHL SHM\n"); return 1; }
+        if (m[1] && (uint32_t)(GetTickCount() - m[1]) < 3000) { writeFile(outF, "ABBRUCH: FPS-Broker laeuft bereits (OSD an)\n"); return 1; }
+        m[6] = GetTickCount(); m[8] = 0;
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --fps-broker";
+        STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { writeFile(outF, "FEHL Start\n"); return 1; }
+        uint32_t maxFps = 0, pidAtMax = 0, samples = 0, mitRate = 0;
+        ULONGLONG t0 = GetTickCount64();
+        while (GetTickCount64() - t0 < 6000) {
+            m[6] = GetTickCount(); Sleep(100);
+            if (m[1] && (uint32_t)(GetTickCount() - m[1]) < 500) { ++samples; if (m[2]) ++mitRate; if (m[2] > maxFps) { maxFps = m[2]; pidAtMax = m[5]; } }
+        }
+        // Heartbeat einstellen -> Broker muss von selbst enden (8 s Anlauf + 5 s ohne App)
+        DWORD w = WaitForSingleObject(pi.hProcess, 20000);
+        if (w != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 9);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        char b[256]; sprintf_s(b, "Proben=%u mit Rate=%u maxFps=%u Prozess=%s; Broker endete selbst=%s\n", samples, mitRate, maxFps,
+                               pidAtMax ? luetw::pidExeName(pidAtMax).c_str() : "-", w == WAIT_OBJECT_0 ? "ja" : "NEIN");
+        std::string r = std::string(samples > 20 && maxFps > 0 && maxFps < 1000 && w == WAIT_OBJECT_0 ? "OK   " : "FEHL ") + b;
+        UnmapViewOfFile(m); CloseHandle(sh);
+        writeFile(outF, r);
         return 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-runcapture") == 0) {

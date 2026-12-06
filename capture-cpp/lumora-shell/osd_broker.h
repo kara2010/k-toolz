@@ -168,6 +168,14 @@ inline int runAnalyzeBroker() {
     // App keinen festen Ziel-PID vorgibt.
     std::mutex electMx; std::map<uint32_t, uint32_t> presentsByPid;
     luetw::PresentTrace pres(L"KToolzAnalyzePresent");
+    // EIN gemeinsamer Nullpunkt (QPC beim Broker-Start) fuer Present, Kernel und Sensor.
+    // Vorher setzte die Present-Session t0 erst beim ersten ZUGESTELLTEN Present, die Kernel-
+    // Session (bekam dann 0) beim ersten Kernel-Event und der Sensor "jetzt" - "Sekunde 12,3"
+    // hiess in jeder Quelle etwas anderes, Verdaechtige kamen aus dem falschen Zeitfenster
+    // (beim empfohlenen Start VOR dem Spiel um Sekunden bis Minuten). Beide Sessions liefern
+    // QPC-Zeitstempel (ClientContext=1), und t0 liegt vor jedem Event -> t > 0.
+    LARGE_INTEGER t0q; QueryPerformanceCounter(&t0q);
+    pres.setT0(t0q.QuadPart);
     bool presOk = pres.start([&](uint32_t pid, double t) {
         ana.pushFrame(pid, t);
         if (!pid) return;
@@ -187,7 +195,7 @@ inline int runAnalyzeBroker() {
         };
         sinks.diskIo = [&](double t, uint32_t bytes, double latMs) { ana.pushDisk(t, bytes, latMs); };
         sinks.proc = [&](double t, uint32_t pid, bool start) { ana.pushProc(t, pid, start); };
-        kernelOk = kt.start(std::move(sinks), pres.t0());
+        kernelOk = kt.start(std::move(sinks), t0q.QuadPart);
         if (!kernelOk) { mem[9] = kt.lastError(); }   // nicht fatal: Etappe-1-Analyse laeuft weiter
     }
 
@@ -207,7 +215,7 @@ inline int runAnalyzeBroker() {
         while (run.load()) {
             luana::SensorSample s{};
             QueryPerformanceCounter(&qpc);
-            int64_t base = pres.t0() ? pres.t0() : qpc.QuadPart;
+            const int64_t base = t0q.QuadPart;
             s.t = (double)(qpc.QuadPart - base) / (double)qpf.QuadPart;
             if (nv.dev) {
                 unsigned int v = 0;

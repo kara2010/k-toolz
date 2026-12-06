@@ -69,7 +69,11 @@ public:
 
         EVENT_TRACE_LOGFILEW lf{};
         lf.LoggerName = (LPWSTR)name_.c_str();
-        lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        // RAW_TIMESTAMP: Zeitstempel so liefern, wie die Session sie schreibt (ClientContext=1 = QPC).
+        // Ohne das rechnet ProcessTrace sie in Systemzeit (FILETIME) um - gemessen 06.12.2026:
+        // Frame-t gegen einen QPC-Nullpunkt ergab 1,34e10 s. Der ganze Code teilt aber durch die
+        // QPC-Frequenz und mischt mit QueryPerformanceCounter (FPS-Broker: Veraltet-Pruefung).
+        lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         lf.EventRecordCallback = &PresentTrace::onEventStatic;
         lf.Context = this;
         consumer_ = OpenTraceW(&lf);
