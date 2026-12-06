@@ -651,7 +651,10 @@ Section "Uninstall"
   ; von der App angelegte geplante Aufgaben (Broker) entfernen
   ; Erhoeht (eine UAC-Abfrage): die von der App angelegten Aufgaben lassen sich nur so entfernen.
   ; Lehnt der Nutzer ab, bleiben sie liegen - sie starten nichts von selbst (kein Ausloeser).
-  nsExec::Exec 'powershell -NoProfile -WindowStyle Hidden -Command "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @(\"-NoProfile\",\"-Command\",\"Get-ScheduledTask -TaskName K-Toolz-FPS,K-Toolz-Sensors,K-Toolz-Analyze,LumoraOSD-FPS,LumoraOSD-Sensors,LumoraOSD-Analyze -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:0\")"'
+  ; Dazu die geschuetzte Broker-Kopie dieses Benutzers (%ProgramFiles%\K-Toolz\<SID>, nur fuer Admins
+  ; beschreibbar) und den K-Toolz-Ordner, falls leer. Ohne '$' im Befehl: die aeussere PowerShell
+  ; wuerde ihn sonst schon nicht-erhoeht aufloesen. Backtick-Zeichenkette, weil ' vorkommt.
+  nsExec::Exec `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @(\"-NoProfile\",\"-Command\",\"Get-ScheduledTask -TaskName K-Toolz-FPS,K-Toolz-Sensors,K-Toolz-Analyze,LumoraOSD-FPS,LumoraOSD-Sensors,LumoraOSD-Analyze -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:0; Remove-Item -LiteralPath ([IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'),'K-Toolz',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) -Recurse -Force -ErrorAction SilentlyContinue; try { [IO.Directory]::Delete([IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'),'K-Toolz')) } catch {}\")"`
   RMDir /r "$INSTDIR"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\k-toolz"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\lumora"

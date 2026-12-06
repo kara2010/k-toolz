@@ -23,6 +23,7 @@
 #include "etw_kernel.h"
 #include "etw_net.h"
 #include "stutter_analyzer.h"
+#include "broker_copy.h"
 
 namespace lubroker {
 
@@ -76,14 +77,15 @@ inline std::wstring analyzeDir() {   // %APPDATA%\lumora\analyze (elevated: Know
     PWSTR p = nullptr; std::wstring d;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p)) && p) { d = p; CoTaskMemFree(p); }
     d += (GetFileAttributesW((d + L"\\K-Toolz").c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW((d + L"\\lumora").c_str()) != INVALID_FILE_ATTRIBUTES) ? L"\\lumora\\analyze" : L"\\K-Toolz\\analyze";   // wie dataDir(): alter Ordner nur bis zum Umzug
-    CreateDirectoryW((d.substr(0, d.find_last_of(L'\\'))).c_str(), nullptr);
-    CreateDirectoryW(d.c_str(), nullptr);
+    { lucopy::UserFsScope us;   // im Benutzerordner nur mit Benutzerrechten (Junction-Schutz)
+      CreateDirectoryW((d.substr(0, d.find_last_of(L'\\'))).c_str(), nullptr);
+      CreateDirectoryW(d.c_str(), nullptr); }
     return d;
 }
-inline std::string readSmallFile(const std::wstring& p) {
+inline std::string readSmallFile(const std::wstring& p, size_t maxBytes = 65536) {
     FILE* f = nullptr; _wfopen_s(&f, p.c_str(), L"rb"); if (!f) return "";
     std::string s; char buf[4096]; size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) { s.append(buf, n); if (s.size() > maxBytes) { s.clear(); break; } }   // Deckel: Datei liegt im Benutzerordner
     fclose(f); return s;
 }
 
@@ -108,8 +110,9 @@ inline int runAnalyzeBroker() {
 
     std::wstring dir = analyzeDir();
     std::wstring curDir = dir + L"\\current";
-    CreateDirectoryW(curDir.c_str(), nullptr);
-    DeleteFileW((curDir + L"\\findings.jsonl").c_str());
+    { lucopy::UserFsScope us;   // Benutzerordner: nur mit Benutzerrechten (eine Junction auf Systemordner bringt nichts)
+      CreateDirectoryW(curDir.c_str(), nullptr);
+      DeleteFileW((curDir + L"\\findings.jsonl").c_str()); }
     bool presentOnly = (mem[19] & 1) != 0;   // Selbsttest-Modus A: ohne Kernel-Provider
 
     // --- NVML lokal laden (eigener Prozess; Klon des Shell-Musters main.cpp L2753) ---
@@ -151,7 +154,7 @@ inline int runAnalyzeBroker() {
     luana::StutterAnalyzer& ana = *anaPtr;
     std::atomic<uint32_t> spikeCount{ 0 }, lastFindingId{ 0 };
     FILE* jsonl = nullptr;
-    _wfopen_s(&jsonl, (curDir + L"\\findings.jsonl").c_str(), L"ab");
+    { lucopy::UserFsScope us; _wfopen_s(&jsonl, (curDir + L"\\findings.jsonl").c_str(), L"ab"); }   // Handle bleibt danach nutzbar
     luetw::KernelTrace kt;
     luana::StutterAnalyzer::Config cfg;
     cfg.targetPid = mem[18];   // 0 = automatisch waehlen
@@ -327,8 +330,12 @@ inline int runAnalyzeBroker() {
     if (!ana.findings().empty() && !agg.empty()) { verdictKey = agg[0].kind; verdictName = agg[0].name; verdictHits = agg[0].hits; }
 
     // Bericht zusammensetzen (manuelles JSON, BOM-frei; Kontext der Shell einbetten)
-    std::string ctx = readSmallFile(curDir + L"\\context.json");
-    if (ctx.empty() || ctx[0] != '{') ctx = "{}";
+    // Kontext der Shell: Datei im Benutzerordner -> mit Benutzerrechten lesen, als JSON-Objekt
+    // pruefen und NEU serialisieren (vorher wurde ungeprueft eingebettet, sobald '{' vorn stand).
+    std::string ctx;
+    { lucopy::UserFsScope us; ctx = readSmallFile(curDir + L"\\context.json"); }
+    { nlohmann::json cj = nlohmann::json::parse(ctx, nullptr, false);
+      ctx = (cj.is_object()) ? cj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) : "{}"; }
     SYSTEMTIME lt; GetLocalTime(&lt);
     char ts[32]; sprintf_s(ts, "%04d%02d%02d-%02d%02d%02d", lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond);
     char head[1024];
@@ -393,6 +400,7 @@ inline int runAnalyzeBroker() {
     // (die Blackbox!) zugleich verloren. Gleiche Fehlerklasse wie writeFile in main.cpp.
     bool repOk = false;
     {
+        lucopy::UserFsScope us;   // Bericht + Aufraeumen im Benutzerordner nur mit Benutzerrechten
         std::wstring repPath = dir + L"\\report-" + std::wstring(ts, ts + strlen(ts)) + L".json";
         std::wstring tmpPath = repPath + L".neu";
         FILE* f = nullptr; _wfopen_s(&f, tmpPath.c_str(), L"wb");
@@ -404,6 +412,7 @@ inline int runAnalyzeBroker() {
         }
     }
     if (repOk) {
+        lucopy::UserFsScope us;
         DeleteFileW((curDir + L"\\findings.jsonl").c_str());
         DeleteFileW((curDir + L"\\context.json").c_str());
     } else mem[9] = 210;   // Bericht nicht geschrieben - findings.jsonl bleibt als Blackbox liegen
@@ -670,7 +679,8 @@ inline int runFpsBroker(const std::wstring& binDir) {
                 if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ad)) && ad) { dp = ad; CoTaskMemFree(ad); }
                 dp += (GetFileAttributesW((dp + L"\\K-Toolz").c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW((dp + L"\\lumora").c_str()) != INVALID_FILE_ATTRIBUTES) ? L"\\lumora\\net-diagnose.txt" : L"\\K-Toolz\\net-diagnose.txt";
                 // Erste Zeile eines Laufs ueberschreibt die Datei: sie wuchs sonst mit jedem Start weiter (real 1,2 MB)
-                FILE* f = nullptr; _wfopen_s(&f, dp.c_str(), diagZeilen == 1 ? L"w" : L"a");
+                FILE* f = nullptr;
+                { lucopy::UserFsScope us; _wfopen_s(&f, dp.c_str(), diagZeilen == 1 ? L"w" : L"a"); }   // Benutzerordner: nur Benutzerrechte
                 if (f) {
                     std::string fam; for (uint32_t p2 : netFam) { if (!fam.empty()) fam += ","; fam += std::to_string(p2); }
                     std::string line = "tick=" + std::to_string(now) + " ziel=" + std::to_string(netPid)
@@ -701,6 +711,10 @@ static const uint32_t SENSE_MAGIC = 0x4C4F5345;   // 'LOSE'
 
 // PawnIO-Modul (.bin) fuer diese CPU suchen: neben der Shell, sonst hoeher / stage.
 inline std::wstring findSensorModule(const std::wstring& binDir, const std::wstring& name) {
+    // Laeuft der Broker aus der geschuetzten Kopie, NUR deren Ordner: das Modul wird in den
+    // Kernel-Treiber geladen - die Suche nach oben fuehrte sonst aus dem geschuetzten Ordner heraus.
+    { wchar_t me[MAX_PATH]; if (GetModuleFileNameW(nullptr, me, MAX_PATH) && lucopy::inProtectedRoot(me)) {
+        std::wstring d = me; return d.substr(0, d.find_last_of(L'\\')) + L"\\" + name; } }
     for (const std::wstring& d : { binDir, binDir + L"\\..", binDir + L"\\..\\..\\..\\..", binDir + L"\\stage" }) {
         std::wstring p = d + L"\\" + name;
         if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;

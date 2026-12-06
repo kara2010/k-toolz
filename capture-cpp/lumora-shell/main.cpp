@@ -4695,17 +4695,30 @@ static std::map<std::wstring, bool> g_schtaskCache;
 static bool schtaskPresent(const wchar_t* task) {
     ULONGLONG t0 = GetTickCount64();
     std::string out = runCaptureOutput(
-        std::wstring(L"powershell -NoProfile -Command \"(Get-ScheduledTask -TaskName '") + task +
-        L"' -ErrorAction SilentlyContinue).Actions.Execute\"", 8000);
+        std::wstring(L"powershell -NoProfile -Command \"$x=(Get-ScheduledTask -TaskName '") + task +
+        L"' -ErrorAction SilentlyContinue).Actions; if ($x) { $x.Execute + '|' + $x.Arguments }\"", 8000);
     // Dauer festhalten: auf schwacher Hardware brauchte allein der PowerShell-Start ~8s,
     // bei einem Anwender kam offenbar nie etwas zurueck - genau das soll im Log sichtbar sein.
     ULONGLONG ms = GetTickCount64() - t0;
     if (ms > 2000 || out.empty()) bcLogStream("schtaskPresent(" + narrow(task) + "): " + std::to_string(ms) + "ms, Ausgabe " + (out.empty() ? "LEER" : "ok"));
     while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+    // Eingerichtet heisst (Pruefbericht StutterHunter H1): die Aufgabe startet die GESCHUETZTE
+    // Kopie (broker_copy.h) mit --quelle <diese exe>, und die Kopie kann diese exe bedienen
+    // (gleicher Stand oder gleich signiert -> Selbstaktualisierung). Alte Aufgaben, die noch die
+    // exe im Benutzerprofil starten, gelten als nicht eingerichtet -> einmal neu einrichten.
     bool da = false;
     if (!out.empty()) {
         wchar_t exeW[MAX_PATH]; GetModuleFileNameW(nullptr, exeW, MAX_PATH);
-        da = _wcsicmp(widen(out).c_str(), exeW) == 0;
+        std::wstring o = widen(out), kopie = lucopy::protectedExe();
+        size_t bar = o.find(L'|');
+        std::wstring ex = bar == std::wstring::npos ? o : o.substr(0, bar), ar = bar == std::wstring::npos ? L"" : o.substr(bar + 1);
+        std::wstring soll = L"--quelle \"" + std::wstring(exeW) + L"\"";
+        auto lower = [](std::wstring v) { for (auto& c : v) c = (wchar_t)towlower(c); return v; };
+        da = !kopie.empty() && _wcsicmp(ex.c_str(), kopie.c_str()) == 0
+             && lower(ar).find(lower(soll)) != std::wstring::npos
+             && lucopy::copyServes(kopie, exeW);
+        if (!da && _wcsicmp(ex.c_str(), exeW) == 0) bcLogStream("schtaskPresent(" + narrow(task) + "): alte Aufgabe startet die exe im Benutzerprofil - wird neu eingerichtet (geschuetzte Kopie)");
+        else if (!da && !kopie.empty() && _wcsicmp(ex.c_str(), kopie.c_str()) == 0) bcLogStream("schtaskPresent(" + narrow(task) + "): geschuetzte Kopie kann diese exe nicht bedienen (anderer Stand, nicht gleich signiert) - wird neu eingerichtet");
     }
     { std::lock_guard<std::mutex> lk(g_schtaskMx); g_schtaskCache[task] = da; }
     return da;
@@ -4736,6 +4749,32 @@ static bool fpsTaskPresent()   { return schtaskPresent(L"K-Toolz-FPS"); }
 static const wchar_t* const kUnregisterLegacy =
     L"Get-ScheduledTask -TaskName 'LumoraOSD-FPS','LumoraOSD-Sensors','LumoraOSD-Analyze' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue; "
     L"Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -match '\\\\lumora-(shell|capture-native|media-relay|elevate)\\.exe$' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; ";
+// PowerShell-Baustein fuer die ERHOEHTEN Registrierungen (H1): diese exe + PawnIO-Module in den
+// geschuetzten Ordner %ProgramFiles%\K-Toolz\<SID> kopieren und $kx (Kopie) / $kq (Quelle) setzen.
+// Ist die App selbst gueltig signiert, wird die Signatur der Quelle UND der Kopie auf genau
+// dieses Zertifikat geprueft (kein Tausch zwischen UAC-Bestaetigung und Kopieren). Die laufende
+// alte Kopie (z. B. FPS-Broker) wird nur umbenannt - eine laufende exe darf man umbenennen.
+static std::wstring psBrokerCopy() {
+    auto q = [](std::wstring v) { size_t p = 0; while ((p = v.find(L'\'', p)) != std::wstring::npos) { v.insert(p, 1, L'\''); p += 2; } return v; };
+    wchar_t exeW[MAX_PATH]; GetModuleFileNameW(nullptr, exeW, MAX_PATH);
+    std::wstring src = exeW, srcDir = src.substr(0, src.find_last_of(L'\\')), dst = lucopy::protectedDir();
+    std::wstring th = widen(lucopy::signerThumbprint(src));
+    auto sigCheck = [&](const std::wstring& pathExpr, const std::wstring& onFail) {
+        return th.empty() ? std::wstring() :
+            L"$sg=Get-AuthenticodeSignature -LiteralPath " + pathExpr + L"; if ($sg.Status -ne 'Valid' -or $sg.SignerCertificate.Thumbprint -ne '" + th + L"') { " + onFail + L"throw 'K-Toolz: Signatur passt nicht' }; ";
+    };
+    return L"$kq='" + q(src) + L"'; $kd='" + q(dst) + L"'; New-Item -ItemType Directory -Force -Path $kd | Out-Null; "
+        + sigCheck(L"$kq", L"")
+        + L"$kx=Join-Path $kd 'k-toolz.exe'; Copy-Item -LiteralPath $kq -Destination ($kx+'.neu') -Force; "
+        + sigCheck(L"($kx+'.neu')", L"Remove-Item -LiteralPath ($kx+'.neu') -Force; ")
+        + L"if (Test-Path -LiteralPath $kx) { Move-Item -LiteralPath $kx -Destination (Join-Path $kd ('k-toolz.alt-' + [guid]::NewGuid().ToString('N') + '.exe')) -Force }; "
+          L"Move-Item -LiteralPath ($kx+'.neu') -Destination $kx -Force; "
+          L"foreach ($m in 'AMDFamily17.bin','IntelMSR.bin') { $mq=Join-Path '" + q(srcDir) + L"' $m; if (Test-Path -LiteralPath $mq) { Copy-Item -LiteralPath $mq -Destination (Join-Path $kd $m) -Force } }; ";
+}
+// Aktion der Aufgabe: geschuetzte Kopie mit Modus + --quelle (PowerShell-Ausdruck)
+static std::wstring psBrokerAction(const wchar_t* var, const wchar_t* mode) {
+    return std::wstring(L"$") + var + L"=New-ScheduledTaskAction -Execute $kx -Argument ('" + mode + L" --quelle \"' + $kq + '\"'); ";
+}
 static void migrateLegacyTasks() {
     std::thread([]() {
         for (const wchar_t* alt : { L"LumoraOSD-FPS", L"LumoraOSD-Sensors", L"LumoraOSD-Analyze" })
@@ -4774,8 +4813,8 @@ static void netEnsureTask() {
         }
         auto q = [](std::wstring s) { size_t p = 0; while ((p = s.find(L'\'', p)) != std::wstring::npos) { s.insert(p, 1, L'\''); p += 2; } return s; };
         wchar_t exeW[MAX_PATH]; GetModuleFileNameW(nullptr, exeW, MAX_PATH);
-        std::wstring inner = std::wstring(kUnregisterLegacy) +
-            L"$a=New-ScheduledTaskAction -Execute '" + q(exeW) + L"' -Argument '--fps-broker'; "
+        (void)exeW;
+        std::wstring inner = std::wstring(kUnregisterLegacy) + psBrokerCopy() + psBrokerAction(L"a", L"--fps-broker") +
             L"$p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive; "
             L"$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; "
             L"Register-ScheduledTask -TaskName 'K-Toolz-FPS' -Description 'K-Toolz (PlainOSD / Netzwerk-Statistik): FPS- und Netzwerk-Messung über Windows-ETW. Startet nur auf Anforderung der App, kein Autostart.' -Action $a -Principal $p -Settings $s -Force";
@@ -4856,13 +4895,14 @@ static void ensureOsdSetup() {
             std::wstring desc = (arg == L"--fps-broker")
                 ? L"K-Toolz (PlainOSD): FPS-Messung über Windows-ETW. Startet nur auf Anforderung der App, kein Autostart."
                 : L"K-Toolz (PlainOSD): CPU-Sensoren (Temperatur, Verbrauch) über den PawnIO-Treiber. Startet nur mit dem OSD, kein Autostart.";
-            return std::wstring(v.empty() ? kUnregisterLegacy : L"") + L"$a" + v + L"=New-ScheduledTaskAction -Execute '" + exe + L"' -Argument '" + arg + L"'; "
+            return std::wstring(v.empty() ? kUnregisterLegacy : L"") + psBrokerAction((L"a" + v).c_str(), arg.c_str()) +
                    L"$p" + v + L"=New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive; "
                    L"$s" + v + L"=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; "
                    L"Register-ScheduledTask -TaskName '" + task + L"' -Description '" + desc + L"' -Action $a" + v + L" -Principal $p" + v + L" -Settings $s" + v + L" -Force";
         };
         std::vector<std::wstring> ps;
         if (needPawnio) ps.push_back(L"Start-Process -FilePath '" + q(setupExe) + L"' -ArgumentList '-install','-silent' -Wait");
+        if (needFps || needSense || needPawnio) ps.push_back(psBrokerCopy());   // geschuetzte Kopie fuer beide Aufgaben (H1)
         if (needFps)    ps.push_back(taskPs(L"K-Toolz-FPS", L"--fps-broker", L""));
         if (needSense || needPawnio) ps.push_back(taskPs(L"K-Toolz-Sensors", L"--sensor-broker", L"2"));
         std::wstring inner; for (size_t i = 0; i < ps.size(); ++i) { if (i) inner += L"; "; inner += ps[i]; }
@@ -5088,8 +5128,8 @@ static void ensureAnalyzeSetup() {
         }
         auto q = [](std::wstring s) { size_t p = 0; while ((p = s.find(L'\'', p)) != std::wstring::npos) { s.insert(p, 1, L'\''); p += 2; } return s; };
         wchar_t exeW[MAX_PATH]; GetModuleFileNameW(nullptr, exeW, MAX_PATH);
-        std::wstring inner = std::wstring(kUnregisterLegacy) +
-            L"$a=New-ScheduledTaskAction -Execute '" + q(exeW) + L"' -Argument '--analyze-broker'; "
+        (void)exeW;
+        std::wstring inner = std::wstring(kUnregisterLegacy) + psBrokerCopy() + psBrokerAction(L"a", L"--analyze-broker") +
             L"$p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive; "
             L"$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; "
             L"Register-ScheduledTask -TaskName 'K-Toolz-Analyze' -Description 'K-Toolz (StutterHunter): Mess-Broker von StutterHunter (Frametimes, Treiber-Latenzen, Prozesslast über Windows-ETW). Startet nur für eine Messung, kein Autostart.' -Action $a -Principal $p -Settings $s -Force";
@@ -8048,6 +8088,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring bd = exe; bd = bd.substr(0, bd.find_last_of(L'\\')) + L"\\bin";
         if (GetFileAttributesW((bd + L"\\PresentMon.exe").c_str()) == INVALID_FILE_ATTRIBUTES) bd = bd.substr(0, bd.find_last_of(L'\\'));   // Dev: exe-Ordner
+        // Geschuetzte Broker-Kopie (broker_copy.h): DLLs nur aus System32 (eine fremde DLL im
+        // exe-Ordner wurde sonst mit Adminrechten geladen) und Selbstaktualisierung aus der
+        // installierten exe (--quelle), nur bei gleicher gueltiger Signatur.
+        for (int i = 1; i < ac; ++i) if (wcscmp(av[i], L"--fps-broker") == 0 || wcscmp(av[i], L"--sensor-broker") == 0 || wcscmp(av[i], L"--analyze-broker") == 0) {
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+            std::wstring quelle;
+            for (int k = 1; k + 1 < ac; ++k) if (wcscmp(av[k], L"--quelle") == 0) quelle = av[k + 1];
+            std::string log;
+            bool neuGestartet = lucopy::selfUpdate(quelle, log);
+            if (!log.empty() && lucopy::inProtectedRoot(exe)) {   // Protokoll im geschuetzten Ordner (klein gehalten)
+                std::wstring lp = std::wstring(exe).substr(0, std::wstring(exe).find_last_of(L'\\')) + L"\\broker.log";
+                WIN32_FILE_ATTRIBUTE_DATA fa{};
+                bool gross = GetFileAttributesExW(lp.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 65536;
+                FILE* lf = nullptr; _wfopen_s(&lf, lp.c_str(), gross ? L"w" : L"a");
+                if (lf) { SYSTEMTIME t; GetLocalTime(&t); fprintf(lf, "%04d-%02d-%02d %02d:%02d:%02d %ls: %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, av[i], log.c_str()); fclose(lf); }
+            }
+            if (neuGestartet) { LocalFree(av); return 0; }
+            break;
+        }
         for (int i = 1; i < ac; ++i) {
             if (wcscmp(av[i], L"--fps-broker") == 0) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); return lubroker::runFpsBroker(bd); }
             if (wcscmp(av[i], L"--sensor-broker") == 0) return lubroker::runSensorBroker(bd);   // PawnIO CPU-Temp/-Power
@@ -8961,6 +9020,74 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         std::string r = std::string(samples > 20 && maxFps > 0 && maxFps < 1000 && w == WAIT_OBJECT_0 ? "OK   " : "FEHL ") + b;
         UnmapViewOfFile(m); CloseHandle(sh);
         writeFile(outF, r);
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-broker-copy") == 0) {
+        // Geschuetzte Broker-Kopie (H1), ohne Adminrechte pruefbar: Signaturvergleich, Tausch in einem
+        // Temp-Ordner, eingeschraenkter Token, erzeugte PowerShell-Bausteine (Parser-Pruefung extern).
+        // Stellvertreter fuer "gleich signiert": zwei signierte K-Toolz-Setups aus argv (Pfad A, B),
+        // fuer "fremd signiert" argv C, fuer "unsigniert" diese Testbuild-exe.
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const std::string& n, bool ok, const std::string& info) { res += (ok ? "OK   " : "FEHL ") + n + (info.empty() ? "" : "  -> " + info) + "\n"; if (!ok) ++fehler; };
+        std::wstring A, Bv, C;
+        for (int k = 1; k + 1 < argc; ++k) { if (!wcscmp(argv[k], L"--a")) A = argv[k + 1]; if (!wcscmp(argv[k], L"--b")) Bv = argv[k + 1]; if (!wcscmp(argv[k], L"--c")) C = argv[k + 1]; }
+        wchar_t me[MAX_PATH]; GetModuleFileNameW(nullptr, me, MAX_PATH);
+        std::string g;
+        pruef("Signatur A gueltig", !lucopy::signerThumbprint(A).empty(), lucopy::signerThumbprint(A));
+        pruef("A->B gleich signiert: erlaubt", lucopy::updateAllowed(A, Bv, g), g);
+        pruef("A->C fremd signiert: verweigert", !lucopy::updateAllowed(A, C, g), g);
+        pruef("A->Testbuild unsigniert: verweigert", !lucopy::updateAllowed(A, me, g), g);
+        pruef("Testbuild als Kopie: nie Selbstaktualisierung", !lucopy::updateAllowed(me, A, g), g);
+        pruef("copyServes: gleiche Datei", lucopy::copyServes(me, me), "");
+        pruef("copyServes: unsignierte Kopie, andere exe -> nein", !lucopy::copyServes(me, A), "");
+        // Tausch im Temp-Ordner
+        std::wstring d = std::wstring(tmp) + L"\\ktz-copytest";
+        CreateDirectoryW(d.c_str(), nullptr);
+        std::wstring self = d + L"\\k-toolz.exe";
+        auto frisch = [&]() { WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) { do if (fd.cFileName[0] != L'.') DeleteFileW((d + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(h, &fd)); FindClose(h); }
+            CopyFileW(A.c_str(), self.c_str(), FALSE); };
+        frisch(); std::string log;
+        lucopy::selfUpdateAt(self, Bv, log, false);
+        pruef("Tausch gleich signiert: Kopie = neue Version", lucopy::fileSha256(self) == lucopy::fileSha256(Bv), log);
+        { WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((d + L"\\k-toolz.alt-*.exe").c_str(), &fd); bool alt = h != INVALID_HANDLE_VALUE; if (alt) FindClose(h);
+          pruef("Tausch: alte Version beiseitegelegt, kein .neu-Rest", alt && GetFileAttributesW((d + L"\\k-toolz.neu.exe").c_str()) == INVALID_FILE_ATTRIBUTES, ""); }
+        frisch(); log.clear(); lucopy::selfUpdateAt(self, C, log, false);
+        pruef("Tausch fremd signiert: Kopie unveraendert", lucopy::fileSha256(self) == lucopy::fileSha256(A) && GetFileAttributesW((d + L"\\k-toolz.neu.exe").c_str()) == INVALID_FILE_ATTRIBUTES, log);
+        frisch(); log.clear(); lucopy::selfUpdateAt(self, me, log, false);
+        pruef("Tausch unsigniert: Kopie unveraendert", lucopy::fileSha256(self) == lucopy::fileSha256(A), log);
+        frisch(); log.clear(); lucopy::selfUpdateAt(self, A, log, false);
+        pruef("Gleicher Stand: nichts zu tun", log.empty() && lucopy::fileSha256(self) == lucopy::fileSha256(A), log);
+        frisch(); log.clear(); lucopy::selfUpdateAt(self, Bv, log, false);   // alt-Datei liegt jetzt
+        log.clear(); lucopy::selfUpdateAt(self, Bv, log, false);              // naechster Lauf raeumt sie weg
+        { WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((d + L"\\k-toolz.alt-*.exe").c_str(), &fd); bool alt = h != INVALID_HANDLE_VALUE; if (alt) FindClose(h);
+          pruef("Reste frueherer Tausche werden aufgeraeumt", !alt, ""); }
+        frisch(); DeleteFileW(self.c_str()); DeleteFileW((d + L"\\k-toolz.exe").c_str()); RemoveDirectoryW(d.c_str());
+        // Eingeschraenkter Token
+        {
+            lucopy::UserFsScope us;
+            HANDLE tt = nullptr; bool med = false, admDeny = true;
+            if (us.active() && OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt)) {
+                BYTE b[512]; DWORD n = 0;
+                if (GetTokenInformation(tt, TokenIntegrityLevel, b, sizeof(b), &n)) {
+                    PSID sid = ((TOKEN_MANDATORY_LABEL*)b)->Label.Sid;
+                    med = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) == SECURITY_MANDATORY_MEDIUM_RID;
+                }
+                BYTE adm[SECURITY_MAX_SID_SIZE]; DWORD an = sizeof(adm); CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adm, &an);
+                BOOL ist = FALSE; CheckTokenMembership(tt, adm, &ist); admDeny = !ist;
+                CloseHandle(tt);
+            }
+            std::wstring tf = std::wstring(tmp) + L"\\ktz-scope-test.txt";
+            bool schreibt = writeFile(tf, "x"); DeleteFileW(tf.c_str());
+            pruef("UserFsScope: aktiv, mittlere Integritaet, Administratoren nicht wirksam", us.active() && med && admDeny, "");
+            pruef("UserFsScope: Benutzerordner weiter beschreibbar", schreibt, "");
+        }
+        // PowerShell-Bausteine fuer die externe Parser-Pruefung ausgeben
+        std::wstring ps = std::wstring(kUnregisterLegacy) + psBrokerCopy() + psBrokerAction(L"a", L"--analyze-broker")
+            + L"$p=New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive; ";
+        { std::string u8 = narrow(ps); writeFile(std::wstring(tmp) + L"\\k-toolz-test-ps.txt", u8); }
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res + (fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "alle ok\n"));
         return 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-runcapture") == 0) {
