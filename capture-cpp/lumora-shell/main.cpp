@@ -7967,14 +7967,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         return 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-launch") == 0) {
-        // Selbsttest der Spielstart-Bausteine mit ECHTEN Pfaden dieses Systems.
-        std::string aid = lulaunch::steamAppIdForExe(L"c:/program files (x86)/steam\\steamapps\\common\\Teardown\\teardown.exe");
-        std::wstring aumid = lulaunch::xboxAumidForGame(L"C:\\XboxGames\\Beispielspiel\\Content\\beispielspiel.exe");
+        // Selbsttest der Spielstart-Bausteine. Echte Pfade kommen als Argumente (nichts davon im Code):
+        //   --test-launch [<Steam-Spiel-exe> [<Xbox-Spiel-exe> [<Steam-AppId>]]]
+        // Ohne Argumente laufen neutrale Beispielpfade (Ergebnis dann erwartungsgemaess FEHLT).
+        std::wstring steamExe = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Beispielspiel\\beispielspiel.exe";
+        std::wstring xboxExe = L"C:\\XboxGames\\Beispielspiel\\Content\\beispielspiel.exe";
+        std::string appIdTest = "0";
+        if (i + 1 < argc && argv[i + 1][0] != L'-') steamExe = argv[i + 1];
+        if (i + 2 < argc && argv[i + 2][0] != L'-') xboxExe = argv[i + 2];
+        if (i + 3 < argc && argv[i + 3][0] != L'-') appIdTest = narrow(argv[i + 3]);
+        std::string aid = lulaunch::steamAppIdForExe(steamExe);
+        std::wstring aumid = lulaunch::xboxAumidForGame(xboxExe);
         bool pn = lulaunch::processByName(L"explorer.exe");
         bool pf = lulaunch::anyProcessInFolder(L"C:\\Windows");
-        int sr = lulaunch::steamAppRunning("1167630");
-        std::string s = "steamAppId(Teardown)=" + (aid.empty() ? "FEHLT" : aid) +
-            " aumid(FH6)=" + (aumid.empty() ? "FEHLT" : narrow(aumid)) +
+        int sr = lulaunch::steamAppRunning(appIdTest);
+        std::string s = "steamAppId=" + (aid.empty() ? "FEHLT" : aid) +
+            " aumid=" + (aumid.empty() ? "FEHLT" : narrow(aumid)) +
             " procByName(explorer)=" + (pn ? "1" : "0") + " procInFolder(Windows)=" + (pf ? "1" : "0") +
             " steamRunning=" + std::to_string(sr) + "\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
@@ -7983,9 +7991,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-art") == 0) {
         // Selbsttest: echte Netz-Kette (Steam-Suche -> AppId -> GetItems -> Cover-Download).
-        std::string id = luart::resolveSteamAppId("Teardown");
-        json cover = luart::fetchCoverSteam("Teardown", "");
-        json info = luart::fetchGameInfo("Teardown", "");
+        // Spielname als Argument: --test-art "<Spielname>" (Standard: neutrales Beispiel).
+        std::string spiel = "Portal 2";
+        if (i + 1 < argc && argv[i + 1][0] != L'-') spiel = narrow(argv[i + 1]);
+        std::string id = luart::resolveSteamAppId(spiel);
+        json cover = luart::fetchCoverSteam(spiel, "");
+        json info = luart::fetchGameInfo(spiel, "");
         std::string s = "appId=" + (id.empty() ? "FEHLT" : id) +
             " cover=" + (cover.is_string() ? std::to_string(cover.get<std::string>().size()) + "B" : "FEHLT") +
             " info=" + (info.is_object() ? info.value("releaseYear", "?") + "/" + info.value("developer", "?") : "FEHLT") + "\n";
