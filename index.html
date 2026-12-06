@@ -2025,6 +2025,12 @@ const I18N_EN = {
   'Unten rechts': 'Bottom right',
   'Messung läuft…': 'Measuring…',
   'Messung läuft': 'Measuring',
+  '⏳ Wird ausgewertet …': '⏳ Analysing …',
+  'Wird ausgewertet': 'Analysing',
+  'Die Messung ist nicht gestartet. Bitte StutterHunter erneut einrichten oder K-Toolz neu starten.': 'The measurement did not start. Please set up StutterHunter again or restart K-Toolz.',
+  'Die Messung wurde unerwartet beendet – es liegt kein Bericht vor.': 'The measurement ended unexpectedly – no report is available.',
+  'Die Messung konnte nicht starten: Windows stellt die Leistungsdaten gerade nicht bereit.': 'The measurement could not start: Windows is not providing the performance data right now.',
+  'Der Bericht konnte nicht gespeichert werden (Datenträger voll?).': 'The report could not be saved (disk full?).',
   'Ruckler': 'stutters',
   'Ergebnis': 'Result',
   'Vergleich': 'Comparison',
@@ -3940,16 +3946,27 @@ ipcRenderer.on('analyze-status', (e, st) => {
   // ready -1 = Check läuft, 0 = nicht eingerichtet, 1 = bereit. Die Einrichtung startet
   // bewusst KEINE Messung – der erste echte Lauf bleibt frei von Setup-Störgeräuschen.
   const ready = st ? st.ready : -1
+  const stopping = anMeasuring && !!st.stopping
   if (st && st.setupRunning) { btn.innerHTML = window.tr('🛠 Einrichtung läuft …'); btn.disabled = true }
+  else if (stopping) { btn.innerHTML = window.tr('⏳ Wird ausgewertet …'); btn.disabled = true }
   else if (anMeasuring) { btn.innerHTML = window.tr('⏹ Messung beenden'); btn.disabled = false }
   else if (ready === 0) { btn.innerHTML = window.tr('🛠 Analyse einmalig einrichten'); btn.disabled = false }
   else if (ready === -1) { btn.innerHTML = window.tr('▶ Messung starten'); btn.disabled = true }
   else { btn.innerHTML = window.tr('▶ Messung starten'); btn.disabled = false }
-  live.style.display = anMeasuring ? 'inline-flex' : 'none'
+  // Ergebnis der letzten Messung, wenn kein Bericht entstand (bleibt bis zum naechsten Start).
+  // Vorher zeigte die App in diesen Faellen kommentarlos einen ALTEN Bericht.
+  const AN_ERR = { 1: 'Die Messung ist nicht gestartet. Bitte StutterHunter erneut einrichten oder K-Toolz neu starten.',
+                   2: 'Die Messung wurde unerwartet beendet – es liegt kein Bericht vor.',
+                   3: 'Die Messung konnte nicht starten: Windows stellt die Leistungsdaten gerade nicht bereit.',
+                   4: 'Der Bericht konnte nicht gespeichert werden (Datenträger voll?).' }
+  const errTxt = !anMeasuring && st && AN_ERR[st.lastError] ? window.tr(AN_ERR[st.lastError]) : ''
+  live.style.display = anMeasuring || errTxt ? 'inline-flex' : 'none'
+  live.classList.toggle('an-err', !!errTxt)
+  if (errTxt) document.getElementById('anLiveTxt').textContent = '⚠ ' + errTxt
   if (anMeasuring) {
     const m = Math.floor((st.sec || 0) / 60), s = (st.sec || 0) % 60
     let t = (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s
-    let txt = window.tr('Messung läuft') + ' · ' + t + ' · ' + (st.spikes | 0) + ' ' + window.tr('Ruckler')
+    let txt = window.tr(stopping ? 'Wird ausgewertet' : 'Messung läuft') + ' · ' + t + ' · ' + (st.spikes | 0) + ' ' + window.tr('Ruckler')
     if (st.target) txt += ' · ' + st.target
     document.getElementById('anLiveTxt').textContent = txt
   }

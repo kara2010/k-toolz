@@ -92,8 +92,19 @@ inline int runAnalyzeBroker() {
     if (!shm) return 1;
     uint32_t* mem = (uint32_t*)MapViewOfFile(shm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (!mem) { CloseHandle(shm); return 1; }
-    if (mem[0] == ANALYZE_MAGIC && mem[1] && (uint32_t)(GetTickCount() - mem[1]) < 2500) { UnmapViewOfFile(mem); CloseHandle(shm); return 0; }   // Singleton
+    // Singleton: nur abbrechen, wenn ein anderer Broker gerade MISST oder AUSWERTET (state 1/3)
+    // und lebt. Frueher reichte ein frischer Tick - den setzt aber auch ein regulaer BEENDETER
+    // Broker (mem[1] beim Ende), und ein Neustart innerhalb von 2,5 s beendete sich sofort.
+    if (mem[0] == ANALYZE_MAGIC && mem[1] && (uint32_t)(GetTickCount() - mem[1]) < 2500 && (mem[2] == 1 || mem[2] == 3)) { UnmapViewOfFile(mem); CloseHandle(shm); return 0; }
+    // Sitzungs-Protokoll (Shell <-> Broker): mem[15] = Sitzungsnummer der App, mem[14] = Echo
+    // (dieser Broker bedient genau diese Sitzung), mem[63] = Sitzung, deren Ergebnis feststeht,
+    // mem[61]/[62] = Zeitstempel des geschriebenen Berichts (report-<61>-<62>.json, 0 = keiner).
+    // App will (nicht mehr) messen - Aufgabe kam zu spaet an oder die Messung wurde vor dem
+    // Anlaufen gestoppt: sofort enden statt nach 8 s Anlauffrist einen Leerbericht zu schreiben.
+    if (!mem[17]) { UnmapViewOfFile(mem); CloseHandle(shm); return 0; }
+    const uint32_t sid = mem[15];
     mem[0] = ANALYZE_MAGIC; mem[1] = GetTickCount(); mem[2] = 0; mem[9] = 0;
+    mem[61] = 0; mem[62] = 0; mem[63] = 0; mem[14] = sid;
 
     std::wstring dir = analyzeDir();
     std::wstring curDir = dir + L"\\current";
@@ -163,7 +174,7 @@ inline int runAnalyzeBroker() {
         std::lock_guard<std::mutex> lk(electMx);
         presentsByPid[pid]++;
     });
-    if (!presOk) { mem[2] = 2; mem[9] = 100; UnmapViewOfFile(mem); CloseHandle(shm); if (jsonl) fclose(jsonl); return 1; }
+    if (!presOk) { mem[2] = 2; mem[9] = 100; std::atomic_thread_fence(std::memory_order_release); mem[63] = sid; UnmapViewOfFile(mem); CloseHandle(shm); if (jsonl) fclose(jsonl); return 1; }
 
     std::atomic<uint32_t> cswPerSecCnt{ 0 };
     bool kernelOk = false;
@@ -279,6 +290,12 @@ inline int runAnalyzeBroker() {
     }
 
     // --- Finalisieren: Quellen stoppen, Bericht schreiben ---
+    // Waehrend der Auswertung weiter Herzschlag geben (state 3 = wird ausgewertet). Vorher
+    // schwieg der Broker hier; dauerte der Abschluss > 3 s (lange Sitzung), hielt die Shell
+    // ihn fuer tot und meldete den VORIGEN Bericht als Ergebnis.
+    mem[2] = 3;
+    std::atomic<bool> finRun{ true };
+    std::thread finHb([&]() { while (finRun.load()) { mem[1] = GetTickCount(); Sleep(250); } });
     run = false;
     pres.stop(); if (kernelOk) kt.stop(); ana.stop();
     if (sensorThr.joinable()) sensorThr.join();
@@ -382,6 +399,13 @@ inline int runAnalyzeBroker() {
         DeleteFileW((curDir + L"\\findings.jsonl").c_str());
         DeleteFileW((curDir + L"\\context.json").c_str());
     } else mem[9] = 210;   // Bericht nicht geschrieben - findings.jsonl bleibt als Blackbox liegen
+    finRun = false; if (finHb.joinable()) finHb.join();
+    if (repOk) {   // Name des Berichts melden: report-YYYYMMDD-HHMMSS.json
+        mem[61] = (uint32_t)(lt.wYear * 10000 + lt.wMonth * 100 + lt.wDay);
+        mem[62] = (uint32_t)(lt.wHour * 10000 + lt.wMinute * 100 + lt.wSecond);
+    }
+    std::atomic_thread_fence(std::memory_order_release);   // Name/Fehlercode stehen, BEVOR die Shell "fertig" sieht
+    mem[63] = sid;
     mem[2] = 0; mem[1] = GetTickCount();
     UnmapViewOfFile(mem); CloseHandle(shm);
     return 0;

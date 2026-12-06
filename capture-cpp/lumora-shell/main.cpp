@@ -4909,6 +4909,10 @@ static uint64_t g_anTailOff = 0;
 static uint32_t g_anLastFindingPushed = 0;
 static bool g_anSeenAlive = false;      // Broker hat in DIESER Messung schon einmal gelebt
 static uint32_t g_anStartTick = 0;      // Messstart (fuer die Nie-Gestartet-Grenze)
+static uint32_t g_anSid = 0;            // Sitzungsnummer dieser Messung (SHM mem[15], Broker spiegelt sie in mem[14]/[63])
+// Ergebnis der letzten Messung fuer die UI (bleibt bis zum naechsten Start stehen):
+// 0 ok/keins, 1 Broker kam nicht hoch, 2 Broker unerwartet weg, 3 Messquelle nicht startbar, 4 Bericht nicht gespeichert
+static std::atomic<int> g_anErr{ 0 };
 static std::atomic<bool> g_anSetupRunning{ false };
 static std::atomic<int> g_anReady{ -1 };   // -1 unbekannt (Check laeuft), 0 nicht eingerichtet, 1 bereit
 static std::atomic<int> g_anSense{ 1 };    // Empfindlichkeit 0/1/2 (Cache des Settings analyzeSense)
@@ -4926,6 +4930,7 @@ static void anShmWriteApp(uint32_t wanted, uint32_t targetPid, uint32_t mode) {
     void* p = MapViewOfFile(g_anShm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (!p) return;
     uint32_t* m = (uint32_t*)p;
+    m[15] = g_anSid;
     m[16] = GetTickCount(); m[17] = wanted; m[18] = targetPid;
     m[19] = mode | ((uint32_t)(g_anSense.load() & 3) << 4);   // Bits 4-5: Empfindlichkeits-Regler
     UnmapViewOfFile(p);
@@ -4971,7 +4976,8 @@ static void analyzePushStatus() {   // UI-Statuszeile (Reiter) + Analyse-OSD spe
                 {"medianFt", have ? m[5] / 100.0 : 0}, {"cswPerSec", have ? (int)m[7] : 0},
                 {"selfPermille", have ? (int)m[8] : 0}, {"err", have ? (int)m[9] : 0},
                 {"target", have && m[11] ? luetw::pidExeName(m[11]) : ""},
-                {"ready", g_anReady.load()}, {"setupRunning", g_anSetupRunning.load()} };
+                {"ready", g_anReady.load()}, {"setupRunning", g_anSetupRunning.load()},
+                {"lastError", g_anErr.load()} };
     sendToUi("analyze-status", st);
 }
 // Analyse-OSD-Feed (JEDER 200-ms-Tick): Status + die ECHTEN letzten Frametimes aus dem
@@ -5012,21 +5018,26 @@ static void analyzeTailFindings() {   // neue Befund-Zeilen aus findings.jsonl a
     }
     fclose(f);
 }
-static void analyzeFinish() {   // Broker fertig -> neuesten Bericht melden, aufraeumen
+static void analyzeEnsureReadyCheck();
+// Broker fertig (oder aufgegeben) -> GENAU den Bericht dieser Sitzung melden, aufraeumen.
+// Frueher wurde der juengste report-*.json nach Schreibzeit gemeldet: nach Absturz, Nie-
+// Gestartet oder langem Abschluss oeffnete die Werkbank so einen ALTEN Lauf als Ergebnis.
+// report = Dateiname (leer = kein Bericht), err = Grund fuer die UI (g_anErr-Codes).
+static void analyzeFinish(const std::wstring& report, int err) {
     KillTimer(g_hwnd, TIMER_ANALYZE);
     g_anMeasuring = false; g_anStopping = false; g_anTailOff = 0;
+    anShmWriteApp(0, 0, 0);   // ein spaeter noch anlaufender Broker dieser Sitzung beendet sich sofort
     showAnalyzeOsd(false);
-    // juengsten report-*.json finden
-    std::wstring newest; FILETIME newestFt{};
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((analyzeDirW() + L"\\report-*.json").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do { if (CompareFileTime(&fd.ftLastWriteTime, &newestFt) > 0) { newestFt = fd.ftLastWriteTime; newest = fd.cFileName; } } while (FindNextFileW(h, &fd));
-        FindClose(h);
+    std::wstring newest = report;
+    if (!newest.empty() && GetFileAttributesW((analyzeDirW() + L"\\" + newest).c_str()) == INVALID_FILE_ATTRIBUTES) {
+        bcLogStream("analyze: gemeldeter Bericht fehlt: " + narrow(newest));
+        newest.clear(); if (!err) err = 4;
     }
+    g_anErr = err;
+    if (err == 1) { g_anReady = -1; analyzeEnsureReadyCheck(); }   // Aufgabe weg? -> Einrichten wieder anbieten
     analyzePushStatus();
     sendToUi("analyze-done", newest.empty() ? json(nullptr) : json(narrow(newest)));
-    bcLogStream("analyze: Messung beendet" + (newest.empty() ? "" : " -> " + narrow(newest)));
+    bcLogStream("analyze: Messung beendet" + (newest.empty() ? std::string(" ohne Bericht (Grund ") + std::to_string(err) + ")" : " -> " + narrow(newest)));
 }
 static void analyzeStartMeasurement() {
     if (g_anMeasuring) return;
@@ -5036,8 +5047,9 @@ static void analyzeStartMeasurement() {
     uint32_t target = 0;
     { std::lock_guard<std::mutex> lk(g_launchMx); (void)target; }   // Ziel-PID waehlt der Broker (aktivster Praesentierer)
     g_anSense = loadSettings().value("analyzeSense", 1);   // Empfindlichkeits-Regler -> SHM-Bits
+    { uint32_t n = GetTickCount() | 1; if (n == g_anSid) n += 2; g_anSid = n; }   // neue Sitzung
     anShmWriteApp(1, 0, 0);
-    g_anMeasuring = true; g_anStopping = false;
+    g_anMeasuring = true; g_anStopping = false; g_anErr = 0;
     g_anSeenAlive = false; g_anStartTick = GetTickCount();   // Totmann erst scharf, wenn der Broker einmal lebte
     showAnalyzeOsd(true);   // eigenes Analyse-Overlay einblenden (nur waehrend der Messung)
     applyAnalyzeOsdConfig();   // Groesse/Deckkraft/Ecke aus den Settings anwenden
@@ -5053,6 +5065,7 @@ static void analyzeEnsureReadyCheck() {
     if (g_anReady.load() != -1 || running.exchange(true)) return;
     std::thread([]() {
         g_anReady = analyzeTaskPresent() ? 1 : 0;
+        running = false;   // wiederholbar (nach "Broker kam nicht hoch" wird neu geprueft)
         analyzePushStatus();
     }).detach();
 }
@@ -5086,9 +5099,14 @@ static void ensureAnalyzeSetup() {
         std::wstring outer = (GetFileAttributesW(elevExe.c_str()) != INVALID_FILE_ATTRIBUTES)
             ? L"Start-Process -FilePath '" + q(elevExe) + L"' -Verb RunAs -WindowStyle Hidden -ArgumentList '--ps-encoded','" + b64w + L"'"
             : L"Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -EncodedCommand " + b64w + L"'";
-        runCaptureOutput(L"powershell -NoProfile -Command \"" + outer + L"\"", 20000);
+        // Ablehnung der Windows-Abfrage direkt erkennen: Start-Process wirft dann. Frueher
+        // wurde danach noch bis zu 30x (je bis 8 s PowerShell) nach der Aufgabe gefragt -
+        // minutenlang "Einrichtung laeuft", Hotkey gesperrt.
+        std::string elevOut = runCaptureOutput(L"powershell -NoProfile -Command \"try { " + outer + L" -ErrorAction Stop; 'ELEV-OK' } catch { 'ELEV-ABGELEHNT' }\"", 20000);
+        bool abgelehnt = elevOut.find("ELEV-ABGELEHNT") != std::string::npos;
+        if (abgelehnt) bcLogStream("analyze-setup: Windows-Abfrage abgelehnt");
         bool ok = false;
-        for (int i = 0; i < 30 && !ok; ++i) { if (analyzeTaskPresent()) ok = true; else Sleep(1000); }
+        for (int i = 0; i < 30 && !ok && !abgelehnt; ++i) { if (analyzeTaskPresent()) ok = true; else Sleep(1000); }
         g_anReady = ok ? 1 : 0;
         g_anSetupRunning = false;
         analyzePushStatus();
@@ -5128,30 +5146,39 @@ static void analyzeTick() {   // TIMER_ANALYZE (100 ms): Heartbeat, Tail, Status
     if (now - lastPush >= 1000) { lastPush = now; analyzePushStatus(); }
     uint32_t m[64] = {};
     if (anShmRead(m)) {
-        bool brokerAlive = m[1] && (uint32_t)(GetTickCount() - m[1]) < 3000;
+        // Nur Lebenszeichen DIESER Sitzung zaehlen (mem[14] = Echo der Sitzungsnummer): der
+        // Tick eines gerade beendeten Vorgaengers galt frueher als "lebt" - ein Neustart kurz
+        // nach dem Stopp endete dann nach ~13 s als "Absturz?".
+        const bool mine = m[14] == g_anSid;
+        bool brokerAlive = mine && m[1] && (uint32_t)(GetTickCount() - m[1]) < 3000;
         if (brokerAlive) g_anSeenAlive = true;
-        if (g_anStopping && (!brokerAlive || m[2] == 0)) { analyzeFinish(); return; }
-        // Broker regulaer fertig (state 0) ODER tot (Heartbeat weg - egal welcher state:
-        // frueher verlangte der Totmann state==0 und ein abgestuerzter Broker mit state 1
-        // liess die Messung ewig "laufen"): nach 10s Karenz ehrlich beenden.
-        // WICHTIG: Der Totmann ist erst SCHARF, wenn der Broker einmal gelebt hat - beim
-        // Start ist m[1] der stale Tick der VORIGEN Sitzung (das SHM lebt, solange die
-        // Shell ihr Handle haelt), und auf langsamen Maschinen (Anwender-Klasse) kann
-        // der Aufgabenstart laenger als 10s brauchen. Vorher haette das die Messung sofort
-        // als "Absturz?" beendet. Fuer den Nie-Gestartet-Fall gibt es eine eigene 30s-Grenze.
+        // Ergebnis dieser Sitzung steht fest: Broker meldet Berichtsnamen bzw. Fehlercode.
+        if (m[63] == g_anSid) {
+            std::wstring rep;
+            if (m[61] && m[62]) { wchar_t nb[64]; swprintf_s(nb, L"report-%08u-%06u.json", m[61], m[62]); rep = nb; }
+            analyzeFinish(rep, rep.empty() ? (m[9] == 100 ? 3 : 4) : 0);
+            return;
+        }
+        // Stopp, bevor der Broker je lebte: nichts gemessen -> ohne Bericht, ohne Fehler
+        // (wanted=0 aus analyzeFinish laesst einen spaet anlaufenden Broker sofort enden).
+        if (g_anStopping && !g_anSeenAlive) { analyzeFinish(L"", 0); return; }
+        // Totmann: Broker lebte, Herzschlag seit 10 s weg (auch waehrend der Auswertung gibt
+        // er jetzt Herzschlag, state 3) -> ehrlich ohne Bericht beenden, keinen alten zeigen.
+        // Erst SCHARF, wenn der Broker einmal gelebt hat (langsamer Aufgabenstart).
         static uint32_t deadSince = 0;
-        if (!g_anStopping && g_anSeenAlive && !brokerAlive) {
+        if (g_anSeenAlive && !brokerAlive) {
             if (!deadSince) deadSince = now;
             if (now - deadSince > 10000) {
-                deadSince = 0; g_anStopping = true;
+                deadSince = 0;
                 bcLogStream("analyze: Broker-Heartbeat weg - beende Messung (Absturz?)");
-                analyzeFinish();
+                analyzeFinish(L"", 2);
+                return;
             }
         } else deadSince = 0;
         if (!g_anStopping && !g_anSeenAlive && (uint32_t)(now - g_anStartTick) > 30000) {
             bcLogStream("analyze: Broker kam nicht hoch (30s) - Messung beendet (Aufgabe eingerichtet? schtasks langsam?)");
-            g_anStopping = true;
-            analyzeFinish();
+            analyzeFinish(L"", 1);
+            return;
         }
     }
 }
@@ -8833,6 +8860,65 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             res += b;
         }
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-analyze-proto") == 0) {
+        // Sitzungs-Protokoll Shell <-> Analyse-Broker mit dem ECHTEN Broker-Code (unelevated
+        // gestartet). Belegt: (A) wanted=0 -> Broker endet sofort, uebernimmt nichts;
+        // (B) aktiver Broker (state 1, frischer Tick) -> Zweitstart endet; (C) Vorgaenger eben
+        // REGULAER beendet (state 0, frischer Tick) -> neuer Broker laeuft trotzdem an und meldet
+        // sein Ergebnis mit DIESER Sitzungsnummer (ohne Adminrechte: Messquelle scheitert, Code 100;
+        // mit Rechten: echter Kurzbericht, der danach wieder geloescht wird).
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const std::string& n, bool ok, const std::string& info) { res += (ok ? "OK   " : "FEHL ") + n + (info.empty() ? "" : "  -> " + info) + "\n"; if (!ok) ++fehler; };
+        uint32_t* m = nullptr;
+        if (anShmOpen()) m = (uint32_t*)MapViewOfFile(g_anShm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!m) { writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", "FEHL SHM nicht offen\n"); return 1; }
+        if (m[0] == 0x4C4F5341 && m[1] && (uint32_t)(GetTickCount() - m[1]) < 3000 && (m[2] == 1 || m[2] == 3)) {
+            writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", "ABBRUCH: es laeuft gerade eine echte Messung\n"); return 1;
+        }
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        auto broker = [&](DWORD warteMs, std::function<void()> tick) -> DWORD {   // Laufzeit in ms, 99999 = haengt
+            std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --analyze-broker";
+            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return 99998;
+            ULONGLONG t0 = GetTickCount64(); DWORD r = WAIT_TIMEOUT;
+            while (GetTickCount64() - t0 < warteMs) { if (tick) tick(); r = WaitForSingleObject(pi.hProcess, 100); if (r == WAIT_OBJECT_0) break; }
+            if (r != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 9); WaitForSingleObject(pi.hProcess, 3000); }
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            return r == WAIT_OBJECT_0 ? (DWORD)(GetTickCount64() - t0) : 99999;
+        };
+        // (A) wanted = 0
+        g_anSid = 0x1001; m[14] = 0; m[15] = g_anSid; m[16] = GetTickCount(); m[17] = 0; m[63] = 0;
+        DWORD ms = broker(5000, nullptr);
+        pruef("A wanted=0: Broker endet sofort", ms < 3000, std::to_string(ms) + " ms");
+        pruef("A wanted=0: Sitzung nicht uebernommen", m[14] != g_anSid && m[63] != g_anSid, "mem14=" + std::to_string(m[14]));
+        // (B) aktiver Broker
+        g_anSid = 0x2001; m[0] = 0x4C4F5341; m[1] = GetTickCount(); m[2] = 1; m[14] = 0; m[15] = g_anSid; m[16] = GetTickCount(); m[17] = 1; m[63] = 0;
+        ms = broker(5000, [&]() { m[1] = GetTickCount(); m[16] = GetTickCount(); });
+        pruef("B aktiver Broker: Zweitstart endet", ms < 3000 && m[14] != g_anSid, std::to_string(ms) + " ms");
+        // (C) Vorgaenger regulaer beendet, frischer Tick
+        g_anSid = 0x3001; m[1] = GetTickCount(); m[2] = 0; m[9] = 0; m[14] = 0; m[15] = g_anSid; m[16] = GetTickCount(); m[17] = 1; m[61] = m[62] = m[63] = 0;
+        ULONGLONG c0 = GetTickCount64(); bool sah3 = false, hbIn3 = true; uint32_t last1 = 0;
+        ms = broker(60000, [&]() {
+            m[16] = GetTickCount(); if (GetTickCount64() - c0 > 4000) m[17] = 0;
+            if (m[2] == 3) { sah3 = true; if (last1 && (uint32_t)(GetTickCount() - m[1]) > 1500) hbIn3 = false; last1 = m[1]; }
+        });
+        std::atomic_thread_fence(std::memory_order_acquire);
+        pruef("C nach regulaerem Vorgaenger: Broker laeuft an (Echo)", m[14] == g_anSid, "mem14=" + std::to_string(m[14]));
+        pruef("C Ergebnis traegt diese Sitzung", m[63] == g_anSid, "mem63=" + std::to_string(m[63]) + " " + std::to_string(ms) + " ms");
+        if (m[9] != 100) pruef("C Auswertung meldet Zustand 3 mit frischem Herzschlag", sah3 && hbIn3, std::string(sah3 ? "gesehen" : "nicht gesehen") + (hbIn3 ? "" : ", Herzschlag stand"));
+        if (m[61] && m[62]) {
+            wchar_t nb[64]; swprintf_s(nb, L"report-%08u-%06u.json", m[61], m[62]);
+            std::wstring pf = analyzeDirW() + L"\\" + nb;
+            bool da = GetFileAttributesW(pf.c_str()) != INVALID_FILE_ATTRIBUTES;
+            pruef("C (mit Rechten) gemeldeter Bericht existiert", da, narrow(nb));
+            if (da) DeleteFileW(pf.c_str());   // Testbericht nicht im Verlauf lassen
+        } else pruef("C (ohne Rechte) Fehlercode Messquelle", m[9] == 100 && m[2] == 2, "mem9=" + std::to_string(m[9]) + " state=" + std::to_string(m[2]));
+        m[17] = 0; m[2] = 0; m[15] = 0; m[63] = 0;
+        UnmapViewOfFile(m);
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res + (fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "alle ok\n"));
         return 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-runcapture") == 0) {

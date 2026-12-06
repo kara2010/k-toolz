@@ -2692,6 +2692,7 @@ body.nav-mode .grid-card.nav-focus .grid-cover::after {
 .an-controls { display: flex; align-items: center; gap: 14px; }
 .an-live { display: inline-flex; align-items: center; gap: 8px; color: var(--text, #dbe4ef); font-size: 13px; }
 .an-rec { width: 9px; height: 9px; border-radius: 50%; background: #ff4d4d; animation: anpulse 1.6s infinite; }
+.an-live.an-err { color: #ffb347; } .an-live.an-err .an-rec { display: none; }   /* Messung ohne Bericht: Grund statt Aufnahme-Punkt */
 @keyframes anpulse { 0% { box-shadow: 0 0 0 0 rgba(255,77,77,.6); } 70% { box-shadow: 0 0 0 7px rgba(255,77,77,0); } 100% { box-shadow: 0 0 0 0 rgba(255,77,77,0); } }
 /* Abschnitts-Ueberschrift im zusammengelegten "Allgemein"-Reiter (Darstellung/Steuerung
    sind seit der Menue-Konsolidierung Abschnitte statt eigener Reiter) */
