@@ -348,10 +348,23 @@
     el.className = 'limit ' + String(k).replace('-', '');
     document.getElementById('limitTxt').textContent = txt;
   }
-  let lastSpikes = 0, lastFrameNo = 0;
+  let lastSpikes = 0, lastFrameNo = 0, lastDataAt = 0, lastSecSeen = -1;
+  // Neue Messung: Kurve und Zaehler der vorigen leeren (Pruefbericht, Niedrig-Liste). Sonst
+  // stand die alte Kurve weiter da, und frameNo begann wieder bei 0 -> keine neuen Punkte,
+  // bis der alte Zaehlerstand ueberholt war.
+  function resetKurve() {
+    hist.fill(-1); marks.fill(0); pending.length = 0; pendingMarks.length = 0;
+    lastFrameNo = 0; lastSpikes = 0; median = 0; dirty = true;
+    $('find').style.display = 'none';
+  }
   if (ipcRenderer) {
     ipcRenderer.on('an-data', (e, d) => {
       if (!d) return;
+      // Echte Messdaten haben Vorrang: eine laufende Vorschau beenden statt Demo-Werte
+      // ins echte OSD zu mischen
+      if (demoTimer) stopDemo();
+      if ((d.sec | 0) < lastSecSeen || (d.frameNo | 0) < lastFrameNo) resetKurve();
+      lastSecSeen = d.sec | 0; lastDataAt = performance.now();
       $('time').textContent = fmtTime(d.sec);
       $('fps').textContent = d.avgFps > 0 ? d.avgFps.toFixed(0) : '–';
       $('ft').innerHTML = d.medianFt > 0 ? d.medianFt.toFixed(1) + '<small>ms</small>' : '–<small>ms</small>';
@@ -436,7 +449,9 @@
   }
   if (!ipcRenderer) startDemo();
   else {
-    ipcRenderer.on('an-preview', (e, on) => { if (on) startDemo(); else stopDemo(); });
+    // Vorschau (Regler im Reiter) nur ohne laufende Messung - waehrend einer Messung ist das
+    // echte OSD selbst die Vorschau
+    ipcRenderer.on('an-preview', (e, on) => { if (on) { if (performance.now() - lastDataAt > 1500) startDemo(); } else stopDemo(); });
     // Deckkraft-Regler: CSS-Opacity der ganzen Seite (Composition-Overlay ist per-pixel-
     // transparent -> wirkt exakt wie Compositor-Opacity, ohne DComp-Interface-Huerden)
     ipcRenderer.on('an-opacity', (e, v) => { document.body.style.opacity = Math.max(0.25, Math.min(1, +v || 1)); });

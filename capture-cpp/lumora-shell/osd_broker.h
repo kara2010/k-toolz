@@ -289,7 +289,10 @@ inline int runAnalyzeBroker() {
             ana.onCSwitch(t, cpu, oldTid, newTid, kt.pidOfTid(newTid));
         };
         sinks.diskIo = [&](double t, uint32_t bytes, double latMs) { ana.pushDisk(t, bytes, latMs); };
-        sinks.proc = [&](double t, uint32_t pid, bool start) { ana.pushProc(t, pid, start); };
+        sinks.proc = [&](double t, uint32_t pid, bool start) {
+            if (start) luetw::pidExeNameFrisch(pid);   // Name beim Start sichern (PID-Wiederverwendung, Kurzlaeufer)
+            ana.pushProc(t, pid, start);
+        };
         kernelOk = kt.start(std::move(sinks), t0q.QuadPart);
         if (!kernelOk) { mem[9] = kt.lastError(); }   // nicht fatal: Etappe-1-Analyse laeuft weiter
     }

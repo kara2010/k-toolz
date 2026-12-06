@@ -196,7 +196,7 @@ public:
         graceUntil_ = lastPresent_ + 10.0;
     }
     uint32_t targetPid() const { return cfg_.targetPid; }
-    ~StutterAnalyzer() { stop(); }
+    ~StutterAnalyzer() { stop(); if (evt_) CloseHandle(evt_); }   // Ereignis-Handle wurde nie geschlossen
 
     // ---- Feeds (jeweils genau EIN Schreiber-Thread) -------------------------------
     void pushFrame(uint32_t pid, double t) {   // Present-Event -> Frametime des Ziel-PIDs
@@ -247,7 +247,9 @@ public:
     void pushDisk(double t, uint32_t bytes, double latMs) {
         disks_.push({ t, bytes, (float)latMs });
         trkDisk_.roll(t);
-        auto& c = trkDisk_.cur; c.kb += bytes / 1024;
+        // Bytes sammeln statt je Zugriff abzurunden: bytes/1024 liess jeden Zugriff < 1 KB fallen
+        diskRest_ += bytes;
+        auto& c = trkDisk_.cur; c.kb += (uint32_t)(diskRest_ >> 10); diskRest_ &= 1023;
         uint32_t l10 = (uint32_t)(latMs * 10); if (l10 > 65535) l10 = 65535;
         if ((uint16_t)l10 > c.maxLat10) c.maxLat10 = (uint16_t)l10;
     }
@@ -616,6 +618,7 @@ private:
     // Ergebnisse (nur Worker-Thread schreibt; Broker liest nach stop())
     std::vector<Finding> findings_;
     HANDLE evt_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    uint64_t diskRest_ = 0;   // Disk-Bytes unter 1 KB, die in den naechsten Zaehler wandern
     std::thread worker_;
     std::atomic<bool> stop_{ false };
 };

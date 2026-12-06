@@ -296,7 +296,7 @@ static std::string shellVersion() {
 // Modul -> Produktname + Produkt-Icon (Fenster, Tray, Titel, Ballons); sonst "K-Toolz".
 // Interne Bezeichner (Fensterklassen Lumora*, app.lumora,
 // lumora://, Datenordner %APPDATA%\lumora) bleiben bewusst: nie sichtbar, und eine
-// Umbenennung hiesse Datenpfad-Migration ohne Nutzen (Design-Doc §5).
+// Umbenennung hiesse Datenpfad-Migration ohne Nutzen (Design-Doc \5).
 struct ModuleDef { const char* key; const wchar_t* name; const wchar_t* iconRes; const char* iconPng; };
 static const ModuleDef kModules[] = {
     { "osd",      L"PlainOSD",         L"IDI_MOD_OSD",     "plainosd" },
@@ -5055,7 +5055,7 @@ static void analyzeTailFindings() {   // neue Befund-Zeilen aus findings.jsonl a
             std::string line = chunk.substr(pos, nl - pos);
             pos = nl + 1;
             json j = json::parse(line, nullptr, false);
-            if (j.is_object()) { sendToUi("analyze-finding", j); sendToAnalyzeOsd("an-finding", j); }
+            if (j.is_object()) sendToAnalyzeOsd("an-finding", j);   // die Haupt-UI hat keinen Empfaenger (analyze-finding entfernt)
         }
     }
     fclose(f);
@@ -6417,7 +6417,12 @@ static LRESULT CALLBACK wbWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 // createOsdEditWindow/createWerkbankWindow + Hauptfenster (wWinMain). Ausfuehrliche
 // Begruendung und die real passierten Faelle stehen ueber createDoormanWindow.
 // Wer hier etwas aendert, prueft die anderen fuenf.
+// Lauf, den die Werkbank beim Start oeffnen soll: ein zweiter Klick waehrend der Fenster-
+// erzeugung ging vorher verloren (wb-open kam vor der Seite an). Die Seite holt ihn beim
+// Start per 'analyze-wb-pending' ab.
+static std::string g_wbPendingFile;
 static void createWerkbankWindow(const std::string& file) {
+    if (!file.empty()) g_wbPendingFile = file;
     if (g_wbHwnd) {
         // Fenster lebt schon (WM_CLOSE versteckt nur): zeigen, fokussieren, Lauf pushen.
         ShowWindow(g_wbHwnd, SW_SHOW);
@@ -6477,9 +6482,10 @@ static void createWerkbankWindow(const std::string& file) {
                             ComPtr<ICoreWebView2_3> wv3; g_wbWv.As(&wv3);
                             if (wv3) {
                                 wv3->SetVirtualHostNameToFolderMapping(L"app.k-toolz", g_appDir.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-                                // data.lumora: die Werkbank laedt Reports (v2 = Megabytes)
-                                // DIREKT per fetch statt ueber den IPC-Umweg.
-                                wv3->SetVirtualHostNameToFolderMapping(L"data.k-toolz", dataDir().c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                                // Die Werkbank laedt Reports (v2 = Megabytes) DIREKT per fetch statt
+                                // ueber den IPC-Umweg - aber nur aus dem Analyse-Ordner, nicht aus dem
+                                // ganzen Datenordner samt Einstellungen (Pruefbericht, Niedrig-Liste).
+                                wv3->SetVirtualHostNameToFolderMapping(L"analyze.k-toolz", analyzeDirW().c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
                             }
                             std::wstring shim = SHIM_JS; size_t vp = shim.find(L"%SHELL_VERSION%");
                             if (vp != std::wstring::npos) shim.replace(vp, 15, widen(shellVersion()));
@@ -6493,7 +6499,7 @@ static void createWerkbankWindow(const std::string& file) {
                             // Sprache mitgeben wie beim Analyse-OSD - nicht nur auf den localStorage der
                             // Hauptseite verlassen (bei "auto" ohne Sprachwechsel nie geschrieben)
                             std::wstring url = L"https://app.k-toolz/analyze-werkbank.html?lang=" + uiLang();
-                            if (!navFile.empty()) url += L"&file=" + navFile;   // anSafeName-geprueft, keine Sonderzeichen
+                            if (!navFile.empty()) url += L"&file=" + navFile;   // anSafeName-geprueft: nur report-<Ziffern/->.json
                             g_wbWv->Navigate(url.c_str());
                             return S_OK;
                         }).Get());
@@ -7444,14 +7450,24 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (h != INVALID_HANDLE_VALUE) {
             std::vector<std::pair<std::wstring, uint64_t>> files;
             do {
+                // Nur Namen, die auch anSafeName/Werkbank akzeptieren: der Reiter setzt den Namen
+                // in onclick="...('<name>')" ein - eine von aussen abgelegte Datei mit ' im Namen
+                // waere sonst Code (Pruefbericht, Niedrig-Liste "Apostroph").
+                { std::wstring n = fd.cFileName; bool gut = n.size() >= 13 && n.size() <= 64 && n.rfind(L"report-", 0) == 0 && n.substr(n.size() - 5) == L".json";
+                  for (size_t i = 7; gut && i < n.size() - 5; ++i) gut = (n[i] >= L'0' && n[i] <= L'9') || n[i] == L'-';
+                  if (!gut) continue; }
                 uint64_t stempel = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime)
                                  ^ ((uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow);
                 files.push_back({ fd.cFileName, stempel });
             } while (FindNextFileW(h, &fd));
             FindClose(h);
             std::sort(files.rbegin(), files.rend());   // Dateiname traegt den Zeitstempel
+            // Keine 100er-Kappe mehr: aeltere Berichte waren weder sichtbar noch loeschbar
+            // (Pruefbericht, Niedrig-Liste). Der Meta-Cache haelt das bezahlbar; Eintraege
+            // geloeschter Dateien fliegen raus.
+            { std::set<std::wstring> da; for (auto& f : files) da.insert(f.first);
+              for (auto it = metaCache.begin(); it != metaCache.end();) it = da.count(it->first) ? std::next(it) : metaCache.erase(it); }
             for (auto& [fn, stempel] : files) {
-                if (out.size() >= 100) break;
                 auto it = metaCache.find(fn);
                 if (it != metaCache.end() && it->second.first == stempel) { out.push_back(it->second.second); continue; }
                 json j = json::parse(readFile(analyzeDirW() + L"\\" + fn), nullptr, false);
@@ -7471,12 +7487,14 @@ static json handleChannel(const std::string& channel, const json& args) {
         }
         return out;
     }
-    // Dateiname-Absicherung fuer get/delete/note: NUR report-*.json ohne Pfadanteile
+    // Dateiname-Absicherung fuer get/delete/note/werkbank: genau report-<Ziffern/Bindestriche>.json
+    // wie die Werkbank prueft. Vorher waren nur / und \\ gesperrt - ':' (alternative Datenstroeme),
+    // '&', '#', '%' und ' gingen durch (Pruefbericht, Niedrig-Liste).
     auto anSafeName = [](const json& a) -> std::wstring {
         if (a.empty() || !a[0].is_string()) return L"";
         std::string f = a[0];
-        if (f.find('\\') != std::string::npos || f.find('/') != std::string::npos) return L"";
-        if (f.rfind("report-", 0) != 0 || f.size() < 12 || f.substr(f.size() - 5) != ".json") return L"";
+        if (f.rfind("report-", 0) != 0 || f.size() < 13 || f.size() > 64 || f.substr(f.size() - 5) != ".json") return L"";
+        for (size_t i = 7; i < f.size() - 5; ++i) if (!((f[i] >= '0' && f[i] <= '9') || f[i] == '-')) return L"";
         return widen(f);
     };
     if (channel == "analyze-get") {
@@ -7494,6 +7512,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     // Dateiname laeuft durch anSafeName - er landet als Query-Parameter in einer
     // Navigate-URL und im wb-open-Push, beides darf nur report-*.json sein.
     // Kein Slow-Channel -> Handler laeuft auf dem UI-Thread, Fenster direkt erzeugen.
+    if (channel == "analyze-wb-pending") { std::string f = g_wbPendingFile; g_wbPendingFile.clear(); return f; }
     if (channel == "analyze-werkbank") {
         std::string f;
         if (!args.empty() && args[0].is_string()) {
@@ -9007,6 +9026,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             auto lv = a.live();
             bool lvOk = lv.medianFtMs > 16.0 && lv.medianFtMs < 17.5 && lv.avgFps > 58 && lv.avgFps < 62;
             char b[96]; sprintf_s(b, "live: median=%.2fms fps=%.1f %s\n", lv.medianFtMs, lv.avgFps, lvOk ? "ok" : "FEHLER");
+            res += b;
+        }
+        {   // Prozessname mit Nicht-ASCII-Zeichen muss gueltiges UTF-8 ergeben (Niedrig-Liste).
+            // Kopie eines Systemprogramms unter "pruefé"-Namen, ANGEHALTEN starten, Namen lesen, beenden.
+            const std::wstring src = L"C:\\Windows\\System32\\timeout.exe";
+            const std::wstring dst = std::wstring(tmp) + L"\\pr\u00FCf\u00E9.exe";
+            std::string erwartet = "pr\xC3\xBC" "f\xC3\xA9.exe";   // getrennte Literale, sonst frisst die Hex-Folge das f
+            std::string got = "(kein Start)";
+            if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+                STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+                std::wstring cmd = L"\"" + dst + L"\"";
+                if (CreateProcessW(dst.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    luetw::pidExeNameFrisch(pi.dwProcessId);
+                    got = luetw::pidExeName(pi.dwProcessId);
+                    TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, 2000);
+                    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                }
+                DeleteFileW(dst.c_str());
+            }
+            const bool okU = got == erwartet && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, got.c_str(), -1, nullptr, 0) > 0;
+            res += std::string("prozessname utf8: ") + (okU ? "ok" : "FEHLER (" + std::to_string(got.size()) + " Bytes)") + "\n";
+        }
+        {   // Treibertabelle: ohne Rechte liefert Windows meist Basis 0 - dann darf nichts einem
+            // Treiber zugeschlagen werden (vorher: alles dem zuletzt sortierten).
+            luetw::DriverTable dt; dt.build();
+            const bool okD = dt.size() > 0 ? dt.indexOf(0x10) == -1 : dt.indexOf(0xFFFFF80000001000ull) == -1;
+            char b[160]; sprintf_s(b, "treibertabelle: %zu Eintraege, %zu mit Groesse, Zuordnung ohne Basis %s\n", dt.size(), dt.mitGroesse(), okD ? "ok" : "FEHLER");
             res += b;
         }
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);

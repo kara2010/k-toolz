@@ -4092,13 +4092,27 @@ async function anNote(file, text) { await ipcRenderer.invoke('analyze-note', fil
 async function anDelete(file) {
   if (!await lumoraConfirm(window.tr('Diesen Mess-Lauf wirklich löschen?'))) return
   await ipcRenderer.invoke('analyze-delete', file)
+  anCmpCache.delete(file)
   anRefreshHistory()
+}
+// Vergleich: jede Verlaufs-Aktualisierung lud beide Berichte (je MBs) neu, und eine langsame
+// aeltere Antwort konnte eine neuere Auswahl ueberschreiben (Pruefbericht, Niedrig-Liste).
+// Jetzt kleiner Cache je Datei (Messwerte aendern sich nicht) + Laufnummer gegen Ueberholen.
+const anCmpCache = new Map()
+let anCmpSeq = 0
+async function anGetBericht(f) {
+  if (anCmpCache.has(f)) return anCmpCache.get(f)
+  const r = await ipcRenderer.invoke('analyze-get', f)
+  if (r) { if (anCmpCache.size >= 6) anCmpCache.delete(anCmpCache.keys().next().value); anCmpCache.set(f, r) }
+  return r
 }
 async function anRenderCompare() {
   const box = document.getElementById('anCompareBox'), el = document.getElementById('anCompare')
   if (!box) return
+  const seq = ++anCmpSeq
   if (anSel.length !== 2) { box.style.display = 'none'; return }
-  const [a, b] = await Promise.all(anSel.map(f => ipcRenderer.invoke('analyze-get', f)))
+  const [a, b] = await Promise.all(anSel.map(f => anGetBericht(f)))
+  if (seq !== anCmpSeq) return   // inzwischen neue Auswahl - deren Ergebnis gewinnt
   if (!a || !b) { box.style.display = 'none'; return }
   box.style.display = ''
   // aelterer Lauf links (A), neuerer rechts (B)

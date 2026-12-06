@@ -130,15 +130,10 @@ private:
     ULONG enableErr_ = 0;
 };
 
-// PID -> Exe-Name (lowercase, ohne Pfad) mit kleinem Cache - fuer den pmIgnore-Filter.
-inline std::string pidExeName(uint32_t pid) {
-    static std::map<uint32_t, std::string> cache;
-    static std::mutex mx;
-    {
-        std::lock_guard<std::mutex> lk(mx);
-        auto it = cache.find(pid);
-        if (it != cache.end()) return it->second;
-    }
+// PID -> Exe-Name (lowercase, ohne Pfad, UTF-8) mit Cache - fuer den pmIgnore-Filter und die
+// Namen im Bericht. Vorher: (char)tolower(wchar) verstuemmelte Nicht-ASCII-Namen zu
+// ungueltigem UTF-8 im Bericht (Pruefbericht, Niedrig-Liste).
+inline std::string pidExeNameLesen(uint32_t pid) {
     std::string name;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (h) {
@@ -147,14 +142,41 @@ inline std::string pidExeName(uint32_t pid) {
             std::wstring w(buf, n);
             size_t sl = w.find_last_of(L"\\/");
             if (sl != std::wstring::npos) w = w.substr(sl + 1);
-            for (wchar_t c : w) name += (char)tolower((int)c);
+            if (!w.empty()) {
+                CharLowerBuffW(&w[0], (DWORD)w.size());
+                int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+                if (len > 0) { name.resize(len); WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &name[0], len, nullptr, nullptr); }
+            }
         }
         CloseHandle(h);
     }
-    std::lock_guard<std::mutex> lk(mx);
-    if (cache.size() > 512) cache.clear();
-    cache[pid] = name;
     return name;
+}
+struct PidNameCache { std::map<uint32_t, std::string> m; std::mutex mx; };
+inline PidNameCache& pidNameCache() { static PidNameCache c; return c; }
+inline std::string pidExeName(uint32_t pid) {
+    auto& c = pidNameCache();
+    {
+        std::lock_guard<std::mutex> lk(c.mx);
+        auto it = c.m.find(pid);
+        if (it != c.m.end()) return it->second;
+    }
+    std::string name = pidExeNameLesen(pid);
+    std::lock_guard<std::mutex> lk(c.mx);
+    if (c.m.size() > 4096) c.m.clear();
+    c.m[pid] = name;
+    return name;
+}
+// Prozessstart (Kernel-Ereignis): Namen SOFORT frisch lesen und den Cache ueberschreiben.
+// So bekommt eine wiederverwendete PID den neuen Namen (vorher hing der Cache nur an der PID),
+// und kurzlebige Prozesse sind benannt, bevor sie enden (vorher erst nach dem Stopp aufgeloest
+// -> namenlos). Prozessstarts sind selten, der Aufruf kostet nur einen OpenProcess.
+inline void pidExeNameFrisch(uint32_t pid) {
+    std::string name = pidExeNameLesen(pid);
+    if (name.empty()) return;   // schon beendet/kein Zugriff: alten Eintrag nicht mit leer ueberschreiben
+    auto& c = pidNameCache();
+    std::lock_guard<std::mutex> lk(c.mx);
+    c.m[pid] = name;
 }
 
 } // namespace luetw

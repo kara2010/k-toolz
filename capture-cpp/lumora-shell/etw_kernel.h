@@ -59,13 +59,17 @@ static const UCHAR OP_PROC_START = 1, OP_PROC_END = 2;
 class DriverTable {
 public:
     void build() {
-        bases_.clear(); names_.clear();
+        bases_.clear(); names_.clear(); ends_.clear();
         LPVOID img[2048]; DWORD need = 0;
         if (!EnumDeviceDrivers(img, sizeof(img), &need)) return;
         int n = (int)(need / sizeof(LPVOID)); if (n > 2048) n = 2048;
         std::vector<std::pair<uint64_t, std::string>> v;
         v.reserve(n);
         for (int i = 0; i < n; ++i) {
+            // Basis 0 = vom System verborgen (ohne Rechte/KASLR-Schutz). Solche Eintraege nicht
+            // aufnehmen: lauter Nullen haetten JEDE Routine dem zuletzt sortierten Treiber
+            // zugeschlagen (Pruefbericht, Niedrig-Liste). Leere Tabelle -> "unbekannt".
+            if (!img[i]) continue;
             wchar_t nm[64] = {};
             if (!K32GetDeviceDriverBaseNameW(img[i], nm, 63)) continue;
             std::string s; for (wchar_t c : nm) { if (!c) break; s += (char)tolower((int)c); }
@@ -74,18 +78,47 @@ public:
         std::sort(v.begin(), v.end());
         bases_.reserve(v.size()); names_.reserve(v.size());
         for (auto& e : v) { bases_.push_back(e.first); names_.push_back(std::move(e.second)); }
+        // Groessen aus der Modulliste des Systems: ohne sie wurde jede Adresse hinter dem
+        // LETZTEN Treiber diesem zugeschlagen. Fehlt die Liste, gilt wie bisher die naechste
+        // Basis als Grenze und fuer den letzten Eintrag keine.
+        ends_.assign(bases_.size(), 0);
+        typedef LONG (NTAPI* NtQSI)(ULONG, PVOID, ULONG, PULONG);
+        auto q = (NtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+        struct ModInfo { HANDLE Section; PVOID MappedBase; PVOID ImageBase; ULONG ImageSize; ULONG Flags;
+                         USHORT LoadOrderIndex, InitOrderIndex, LoadCount, OffsetToFileName; UCHAR FullPathName[256]; };
+        if (q && !bases_.empty()) {
+            ULONG len = 0; q(11 /*SystemModuleInformation*/, nullptr, 0, &len);
+            if (len > 0 && len < (16u << 20)) {
+                std::vector<uint8_t> buf(len + 4096);
+                if (q(11, buf.data(), (ULONG)buf.size(), &len) >= 0) {
+                    ULONG cnt = *(ULONG*)buf.data();
+                    auto* mods = (ModInfo*)(buf.data() + sizeof(void*));   // NumberOfModules + Ausrichtung
+                    if (sizeof(void*) + (size_t)cnt * sizeof(ModInfo) <= buf.size())
+                        for (ULONG i = 0; i < cnt; ++i) {
+                            uint64_t b = (uint64_t)mods[i].ImageBase;
+                            if (!b || !mods[i].ImageSize) continue;
+                            auto it = std::lower_bound(bases_.begin(), bases_.end(), b);
+                            if (it != bases_.end() && *it == b) ends_[it - bases_.begin()] = b + mods[i].ImageSize;
+                        }
+                }
+            }
+        }
     }
     // Index in die Tabelle (fuer den heissen Pfad: KEINE Strings) - -1 = unbekannt
     int indexOf(uint64_t routine) const {
         if (bases_.empty() || routine < bases_[0]) return -1;
         auto it = std::upper_bound(bases_.begin(), bases_.end(), routine);
-        return (int)(it - bases_.begin()) - 1;
+        int i = (int)(it - bases_.begin()) - 1;
+        if (i >= 0 && i < (int)ends_.size() && ends_[i] && routine >= ends_[i]) return -1;   // hinter dem Modul
+        return i;
     }
+    size_t mitGroesse() const { size_t n = 0; for (auto e : ends_) if (e) ++n; return n; }
     const std::string& name(int idx) const { static std::string leer = "(unbekannt)"; return (idx >= 0 && idx < (int)names_.size()) ? names_[idx] : leer; }
     size_t size() const { return names_.size(); }
 private:
     std::vector<uint64_t> bases_;
     std::vector<std::string> names_;
+    std::vector<uint64_t> ends_;   // Modulende je Eintrag (0 = unbekannt)
 };
 
 class KernelTrace {

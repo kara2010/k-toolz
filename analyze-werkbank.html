@@ -447,11 +447,17 @@
     let r = null
     try {
       // Direkt vom data.lumora-Mapping: v2-Reports sind Megabytes, kein IPC-Umweg.
-      const resp = await fetch('https://data.k-toolz/analyze/' + file + '?t=' + Date.now())
+      const resp = await fetch('https://analyze.k-toolz/' + file + '?t=' + Date.now())
       if (resp.ok) r = await resp.json()
     } catch (e) {}
     if (!r || typeof r !== 'object' || !Array.isArray(r.ftSeries)) {
       zeigHinweis([tr('Bericht konnte nicht geladen werden.'), file])
+      // Kopf und Export nicht beim vorigen Lauf stehen lassen
+      bericht = null; bpZu()
+      document.getElementById('exportKnopf').style.display = 'none'
+      document.getElementById('laufName').textContent = tr('Kein Lauf geladen')
+      document.getElementById('laufMeta').textContent = ''
+      ladeListe()   // z. B. inzwischen im Reiter geloescht: Liste nicht veraltet stehen lassen
       return
     }
     bericht = r
@@ -641,11 +647,12 @@
   // --- Vergleich (Lauf B als Overlay) --------------------------------------------
   let vglFile = null
   async function vglMit(file) {
+    if (!/^report-[0-9-]+\.json$/.test(file || '')) return   // wie ladeLauf (Pruefbericht, Niedrig-Liste)
     if (file === berichtFile) return              // sich selbst vergleichen ist sinnlos
     if (vglFile === file) { vglAus(); return }    // zweiter Klick schaltet aus
     let rB = null
     try {
-      const resp = await fetch('https://data.k-toolz/analyze/' + file + '?t=' + Date.now())
+      const resp = await fetch('https://analyze.k-toolz/' + file + '?t=' + Date.now())
       if (resp.ok) rB = await resp.json()
     } catch (e) {}
     if (!rB || !Array.isArray(rB.ftSeries)) return
@@ -714,10 +721,18 @@
   // Lauf-Wechsel aus der Shell (Fenster lebt schon, Nutzer waehlt anderen Lauf im Reiter)
   ipcRenderer.on('wb-open', (e, file) => { if (typeof file === 'string' && file) { ladeLauf(file); ladeListe() } })
 
-  // Start: Lauf-Browser fuellen; Lauf aus dem Query-Parameter (vom ersten Navigate)
+  // Liste war nur beim Oeffnen geladen: im Reiter geloeschte oder neue Laeufe fehlten bzw.
+  // blieben stehen. Beim Zurueckkehren ins Fenster neu laden (Pruefbericht, Niedrig-Liste).
+  addEventListener('focus', () => { ladeListe() })
+
+  // Start: Lauf-Browser fuellen; Lauf aus dem Query-Parameter (vom ersten Navigate). Ein
+  // Klick, der waehrend der Fenstererzeugung kam, liegt in der Shell bereit und gewinnt.
   ladeListe()
   const qf = new URLSearchParams(location.search).get('file')
-  if (qf) ladeLauf(qf)
+  ipcRenderer.invoke('analyze-wb-pending').then((p) => {
+    const f = (typeof p === 'string' && p) ? p : qf
+    if (f) ladeLauf(f)
+  }).catch(() => { if (qf) ladeLauf(qf) })
 </script>
 </body>
 </html>
