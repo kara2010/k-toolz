@@ -226,10 +226,39 @@ inline bool processByName(const std::wstring& exeName) {
     return found;
 }
 
+// Ordner-Praefixe fuer den Vergleich mit Prozess-Pfaden (klein, mit Endtrenner). Windows meldet
+// Prozesse von Netz- oder subst-Laufwerken mit dem AUFGELOESTEN Pfad (UNC statt Z:\\, gemessen) -
+// darum zusaetzlich den aufgeloesten Ordnerpfad (GetFinalPathNameByHandle) mitpruefen.
+inline std::vector<std::wstring> folderPrefixes(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    auto add = [&](std::wstring p) {
+        for (auto& c : p) { c = towlower(c); if (c == L'/') c = L'\\'; }
+        if (!p.empty() && p.back() != L'\\') p += L'\\';
+        if (!p.empty() && std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p);
+    };
+    add(dir);
+    HANDLE h = CreateFileW(dir.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        wchar_t buf[MAX_PATH * 2] = {};
+        DWORD n = GetFinalPathNameByHandleW(h, buf, MAX_PATH * 2, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        CloseHandle(h);
+        if (n > 0 && n < MAX_PATH * 2) {
+            std::wstring p = buf;
+            if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) p = L"\\\\" + p.substr(8);
+            else if (p.rfind(L"\\\\?\\", 0) == 0) p = p.substr(4);
+            add(p);
+        }
+    }
+    return out;
+}
+inline bool startsWithAny(const std::wstring& low, const std::vector<std::wstring>& prefixes) {
+    for (auto& p : prefixes) if (low.rfind(p, 0) == 0) return true;
+    return false;
+}
+
 // Irgendein Prozess aus dem Spielordner? (Launcher-Exes/anderer Prozessname/DRM-frei)
 inline bool anyProcessInFolder(const std::wstring& dir) {
-    std::wstring prefix = dir; if (!prefix.empty() && prefix.back() != L'\\') prefix += L'\\';
-    for (auto& c : prefix) c = towlower(c);
+    std::vector<std::wstring> prefixes = folderPrefixes(dir);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W pe{ sizeof(pe) }; bool found = false;
@@ -239,7 +268,7 @@ inline bool anyProcessInFolder(const std::wstring& dir) {
         wchar_t buf[MAX_PATH * 2] = {}; DWORD len = MAX_PATH * 2;
         if (QueryFullProcessImageNameW(h, 0, buf, &len)) {
             std::wstring p = buf; for (auto& c : p) c = towlower(c);
-            if (p.rfind(prefix, 0) == 0) found = true;
+            if (startsWithAny(p, prefixes)) found = true;
         }
         CloseHandle(h);
         if (found) break;
@@ -280,10 +309,50 @@ struct LaunchSession {
     ULONGLONG raiseUntil = 0;
 };
 
+// Sammelordner (Laufwerkswurzel, Bibliotheks-/Programmordner): "irgendein Prozess aus diesem
+// Ordner" sagt dort nichts ueber das Spiel - ein fremdes Programm im selben Sammelordner sperrte
+// sonst weitere Starts ("laeuft bereits") und zaehlte als Spielzeit.
+inline bool isGenericFolder(const std::wstring& dir) {
+    std::wstring d = dir; while (!d.empty() && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    if (d.size() <= 2) return true;                                    // "C:" bzw. leer
+    size_t sl = d.find_last_of(L"\\/");
+    std::wstring last = sl == std::wstring::npos ? d : d.substr(sl + 1);
+    for (auto& c : last) c = towlower(c);
+    static const wchar_t* generic[] = { L"common", L"steamapps", L"steamlibrary", L"games", L"spiele", L"program files",
+        L"program files (x86)", L"programme", L"xboxgames", L"epic games", L"gog games", L"desktop", L"downloads",
+        L"windows", L"system32", L"users" };
+    for (auto g : generic) if (last == g) return true;
+    return false;
+}
+// Laeuft ein Prozess mit diesem Exe-Namen aus diesem Ordner (oder darunter)? Ist mindestens ein
+// gleichnamiger Prozess nicht lesbar (Administrator), gilt er als moeglicher Treffer (wie bisher).
+inline bool processFromFolder(const std::wstring& exeName, const std::wstring& dir) {
+    std::wstring low = exeName; for (auto& c : low) c = towlower(c);
+    std::vector<std::wstring> prefixes = folderPrefixes(dir);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return true;
+    PROCESSENTRY32W pe{ sizeof(pe) }; bool hit = false;
+    if (Process32FirstW(snap, &pe)) do {
+        std::wstring n = pe.szExeFile; for (auto& c : n) c = towlower(c);
+        if (n != low) continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (!h) { hit = true; break; }
+        wchar_t buf[MAX_PATH * 2] = {}; DWORD len = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(h, 0, buf, &len)) {
+            std::wstring p = buf; for (auto& c : p) c = towlower(c);
+            if (startsWithAny(p, prefixes)) hit = true;
+        } else hit = true;
+        CloseHandle(h);
+        if (hit) break;
+    } while (Process32NextW(snap, &pe));
+    CloseHandle(snap);
+    return hit;
+}
+
 inline bool probeRunning(const LaunchSession& s) {
     if (!s.appId.empty() && steamAppRunning(s.appId) == 1) return true;   // 1) Steam-Registry
     if (processByName(s.exeName)) return true;                            // 2) Exe-Name
-    if (!s.isLnk && anyProcessInFolder(s.gameDir)) return true;           // 3) Ordner-Prozess
+    if (!s.isLnk && !isGenericFolder(s.gameDir) && anyProcessInFolder(s.gameDir)) return true;   // 3) Ordner-Prozess (nur echter Spielordner)
     return false;
 }
 

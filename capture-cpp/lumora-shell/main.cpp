@@ -548,6 +548,30 @@ static std::set<std::string> listRunningExes() {
     CloseHandle(snap);
     return out;
 }
+// Bibliothek speichern (save-games) mit zwei Sicherungen; Zielordner als Parameter, damit der
+// Selbsttest (--test-launcher) in einem Temp-Ordner statt im echten Datenordner pruefen kann.
+// alt = letzter lesbarer Stand (readLibraryGames).
+static bool saveLibraryFile(const std::wstring& dir, const std::string& neu, const json& alt) {
+    json nj = json::parse(neu, nullptr, false);
+    if (!nj.is_array()) { bcLogStream("save-games: kein JSON-Array - nicht gespeichert"); return false; }
+    // Vorhandene, aber unlesbare Datei (beschaedigt) NIE ueberschreiben, ohne sie zu sichern:
+    // readLibraryGames() liefert dafuer ein leeres Array, die Schrumpf-Sicherung griff dann nicht.
+    std::string roh = readFile(dir + L"\\games.json");
+    bool leer = roh.find_first_not_of(" \t\r\n") == std::string::npos;
+    if (!leer && !json::parse(roh, nullptr, false).is_array()) {
+        std::wstring name = L"games.json.defekt-" + std::to_wstring((unsigned long long)time(nullptr));
+        writeFile(dir + L"\\" + name, roh);
+        bcLogStream("save-games: games.json war nicht lesbar - Kopie als " + narrow(name) + " gesichert");
+    }
+    // Schrumpft die Bibliothek stark (z.B. UI startete wegen eines Leseaussetzers mit leerer
+    // Liste und speichert dann), vorher den alten Stand sichern - Loeschen bleibt erlaubt, aber
+    // der letzte volle Stand ist wiederherstellbar. Auch kleine Bibliotheken (vorher erst ab 3).
+    if (alt.is_array() && !alt.empty() && (nj.empty() || nj.size() * 2 < alt.size())) {
+        writeFile(dir + L"\\games.json.vorher", alt.dump());
+        bcLogStream("save-games: Bibliothek schrumpft " + std::to_string(alt.size()) + " -> " + std::to_string(nj.size()) + " - alter Stand in games.json.vorher gesichert");
+    }
+    return writeFile(dir + L"\\games.json", neu);
+}
 static json readLibraryGames() {
     // Gleicher Letzter-guter-Stand-Schutz wie loadSettings (dort begruendet).
     static std::mutex mx; static json cache = nullptr;
@@ -814,6 +838,55 @@ static void inputBridgeOnEnd(const std::string& gamePath) {
     }
 }
 
+// --- Spielzeit-Zwischenstand: laufende Sitzungen ueberleben Absturz, Tray-Beenden, Herunterfahren ---
+// Vorher wurde die Spielzeit NUR am Sitzungsende gebucht; endete K-Toolz vorher, war die laufende
+// Sitzung weg (und ein fuers Spiel eingeschaltetes HDR blieb an). Jetzt steht der Stand hoechstens
+// 30 s alt in laufende-spiele.json; beim naechsten Start bucht die UI ihn nach (pending-play-sessions).
+// Aufrufer halten g_launchMx. Geschrieben wird nur bei geaenderter Sitzungsmenge oder alle 30 s.
+static ULONGLONG g_sessPersistLast = 0;
+static std::string g_sessPersistSig = "-";
+static std::mutex g_pendingCreditMx;
+static json g_pendingCredit = json::array();
+static std::wstring runningSessionsPath() { return dataDir() + L"\\laufende-spiele.json"; }
+static void persistRunningSessions(bool force) {
+    ULONGLONG now = GetTickCount64();
+    json arr = json::array(); std::string sig;
+    for (auto& s : g_launches) if (!s.done && s.started && s.startTs) {
+        std::string exeLow = narrow(s.exeName); for (auto& c : exeLow) c = (char)tolower((unsigned char)c);
+        arr.push_back({ {"gamePath", narrow(s.gamePath)}, {"exe", exeLow}, {"durationMs", (long long)(now - s.startTs)}, {"hdr", s.useHdr && g_hdrByLauncher} });
+        sig += narrow(s.gamePath) + "|";
+    }
+    for (auto& [k, es] : g_extSessions) {
+        arr.push_back({ {"gamePath", es.gamePath}, {"exe", k}, {"durationMs", (long long)(now - es.startTs)}, {"hdr", es.hdrOn} });
+        sig += es.gamePath + "|";
+    }
+    if (!force && sig == g_sessPersistSig && (arr.empty() || now - g_sessPersistLast < 30000)) return;
+    g_sessPersistSig = sig; g_sessPersistLast = now;
+    if (arr.empty()) DeleteFileW(runningSessionsPath().c_str());
+    else writeFile(runningSessionsPath(), arr.dump());
+}
+// Beim Start: Reste der letzten Sitzung uebernehmen (einmal), Datei loeschen. HDR zuruecksetzen,
+// wenn K-Toolz es fuer ein Spiel eingeschaltet hatte und das Spiel nicht mehr laeuft (laeuft es
+// noch, uebernimmt der Fremdstart-Watcher es wie gewohnt).
+static void loadPendingSessions() {
+    std::string roh = readFile(runningSessionsPath());
+    if (roh.empty()) return;
+    json arr = json::parse(roh, nullptr, false);
+    DeleteFileW(runningSessionsPath().c_str());
+    if (!arr.is_array()) return;
+    bool hdrAus = false;
+    std::lock_guard<std::mutex> lk(g_pendingCreditMx);
+    for (auto& e : arr) {
+        if (!e.is_object() || !e.contains("gamePath") || !e["gamePath"].is_string() || !e.contains("durationMs") || !e["durationMs"].is_number()) continue;
+        long long ms = e["durationMs"].get<long long>();
+        if (ms <= 0 || ms > 48LL * 3600 * 1000) continue;
+        g_pendingCredit.push_back({ {"gamePath", e["gamePath"]}, {"durationMs", ms} });
+        std::string exe = e.contains("exe") && e["exe"].is_string() ? e["exe"].get<std::string>() : "";
+        if (e.contains("hdr") && e["hdr"].is_boolean() && e["hdr"].get<bool>() && !exe.empty() && !lulaunch::processByName(widen(exe))) hdrAus = true;
+        lulaunch::playLog(dataDir(), "NACHGEBUCHT (letzte Sitzung endete ohne Abschluss): " + e["gamePath"].get<std::string>() + " " + std::to_string(ms / 1000) + "s");
+    }
+    if (hdrAus) { lulaunch::setHDR(false); lulaunch::playLog(dataDir(), "HDR aus (vom Spiel der letzten Sitzung eingeschaltet, Spiel laeuft nicht mehr)"); }
+}
 // Fremdstart-Watcher (2s-Takt wie Electron-Nachruestung: HDR geht an, BEVOR das Spiel
 // seine Display-Faehigkeiten prueft; Ende nach 3 leeren Scans ~6s gegen DRM-Handoff).
 static void CALLBACK launchWaitCb(PVOID, BOOLEAN);   // (unten definiert) Exit-Wait -> Wake-Message
@@ -852,6 +925,13 @@ static void extWatchTick() {
         if (exe.empty() || exe.rfind(".exe") != exe.size() - 4) continue;
         bool activeLaunch = false; for (auto& a : g_activeLaunchExes) if (a == exe) { activeLaunch = true; break; }
         if (activeLaunch || g_extSessions.count(exe) || !running.count(exe)) continue;
+        // Nur der Exe-NAME passt (z. B. game.exe/launcher.exe eines ganz anderen Programms)?
+        // Bei direkten Exe-Eintraegen muss der laufende Prozess aus dem Spielordner stammen.
+        // Nicht lesbare Prozesse (als Administrator gestartet) zaehlen weiter wie bisher.
+        if (plow.size() > 4 && plow.rfind(".exe") == plow.size() - 4) {
+            std::wstring wp = widen(p); size_t sl = wp.find_last_of(L"\\/");
+            if (sl != std::wstring::npos && !lulaunch::processFromFolder(widen(exe), wp.substr(0, sl))) continue;
+        }
         ExtSession s{ p, g.value("name", ""), GetTickCount64(), 0, false };
         lulaunch::playLog(dataDir(), "EXTERN erkannt: " + exe + " (" + s.name + ") hdr=" + (g.value("hdr", false) ? "true" : "false"));
         // HDR wie beim Eigenstart - nur wenn nicht schon eine andere Session HDR verwaltet
@@ -885,6 +965,7 @@ static void extWatchTick() {
     }
     // Takt dynamisch (wie launchTick): Ende-Verdacht schnell mit 1s bestaetigen (3 leere
     // Scans -> Ende in ~3s statt ~6s, Start der Zaehlung kommt per Exit-Wake sofort).
+    persistRunningSessions(false);   // Spielzeit-Zwischenstand (Absturz/Beenden)
     opAutomatikTick(running);   // PlainOSD-Profil per Programmname
     SetTimer(g_hwnd, TIMER_EXTWATCH, suspectEnd ? 1000 : 2000, nullptr);
 }
@@ -1017,6 +1098,7 @@ static void launchTick() {
         }
     }
     g_launches.erase(std::remove_if(g_launches.begin(), g_launches.end(), [](const lulaunch::LaunchSession& s) { return s.done; }), g_launches.end());
+    persistRunningSessions(false);   // Ende/Start sofort festhalten (Doppelbuchung nach Absturz vermeiden)
     if (g_launches.empty()) { KillTimer(g_hwnd, TIMER_LAUNCH); return; }
     // Takt dynamisch: Ende-/Handoff-Verdacht (gestartete Session ohne lebendes Handle,
     // z.B. direkt nach dem Exit-Wake) schnell mit 1s bestaetigen (absent>=2 -> Ende in
@@ -1032,6 +1114,22 @@ static void launchTick() {
 // launch-game-Handler (laeuft im Worker-Thread: HDR-Wartezeit + AUMID-Suche blockieren das UI nicht).
 static json launchGame(const json& args) {
     std::wstring gamePath = widen(args[0].get<std::string>());
+    {   // Nur Spiele aus der eigenen Bibliothek (games.json) starten: ohne diese Pruefung konnte
+        // jedes in die WebView eingeschleuste Skript beliebige Programme ausfuehren lassen.
+        // Die UI speichert ein neues Spiel (save-games) vor dem ersten Start - Reihenfolge der
+        // Nachrichten bleibt erhalten, darum steht es hier bereits in der Datei.
+        std::wstring want = gamePath; for (auto& c : want) c = towlower(c);
+        bool inLib = false;
+        for (auto& g : readLibraryGames()) {
+            if (!g.is_object() || !g.contains("path") || !g["path"].is_string()) continue;
+            std::wstring p = widen(g["path"].get<std::string>()); for (auto& c : p) c = towlower(c);
+            if (p == want) { inLib = true; break; }
+        }
+        if (!inLib) {
+            lulaunch::playLog(dataDir(), "LAUNCH abgelehnt - Pfad steht nicht in der Bibliothek");
+            return { {"success", false}, {"error", "Dieses Spiel steht nicht in der Bibliothek."} };
+        }
+    }
     {   // Doppelstart-Sperre: solange ein Spiel laeuft oder gerade startet (Eigen- ODER
         // Fremdstart), wird kein zweites gestartet - auch nicht dasselbe (Doppel-Instanz).
         // Ausnahme: eine Eigenstart-Session, die nach 30s nie erkannt wurde (reenabled -
@@ -1047,9 +1145,14 @@ static json launchGame(const json& args) {
         }
     }
     json opts = args.size() >= 2 && args[1].is_object() ? args[1] : json::object();
-    bool useHdr = opts.value("useHdr", false);
-    bool admin = opts.value("admin", false);
-    std::vector<std::wstring> largs = lulaunch::tokenizeArgs(widen(opts.value("args", "")));
+    // Typsicher: opts.value() warf bei falschem Typ (z. B. args als Zahl) VOR dem try ->
+    // Antwort null -> der Startknopf blieb dauerhaft auf "Wird gestartet...".
+    auto optBool = [&](const char* k) { auto it = opts.find(k); return it != opts.end() && it->is_boolean() && it->get<bool>(); };
+    bool useHdr = optBool("useHdr");
+    bool admin = optBool("admin");
+    auto ait = opts.find("args");
+    std::wstring rawArgs = widen(ait != opts.end() && ait->is_string() ? ait->get<std::string>() : std::string());
+    std::vector<std::wstring> largs = lulaunch::tokenizeArgs(rawArgs);
     try {
         if (useHdr) {
             lulaunch::setHDR(true);
@@ -1068,7 +1171,11 @@ static json launchGame(const json& args) {
         bool isXbox = std::regex_search(gamePath, std::wregex(LR"(\\XboxGames\\)", std::regex::icase));
         std::string appId = isXbox ? "" : lulaunch::steamAppIdForExe(gamePath);
         std::wstring gameDir = gamePath.substr(0, gamePath.find_last_of(L'\\'));
-        std::wstring argStr; for (auto& a : largs) { if (!argStr.empty()) argStr += L' '; argStr += a; }
+        // Argumente so weitergeben, wie der Nutzer sie geschrieben hat: das Zerlegen + Zusammenfuegen
+        // mit Leerzeichen entfernte Anfuehrungszeichen (-config "C:\Mein Ordner\x.ini" kam zerteilt an).
+        std::wstring argStr = rawArgs;
+        while (!argStr.empty() && iswspace(argStr.back())) argStr.pop_back();
+        while (!argStr.empty() && iswspace(argStr.front())) argStr.erase(argStr.begin());
 
         if (isXbox) {
             // UWP: Exe ist gesperrt -> Start ueber die AUMID (shell:appsFolder)
@@ -1096,6 +1203,17 @@ static json launchGame(const json& args) {
         lulaunch::playLog(dataDir(), "LAUNCH " + narrow(s.exeName) + " kind=" + (isXbox ? "xbox" : (!appId.empty() ? "steam" : (isLnk ? "lnk" : "direct"))) + " appid=" + (appId.empty() ? "-" : appId));
         {
             std::lock_guard<std::mutex> lk(g_launchMx);
+            // Eine fruehere Eigenstart-Sitzung, die nach 30 s nicht erkannt und darum freigegeben
+            // wurde, wird durch diesen Neustart abgeloest. Blieb sie aktiv, erkannten beide
+            // Sitzungen das Spiel und die Spielzeit wurde doppelt gebucht. (HDR hat sie bei der
+            // Freigabe schon abgegeben; ein Exit-Wait existiert erst ab der Erkennung.)
+            for (auto& alt : g_launches) if (!alt.done && !alt.started && alt.reenabled) {
+                std::string altLow = narrow(alt.exeName); for (auto& c : altLow) c = (char)tolower((unsigned char)c);
+                g_activeLaunchExes.erase(std::remove(g_activeLaunchExes.begin(), g_activeLaunchExes.end(), altLow), g_activeLaunchExes.end());
+                launchDetachHandle(alt);
+                alt.done = true;
+                lulaunch::playLog(dataDir(), "ABGELOEST durch Neustart: " + altLow);
+            }
             std::string exeLow = narrow(s.exeName); for (auto& c : exeLow) c = (char)tolower((unsigned char)c);
             g_activeLaunchExes.push_back(exeLow);         // Fremdstart-Watcher: dieses Spiel gehoert jetzt dem Eigenstart-Monitor
             auto ext = g_extSessions.find(exeLow);        // lief es schon fremd? Dort sauber abschliessen (keine Doppelzaehlung)
@@ -6781,14 +6899,11 @@ static json handleChannel(const std::string& channel, const json& args) {
         // Schrumpft die Bibliothek stark (z.B. UI startete wegen eines Leseaussetzers mit
         // leerer Liste und speichert dann), vorher den alten Stand sichern - Loeschen
         // bleibt erlaubt, aber der letzte volle Stand ist wiederherstellbar.
-        std::string neu = args[0].get<std::string>();
-        json nj = json::parse(neu, nullptr, false);
-        json alt = readLibraryGames();
-        if (nj.is_array() && alt.is_array() && alt.size() >= 3 && nj.size() * 2 < alt.size()) {
-            writeFile(dataDir() + L"\\games.json.vorher", alt.dump());
-            bcLogStream("save-games: Bibliothek schrumpft " + std::to_string(alt.size()) + " -> " + std::to_string(nj.size()) + " - alter Stand in games.json.vorher gesichert");
-        }
-        writeFile(dataDir() + L"\\games.json", neu); return true;
+        return saveLibraryFile(dataDir(), args[0].get<std::string>(), readLibraryGames());
+    }
+    if (channel == "pending-play-sessions") {   // einmalig: Spielzeit aus der letzten, nicht abgeschlossenen Sitzung
+        std::lock_guard<std::mutex> lk(g_pendingCreditMx);
+        json r = g_pendingCredit; g_pendingCredit = json::array(); return r;
     }
     if (channel == "save-prefs" && args.size() >= 1 && args[0].is_string()) {
         writeFile(dataDir() + L"\\prefs.json", args[0].get<std::string>()); return true;
@@ -6972,22 +7087,28 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "group-leave") return groupLeave(false, 0);
     if (channel == "group-status") return groupPublicState();
     // ---- Artwork/Netz (laufen im Worker-Thread, s. onWebMessage) ----
+    // Nichts gefunden UND dabei voruebergehende Netzfehler (offline, 429, 5xx)? -> {retry:true}:
+    // die UI versucht es spaeter erneut, statt das Spiel dauerhaft als "ohne Cover" zu merken.
+    auto artErgebnis = [](json r) -> json { return (r.is_null() && luart::g_httpTransient > 0) ? json{ {"retry", true} } : r; };
     if (channel == "fetch-cover") {
         std::string name = args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "";
         std::string appId = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
+        luart::g_httpTransient = 0;
         json steam = luart::fetchCoverSteam(name, appId);
         if (steam.is_string()) return steam;
-        return appId.empty() ? luart::fetchCoverMSStore(name) : json(nullptr);   // wie main.js: MS Store nur ohne feste appId
+        return artErgebnis(appId.empty() ? luart::fetchCoverMSStore(name) : json(nullptr));   // wie main.js: MS Store nur ohne feste appId
     }
     if (channel == "fetch-hero") {
         std::string name = args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "";
         std::string appId = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
-        return luart::fetchSteamHero(name, appId);
+        luart::g_httpTransient = 0;
+        return artErgebnis(luart::fetchSteamHero(name, appId));
     }
     if (channel == "fetch-game-info") {
         std::string name = args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "";
         std::string appId = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
-        return luart::fetchGameInfo(name, appId);
+        luart::g_httpTransient = 0;
+        return artErgebnis(luart::fetchGameInfo(name, appId));
     }
     if (channel == "fetch-image-url")
         return luart::fetchImageUrl(args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "");
@@ -7034,7 +7155,15 @@ static json handleChannel(const std::string& channel, const json& args) {
         return true;
     }
     if (channel == "browse-game")        return pickPathDialog(L"Spiel auswählen", false, L"Spiele", L"*.exe;*.lnk");
-    if (channel == "browse-icon")        return pickPathDialog(L"Icon auswählen (.exe oder .ico)", false, L"Icon-Dateien", L"*.ico;*.exe");
+    if (channel == "browse-icon") {
+        // Liefert das BILD (data:image/png), nicht den Pfad: die WebView kann Pfade ausserhalb
+        // des Medienordners nicht anzeigen (mediaSrc -> ''), und g.icon = Pfad liess das Symbol
+        // dauerhaft leer. Gleicher Weg wie das automatische Exe-Symbol (get-file-icon, Schritt 3).
+        json p = pickPathDialog(L"Icon auswählen (.exe oder .ico)", false, L"Icon-Dateien", L"*.ico;*.exe");
+        if (!p.is_string() || p.get<std::string>().empty()) return nullptr;
+        json d = fileIconDataUrl(widen(p.get<std::string>()));
+        return d.is_string() ? d : json(nullptr);
+    }
     if (channel == "browse-scan-folder") return pickPathDialog(L"Ordner scannen", true, nullptr, nullptr);
     if (channel == "get-file-icon" && args.size() >= 1 && args[0].is_string()) {
         std::wstring p = widen(args[0].get<std::string>());
@@ -7827,6 +7956,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // einem echten Neustart verloren gehen (saveWindowState() hing bisher AUSSCHLIESSLICH
         // an WM_CLOSE). Hier sofort sichern, bevor Windows den Prozess beendet.
         saveWindowState(h, "queryendsession");
+        { std::lock_guard<std::mutex> lk(g_launchMx); persistRunningSessions(true); }   // laufende Spielzeit sichern
         return TRUE;   // Beenden zulassen
     case WM_ENDSESSION:
         // Zur Sicherheit erneut sichern (falls die Sitzung erst hier tatsaechlich endet) -
@@ -7845,6 +7975,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_wbCtrl) g_wbCtrl->Close();
         g_wbWv = nullptr; g_wbCtrl = nullptr;
         if (g_wbHwnd) { DestroyWindow(g_wbHwnd); g_wbHwnd = nullptr; }
+        { std::lock_guard<std::mutex> lk(g_launchMx); persistRunningSessions(true); }   // laufende Spielzeit fuer den naechsten Start sichern
         saveWindowState(h, "beenden"); DestroyWindow(h); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -8313,6 +8444,80 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     }
     // WheelToPad: Profil-Parser (kaputte Typen), Geraetezuordnung (Pedale), Achse->Knopf mit
     // Richtung, Knopf->Stick in beide Richtungen, Vorzeichen kleiner Achsen, aktives Profil.
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-launcher") == 0) {
+        // Selbsttest Launcher-Fixes (Scan robust, Speichersicherungen, Icon als Bild). Arbeitet
+        // nur in einem eigenen Temp-Ordner - der echte Datenordner wird nicht angefasst.
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* was, bool ok) { res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler; };
+        namespace fs = std::filesystem; std::error_code ec;
+        fs::path root = fs::path(tmp) / (L"kt-launcher-test-" + std::to_wstring(GetCurrentProcessId()));
+        fs::remove_all(root, ec); fs::create_directories(root / L"scan" / L"Mein Spiel" / L"bin", ec);
+        fs::create_directories(root / L"scan" / L"Ohne Exe", ec); fs::create_directories(root / L"daten", ec);
+        writeFile((root / L"scan" / L"Mein Spiel" / L"MeinSpiel.exe").wstring(), std::string(2048, 'x'));
+        writeFile((root / L"scan" / L"Mein Spiel" / L"bin" / L"tool.exe").wstring(), std::string(16, 'x'));
+        // 1) Scan mit Zusatzordnern aller Art (Zahl, leer, fehlender Ordner, echter Ordner)
+        json r; bool warf = false;
+        try { r = lushell::scanGames(json::array({ 42, "", narrow((root / L"fehlt").wstring()), narrow((root / L"scan").wstring()), nullptr })); } catch (...) { warf = true; }
+        pruef("Scan mit kaputten Zusatzordnern wirft nicht und liefert eine Liste", !warf && r.is_array());
+        bool gefunden = false;
+        if (r.is_array()) for (auto& g : r) if (g.is_object() && g.value("source", "") == "Ordner" && g.value("name", "") == "Mein Spiel"
+            && g.value("path", "").find("MeinSpiel.exe") != std::string::npos) gefunden = true;
+        pruef("Ordner-Scan findet das Spiel (groesste Exe)", gefunden);
+        // 2) Ein werfender Eintrag kostet nicht die uebrigen
+        int besucht = 0, erster = 1;
+        lushell::forEachEntry(root / L"scan", [&](const fs::directory_entry&) { ++besucht; if (erster) { erster = 0; throw std::runtime_error("x"); } });
+        pruef("forEachEntry laeuft nach einer Ausnahme weiter", besucht == 2);
+        // 3) Groessengrenze beim Lesen
+        writeFile((root / L"gross.txt").wstring(), std::string(5 * 1024 * 1024, 'a'));
+        pruef("readTextFile begrenzt grosse Dateien", lushell::readTextFile(root / L"gross.txt").size() <= 4u * 1024 * 1024 + 8192);
+        // 4) Speichern: beschaedigte Datei wird gesichert
+        std::wstring d = (root / L"daten").wstring();
+        writeFile(d + L"\\games.json", "{kaputt");
+        bool ok1 = saveLibraryFile(d, "[]", json::array());
+        int defekt = 0; std::string defInhalt;
+        for (auto& e : fs::directory_iterator(d, ec)) if (e.path().filename().wstring().rfind(L"games.json.defekt-", 0) == 0) { ++defekt; defInhalt = readFile(e.path().wstring()); }
+        pruef("beschaedigte games.json wird vor dem Ueberschreiben gesichert", ok1 && defekt == 1 && defInhalt == "{kaputt" && readFile(d + L"\\games.json") == "[]");
+        // 5) Kleine Bibliothek: 2 -> 0 sichert, 2 -> 1 nicht
+        json zwei = json::parse(R"([{"name":"A","path":"a.exe"},{"name":"B","path":"b.exe"}])");
+        writeFile(d + L"\\games.json", zwei.dump());
+        saveLibraryFile(d, "[]", zwei);
+        json vorher = json::parse(readFile(d + L"\\games.json.vorher"), nullptr, false);
+        pruef("leer gewordene kleine Bibliothek wird gesichert (games.json.vorher)", vorher.is_array() && vorher.size() == 2);
+        fs::remove(d + L"\\games.json.vorher", ec);
+        saveLibraryFile(d, R"([{"name":"A","path":"a.exe"}])", zwei);
+        pruef("normales Loeschen eines Spiels legt keine Sicherung an", !fs::exists(d + L"\\games.json.vorher", ec));
+        // 6) Kein Array -> nicht speichern
+        std::string vorAlt = readFile(d + L"\\games.json");
+        pruef("Nicht-Array wird abgelehnt und nichts ueberschrieben", !saveLibraryFile(d, "{}", zwei) && readFile(d + L"\\games.json") == vorAlt);
+        // 7) Icon aus einer Exe ist ein Bild (data:image/png), kein Pfad
+        wchar_t self[MAX_PATH] = {}; GetModuleFileNameW(nullptr, self, MAX_PATH);
+        json ic = fileIconDataUrl(self);
+        pruef("Exe-Symbol wird als data:image/png geliefert", ic.is_string() && ic.get<std::string>().rfind("data:image/png;base64,", 0) == 0);
+        // 7b) Exe-Auswahl: grosser Deinstallierer/Crash-Handler verliert gegen das Spiel; "Crash..."-Spiel bleibt
+        fs::create_directories(root / L"scan2" / L"Beispiel", ec);
+        writeFile((root / L"scan2" / L"Beispiel" / L"Spiel.exe").wstring(), std::string(1000, 'x'));
+        writeFile((root / L"scan2" / L"Beispiel" / L"unins000.exe").wstring(), std::string(9000, 'x'));
+        writeFile((root / L"scan2" / L"Beispiel" / L"UnityCrashHandler64.exe").wstring(), std::string(9000, 'x'));
+        std::wstring mainExe = lushell::findMainExe(root / L"scan2" / L"Beispiel", L"Beispiel");
+        pruef("Deinstallierer/Crash-Handler werden nicht als Spiel gewaehlt", mainExe.size() >= 9 && mainExe.substr(mainExe.size() - 9) == L"Spiel.exe");
+        pruef("Spiel mit 'Crash' im Namen bleibt waehlbar", !std::regex_match(std::string("Crashday.exe"), lushell::SKIP_HELPER_RE));
+        // 7c) Sonderzeichen: nur TM/(R)/(C) entfernen, Umlaute und Akzente bleiben
+        std::string nm = luart::cleanGameName("Caf\xC3\xA9 \xC3\x84rger \xE2\x80\x93 Spiel\xE2\x84\xA2 \xC2\xAE");
+        pruef("cleanGameName laesst Umlaute/Akzente/Gedankenstrich heil", nm == "Caf\xC3\xA9 \xC3\x84rger \xE2\x80\x93 Spiel");
+        // 8) Laeuft-Erkennung: Sammelordner und Exe-Name+Ordner
+        pruef("Sammelordner werden erkannt (Laufwerk, common, Program Files)", lulaunch::isGenericFolder(L"D:\\") && lulaunch::isGenericFolder(L"D:\\SteamLibrary\\steamapps\\common")
+            && lulaunch::isGenericFolder(L"C:\\Program Files (x86)\\") && lulaunch::isGenericFolder(L"E:\\Spiele"));
+        pruef("echter Spielordner ist kein Sammelordner", !lulaunch::isGenericFolder(L"D:\\SteamLibrary\\steamapps\\common\\Beispielspiel") && !lulaunch::isGenericFolder(L"C:\\Games\\Beispiel\\bin"));
+        std::wstring selbst = self; size_t selbstSl = selbst.find_last_of(L'\\');
+        std::wstring selbstName = selbst.substr(selbstSl + 1), selbstDir = selbst.substr(0, selbstSl);
+        pruef("Prozess mit Name UND Ordner wird gefunden", lulaunch::processFromFolder(selbstName, selbstDir));
+        pruef("gleicher Name aus fremdem Ordner zaehlt nicht", !lulaunch::processFromFolder(selbstName, root.wstring()));
+        fs::remove_all(root, ec);
+        res = "fehler=" + std::to_string(fehler) + "\n" + res;
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return 0;
+    }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-wheel") == 0) {
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         std::string res; int fehler = 0;
@@ -8767,6 +8972,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     // springen (real gemeldet). Wie Electron (bcColdLink, 1200ms nach ready): Link merken
     // und per Timer nachreichen, wenn die UI ihre Listener registriert hat.
     for (int i = 1; i < argc; ++i) { std::string a = narrow(argv[i]); if (a.rfind("ktoolz://", 0) == 0 || a.rfind("lumora://", 0) == 0) { g_coldDeepLink = a; SetTimer(hwnd, TIMER_COLDLINK, 2500, nullptr); } }
+    loadPendingSessions();                           // Spielzeit der letzten, nicht abgeschlossenen Sitzung
     SetTimer(hwnd, TIMER_EXTWATCH, 2000, nullptr);   // Fremdstart-Watcher (HDR-Automatik + Spielzeit fuer nicht-Lumora-Starts)
     SetTimer(hwnd, TIMER_NETSTAT, 1000, nullptr);    // Netzwerk-Statistik: Ziel-PID melden + Broker-Heartbeat (1 Hz, billig ohne Spiel)
     SetTimer(hwnd, TIMER_OSDPRELOAD, 3000, nullptr); // OSD-WebView2 ~3s nach Start vorwaermen (Browser-Prozess laeuft dann schon) -> Oeffnen sofort

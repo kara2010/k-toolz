@@ -45,11 +45,19 @@ inline std::string urlEnc(const std::string& s) {
 }
 
 struct HttpResp { int status = 0; std::string body; };
+// Voruebergehende Netzfehler (keine Verbindung, 429, 5xx) im aktuellen Worker-Thread zaehlen:
+// die Artwork-Kanaele melden dann "spaeter erneut" statt "nicht gefunden" (vorher markierte ein
+// kurzer Netzausfall ein Spiel dauerhaft als "kein Cover").
+inline thread_local int g_httpTransient = 0;
 // GET mit Redirect-Folge (WinHTTP-Default) + optionalen Zusatz-Headern + Timeout
 // (Default 15s; kurze Werte fuer Erreichbarkeits-Proben wie den /instanz-Hairpin-Check,
 // der sonst mit dem 60s-WinHTTP-Default die ganze Router-Phase blockiert).
-inline HttpResp httpGet(const std::string& url8, const std::wstring& extraHeaders = L"", int timeoutMs = 15000) {
+// maxBytes/totalMs (0 = ohne Grenze): Obergrenze fuer Antwortgroesse und Gesamtdauer - ein Server,
+// der langsam troepfelt oder riesige Daten liefert, haelt sonst einen Thread beliebig lange und
+// fuellt den Speicher (Bild-Abrufe setzen beides, Update-Downloads nicht). Abbruch -> status -1.
+inline HttpResp httpGet(const std::string& url8, const std::wstring& extraHeaders = L"", int timeoutMs = 15000, size_t maxBytes = 0, int totalMs = 0) {
     HttpResp r; std::wstring url = toW(url8);
+    const ULONGLONG t0 = GetTickCount64();
     URL_COMPONENTS uc{ sizeof(uc) }; wchar_t host[256] = {}, path[4096] = {};
     uc.lpszHostName = host; uc.dwHostNameLength = 255; uc.lpszUrlPath = path; uc.dwUrlPathLength = 4095;
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return r;
@@ -65,13 +73,19 @@ inline HttpResp httpGet(const std::string& url8, const std::wstring& extraHeader
         WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz, WINHTTP_NO_HEADER_INDEX);
         r.status = (int)st;
         for (;;) { DWORD avail = 0; if (!WinHttpQueryDataAvailable(req, &avail) || !avail) break;
+            if ((maxBytes && r.body.size() + avail > maxBytes) || (totalMs > 0 && GetTickCount64() - t0 > (ULONGLONG)totalMs)) {
+                r.status = -1; r.body.clear(); break;   // Grenze ueberschritten
+            }
             size_t off = r.body.size(); r.body.resize(off + avail); DWORD got = 0;
             if (!WinHttpReadData(req, &r.body[off], avail, &got)) { r.body.resize(off); break; }
             r.body.resize(off + got); if (!got) break; }
     }
     if (req) WinHttpCloseHandle(req); if (con) WinHttpCloseHandle(con); if (ses) WinHttpCloseHandle(ses);
+    if (r.status == 0 || r.status == 429 || r.status >= 500) ++g_httpTransient;
     return r;
 }
+// Bild-Abruf: hoechstens 25 MB und 45 s gesamt.
+inline HttpResp imgGet(const std::string& url) { return httpGet(url, L"", 15000, 25u * 1024 * 1024, 45000); }
 
 // POST mit JSON-Body (http UND https; fuer die gruppe.php-Vermittlung).
 inline HttpResp httpPost(const std::string& url8, const std::string& body, int timeoutMs = 8000) {
@@ -102,7 +116,13 @@ inline HttpResp httpPost(const std::string& url8, const std::string& body, int t
 
 // ---- Namensabgleich (1:1 aus main.js) ----
 inline std::string cleanGameName(const std::string& name) {
-    std::string s = std::regex_replace(name, std::regex("[\xE2\x84\xA2\xC2\xAE\xC2\xA9]"), " ");   // TM/(R)/(C) als UTF-8-Bytes
+    // ™/®/© als GANZE UTF-8-Folgen ersetzen. Die fruehere Zeichenklasse arbeitete auf einzelnen
+    // Bytes und zerstoerte dabei é, Ä, typografische Anfuehrungszeichen, Gedankenstriche, CJK ...
+    std::string s = name;
+    for (const char* seq : { "\xE2\x84\xA2", "\xC2\xAE", "\xC2\xA9" }) {
+        const std::string q = seq; size_t p = 0;
+        while ((p = s.find(q, p)) != std::string::npos) { s.replace(p, q.size(), " "); p += 1; }
+    }
     s = std::regex_replace(s, std::regex("\\s+(deluxe|ultimate|gold|goty|definitive|complete|standard|premium|legendary|anniversary)\\s+edition\\s*$", std::regex::icase), "");
     s = std::regex_replace(s, std::regex("\\s+edition\\s*$", std::regex::icase), "");
     s = std::regex_replace(s, std::regex("\\s+"), " ");
@@ -125,14 +145,14 @@ inline bool closeNameMatch(const std::string& a, const std::string& b) {
 // ---- Bild-Downloads (Magic-Bytes + Mindestgroessen wie main.js) ----
 inline json fetchFirstImage(const std::vector<std::string>& urls) {   // Steam: echtes JPEG > 5000 B (Platzhalter-Falle)
     for (auto& u : urls) { if (u.empty()) continue;
-        HttpResp r = httpGet(u); const std::string& b = r.body;
+        HttpResp r = imgGet(u); const std::string& b = r.body;
         if (r.status == 200 && b.size() > 5000 && (uint8_t)b[0] == 0xFF && (uint8_t)b[1] == 0xD8)
             return "data:image/jpeg;base64," + b64((const uint8_t*)b.data(), b.size());
     }
     return nullptr;
 }
 inline json fetchAnyImage(const std::string& u) {   // SGDB: JPEG/PNG/WebP > 1500 B
-    HttpResp r = httpGet(u); const std::string& b = r.body;
+    HttpResp r = imgGet(u); const std::string& b = r.body;
     if (r.status != 200 || b.size() < 1500) return nullptr;
     std::string mime;
     if ((uint8_t)b[0] == 0xFF && (uint8_t)b[1] == 0xD8) mime = "image/jpeg";
@@ -143,7 +163,7 @@ inline json fetchAnyImage(const std::string& u) {   // SGDB: JPEG/PNG/WebP > 150
 }
 inline json fetchImageUrl(const std::string& u) {   // "eigenes Bild": JPEG/PNG > 1000 B
     if (u.rfind("http://", 0) != 0 && u.rfind("https://", 0) != 0) return nullptr;
-    HttpResp r = httpGet(u); const std::string& b = r.body;
+    HttpResp r = imgGet(u); const std::string& b = r.body;
     if (r.status == 200 && b.size() > 1000) {
         if ((uint8_t)b[0] == 0xFF && (uint8_t)b[1] == 0xD8) return "data:image/jpeg;base64," + b64((const uint8_t*)b.data(), b.size());
         if ((uint8_t)b[0] == 0x89 && (uint8_t)b[1] == 0x50) return "data:image/png;base64," + b64((const uint8_t*)b.data(), b.size());
@@ -268,8 +288,8 @@ inline std::string msImageUrl(const std::string& url) {   // Resize mit '?' anha
     return url + (url.find('?') != std::string::npos ? "&" : "?") + "w=600&h=900&format=jpg";
 }
 inline json fetchMsImage(const std::string& url) {
-    HttpResp r = httpGet(msImageUrl(url));
-    if (!(r.status == 200 && r.body.size() > 3000)) r = httpGet(url);
+    HttpResp r = imgGet(msImageUrl(url));
+    if (!(r.status == 200 && r.body.size() > 3000)) r = imgGet(url);
     if (r.status == 200 && r.body.size() > 3000)
         return "data:image/jpeg;base64," + b64((const uint8_t*)r.body.data(), r.body.size());
     return nullptr;

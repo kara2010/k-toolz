@@ -1783,6 +1783,9 @@ const I18N_EN = {
   'Abbrechen': 'Cancel',
   'OK': 'OK',
   'Fehler: ': 'Error: ',
+  'Deine Spieleliste konnte nicht gelesen werden (Datei beschädigt). Die alte Datei bleibt als Sicherung „games.json.defekt-…“ im Datenordner erhalten.': 'Your game list could not be read (file damaged). The old file is kept as a backup “games.json.defekt-…” in the data folder.',
+  '⚠ Der Scan ist fehlgeschlagen – bitte erneut versuchen.': '⚠ The scan failed – please try again.',
+  'Das Spiel konnte nicht gestartet werden.': 'The game could not be started.',
   'Hinzufügen': 'Add',
   'Sprache / Language': 'Language',
   'Automatisch / Auto (System)': 'Auto (system)',
@@ -2322,6 +2325,9 @@ function applyI18n() {
     let _lumoraModalResolve = null
     function _lumoraModalShow(msg, opts) {
       opts = opts || {}
+      // Ein noch offener Dialog wird ersetzt: seine Rueckfrage als abgebrochen beenden, sonst
+      // wartete der Aufrufer ewig (Promise loeste nie auf).
+      if (_lumoraModalResolve) _lumoraModalCancel()
       document.getElementById('lumoraModalMsg').textContent = msg
       const wrap = document.getElementById('lumoraModalInputWrap')
       const inp = document.getElementById('lumoraModalInput')
@@ -2331,7 +2337,12 @@ function applyI18n() {
       document.getElementById('lumoraModalOkBtn').textContent = opts.okText || window.tr('OK')
       document.getElementById('lumoraModalCancel').textContent = opts.cancelText || window.tr('Abbrechen')
       document.getElementById('lumoraModalOverlay').style.display = 'flex'
-      setTimeout(() => { if (opts.mode === 'prompt') { inp.focus(); inp.select() } else document.getElementById('lumoraModalOkBtn').focus() }, 30)
+      setTimeout(() => {
+        if (opts.mode === 'prompt') { inp.focus(); inp.select() } else document.getElementById('lumoraModalOkBtn').focus()
+        // Gamepad: Fokus sofort in den Dialog holen - sonst traf das naechste A das Element
+        // dahinter (z. B. erneuter Spielstart statt "OK").
+        if (typeof navSyncContext === 'function' && document.body.classList.contains('nav-mode')) navSyncContext()
+      }, 30)
       return new Promise((resolve) => { _lumoraModalResolve = { resolve, mode: opts.mode } })
     }
     function _lumoraModalOk() {
@@ -2388,8 +2399,19 @@ function applyI18n() {
       return null
     }
 
+    // Beschaedigte Datei (vorhanden, aber kein lesbares Array) NICHT still als leere Bibliothek
+    // behandeln: gamesLoadBroken unterdrueckt den Auto-Scan und zeigt einen Hinweis. Die Shell
+    // sichert die unlesbare Datei vor dem naechsten Speichern (games.json.defekt-<Zeit>).
+    let gamesLoadBroken = false
     let games = (function () {
-      try { return JSON.parse(loadSyncFile('load-games-sync') || '[]') } catch { return [] }
+      const raw = loadSyncFile('load-games-sync')
+      if (raw == null || !String(raw).trim()) return []
+      try {
+        const a = JSON.parse(raw)
+        if (Array.isArray(a)) return a.filter(g => g && typeof g === 'object' && typeof g.path === 'string' && typeof g.name === 'string')
+      } catch {}
+      gamesLoadBroken = true
+      return []
     })()
 
     const _prefs = (function () {
@@ -2440,7 +2462,10 @@ function applyI18n() {
       const i = contextIndex
       hideContextMenu()
       if (i < 0) return
-      const icon = await ipcRenderer.invoke('browse-icon')
+      let icon = await ipcRenderer.invoke('browse-icon')
+      // Die Shell liefert das Bild (data:). Kommt doch ein Dateipfad (aeltere Shell), daraus ein
+      // Bild machen - ein Pfad ausserhalb des Medienordners ist in der WebView nicht anzeigbar.
+      if (icon && !String(icon).startsWith('data:')) icon = await ipcRenderer.invoke('get-file-icon', icon)
       if (icon) {
         if (!games[i].id) games[i].id = newId()
         games[i].icon = await persistMedia(games[i].id, 'icon', icon)
@@ -2471,6 +2496,9 @@ function applyI18n() {
 
     function commitRename() {
       const input = document.getElementById('detailNameInput')
+      // Bereits ausgeblendet (Esc/B = cancelRename, oder Enter hat schon uebernommen):
+      // das nachfolgende onblur darf die Aenderung nicht doch noch speichern.
+      if (input.style.display === 'none') return
       const name = input.value.trim()
       if (name && selectedIndex >= 0) {
         games[selectedIndex].name = name
@@ -2716,12 +2744,12 @@ function applyI18n() {
         g.coverTriedV3 = true
         if (coverChoice.appId) {
           g.steamAppId = coverChoice.appId
-          const hero = await ipcRenderer.invoke('fetch-hero', g.name, coverChoice.appId)
-          if (hero) g.hero = await persistMedia(g.id, 'hero', hero)
-          g.heroTriedV2 = true
-          const info = await ipcRenderer.invoke('fetch-game-info', g.name, coverChoice.appId)
-          if (info) g.info = info
-          g.infoTriedV2 = true
+          const hero = await artInvoke('fetch-hero', g.name, coverChoice.appId)
+          if (hero && !isArtRetry(hero)) g.hero = await persistMedia(g.id, 'hero', hero)
+          g.heroTriedV2 = !isArtRetry(hero)
+          const info = await artInvoke('fetch-game-info', g.name, coverChoice.appId)
+          if (info && !isArtRetry(info)) g.info = info
+          g.infoTriedV2 = !isArtRetry(info)
         }
       }
       // 2) Explizit gewähltes Hero hat Vorrang (überschreibt ggf. das Auto-Hero oben)
@@ -2740,11 +2768,37 @@ function applyI18n() {
       renderList()
     }
 
+    // Artwork-Abrufe: hoechstens 3 gleichzeitig (vorher startete jedes neu hinzugefuegte Spiel
+    // sofort Cover + Hero parallel - bei vielen Spielen Dutzende Netz-Threads und Ratenlimits).
+    // Antwortet die Shell {retry:true} (voruebergehender Netzfehler), wird das Spiel NICHT als
+    // "versucht" gemerkt, sondern spaeter erneut abgefragt (hoechstens 3 Mal).
+    let artAktiv = 0
+    const artWarte = []
+    function artInvoke(ch, ...a) {
+      return new Promise(res => {
+        const los = () => {
+          artAktiv++
+          ipcRenderer.invoke(ch, ...a).catch(() => null).then(r => {
+            artAktiv--
+            const n = artWarte.shift(); if (n) n()
+            res(r)
+          })
+        }
+        if (artAktiv < 3) los(); else artWarte.push(los)
+      })
+    }
+    const isArtRetry = r => !!(r && typeof r === 'object' && r.retry === true)
+    function artNochmal(g, zaehler, flag) {   // Versuch freigeben, solange das Limit nicht erreicht ist
+      g[zaehler] = (g[zaehler] || 0) + 1
+      if (g[zaehler] < 3) g[flag] = false
+    }
+
     async function fetchAndStoreCover(i) {
       const g = games[i]
       if (!g) return
       g.coverTriedV3 = true
-      const dataUrl = await ipcRenderer.invoke('fetch-cover', g.name, g.steamAppId)
+      const dataUrl = await artInvoke('fetch-cover', g.name, g.steamAppId)
+      if (isArtRetry(dataUrl)) { artNochmal(g, 'coverRetries', 'coverTriedV3'); saveGames(); return }
       if (dataUrl) {
         if (!g.id) g.id = newId()
         g.cover = await persistMedia(g.id, 'cover', dataUrl)
@@ -2783,8 +2837,9 @@ function applyI18n() {
       if (!g.hero && !g.heroTriedV2) await fetchAndStoreHero(i)
       if (!g.infoTriedV2) {
         g.infoTriedV2 = true
-        const info = await ipcRenderer.invoke('fetch-game-info', g.name, g.steamAppId)
-        if (info) g.info = info
+        const info = await artInvoke('fetch-game-info', g.name, g.steamAppId)
+        if (isArtRetry(info)) artNochmal(g, 'infoRetries', 'infoTriedV2')
+        else if (info) g.info = info
         saveGames()
       }
       if (selectedIndex === i) {
@@ -2802,7 +2857,8 @@ function applyI18n() {
       if (!g) return
       if (g.heroTriedV2 && !force) return
       g.heroTriedV2 = true
-      const dataUrl = await ipcRenderer.invoke('fetch-hero', g.name, g.steamAppId)
+      const dataUrl = await artInvoke('fetch-hero', g.name, g.steamAppId)
+      if (isArtRetry(dataUrl)) { artNochmal(g, 'heroRetries', 'heroTriedV2'); saveGames(); return }
       if (dataUrl) {
         if (!g.id) g.id = newId()
         g.hero = await persistMedia(g.id, 'hero', dataUrl)
@@ -3310,21 +3366,29 @@ function applyI18n() {
       updateHdrSubLabel(on)
     }
 
+    let launchInFlight = false   // Start-Anfrage laeuft: weitere A/Klicks nicht erneut starten
     async function launchGame() {
-      if (selectedIndex < 0) return
+      if (selectedIndex < 0 || launchInFlight) return
       const g = games[selectedIndex]
       const btn = document.getElementById('launchBtn')
       btn.disabled = true
       btn.innerHTML = '<span>' + window.tr('Wird gestartet...') + '</span>'
-      g.lastPlayed = Date.now()
-      saveGames()
-      document.getElementById('detailLastPlayed').textContent = formatLastPlayed(g.lastPlayed)
-      renderList()
-      const result = await ipcRenderer.invoke('launch-game', g.path, { useHdr: g.hdr === true, args: g.launchArgs || '', admin: !!g.runAsAdmin })
-      if (!result.success) {
-        btn.disabled = false
-        btn.innerHTML = '<span>' + window.tr('▶ Spiel starten') + '</span>'
-        await lumoraAlert(window.tr('Fehler: ') + result.error)
+      launchInFlight = true
+      let result = null
+      try {
+      try { result = await ipcRenderer.invoke('launch-game', g.path, { useHdr: g.hdr === true, args: g.launchArgs || '', admin: !!g.runAsAdmin }) } catch (e) { result = null }
+      } finally { launchInFlight = false }
+      if (result && result.success) {
+        // "Zuletzt gespielt" erst nach angenommenem Start (vorher auch bei "läuft bereits" gesetzt).
+        g.lastPlayed = Date.now()
+        saveGames()
+        if (games[selectedIndex] === g) document.getElementById('detailLastPlayed').textContent = formatLastPlayed(g.lastPlayed)
+        renderList()
+      } else {
+        // Rueckweg auch bei null (Ausnahme in der Shell). Knopfzustand aus dem echten Status
+        // ableiten: laeuft schon ein Spiel, zeigt er das statt "▶ Spiel starten".
+        refreshLaunchBtn()
+        await lumoraAlert(window.tr('Fehler: ') + ((result && result.error) || window.tr('Das Spiel konnte nicht gestartet werden.')))
       }
       // Bei Erfolg steuern die 'launch-status'-Events den Button-Zustand
       // (verhindert versehentlichen Doppelstart, während das Spiel läuft)
@@ -4239,7 +4303,15 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       else netRowUpdate(null)
     }, 2000)
 
-    ipcRenderer.on('play-session', (event, { gamePath, durationMs }) => {
+    ipcRenderer.on('play-session', (event, { gamePath, durationMs }) => applyPlaySession(gamePath, durationMs))
+    // Spielzeit der letzten Sitzung, die ohne Abschluss endete (Absturz, Beenden ueber das Tray,
+    // Herunterfahren): die Shell haelt sie bis zum ersten Abruf bereit.
+    function takePendingPlaySessions() {
+      ipcRenderer.invoke('pending-play-sessions').then(list => {
+        if (Array.isArray(list)) for (const e of list) if (e && typeof e.gamePath === 'string') applyPlaySession(e.gamePath, Number(e.durationMs) || 0)
+      }).catch(() => {})
+    }
+    function applyPlaySession(gamePath, durationMs) {
       const secs = Math.round(durationMs / 1000)
       if (secs <= 0) return
       const g = games.find(x => x.path === gamePath)
@@ -4252,7 +4324,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         document.getElementById('detailPlaytime').textContent = formatPlaytime(g.playtime)
         document.getElementById('detailLastPlayed').textContent = formatLastPlayed(g.lastPlayed)
       }
-    })
+    }
 
     function minimize() { ipcRenderer.invoke('minimize-window') }
     function toggleMaximize() { ipcRenderer.invoke('toggle-maximize') }
@@ -6609,13 +6681,25 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.getElementById('scanEmpty').style.display = 'none'
       document.getElementById('btnAddScanned').style.display = 'none'
 
-      const found = await ipcRenderer.invoke('scan-games', scanFolders)
+      let found = null
+      try { found = await ipcRenderer.invoke('scan-games', scanFolders) } catch (e) { found = null }
+      // Rueckweg: liefert die Shell keinen Array (Ausnahme im Scan), nicht mit
+      // "found is not iterable" haengen bleiben - Status weg, Knopf frei, Hinweis.
+      if (!Array.isArray(found)) {
+        document.getElementById('scanStatus').style.display = 'none'
+        document.getElementById('btnRunScan').disabled = false
+        scanFoundGames = []
+        document.getElementById('scanEmpty').style.display = 'flex'
+        streamToast(window.tr('⚠ Der Scan ist fehlgeschlagen – bitte erneut versuchen.'))
+        return
+      }
 
       // Deduplizieren: bereits vorhandene Spiele ausfiltern
-      const existingPaths = new Set(games.map(g => g.path.toLowerCase()))
+      const existingPaths = new Set(games.map(g => String(g.path || '').toLowerCase()))
       const deduped = []
       const seenPaths = new Set()
       for (const g of found) {
+        if (!g || typeof g.path !== 'string' || typeof g.name !== 'string') continue
         const key = g.path.toLowerCase()
         if (!existingPaths.has(key) && !seenPaths.has(key)) {
           seenPaths.add(key)
@@ -6675,11 +6759,18 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.getElementById('btnAddScanned').disabled = true
       document.getElementById('btnAddScanned').textContent = window.tr('Wird hinzugefügt...')
 
+      // try/finally: ein Fehler bei einem Eintrag liess den Knopf vorher dauerhaft auf
+      // "Wird hinzugefügt..." gesperrt. Ein fehlendes Symbol kostet den Eintrag nicht.
+      try {
       for (const cb of checked) {
         const g = scanFoundGames[parseInt(cb.dataset.idx)]
+        if (!g) continue
         const id = newId()
-        const rawIcon = await ipcRenderer.invoke('get-file-icon', g.path)
-        const icon = await persistMedia(id, 'icon', rawIcon)
+        let icon = null
+        try {
+          const rawIcon = await ipcRenderer.invoke('get-file-icon', g.path)
+          icon = await persistMedia(id, 'icon', rawIcon)
+        } catch (e) { icon = null }
         const newGame = { id, name: g.name, path: g.path, icon, addedAt: Date.now() }
         games.push(newGame)
         const idx = games.length - 1
@@ -6696,9 +6787,10 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       hideScanDialog()
 
       if (selectedIndex < 0 && games.length > 0) selectGame(games.length - 1)
-
-      document.getElementById('btnAddScanned').disabled = false
-      document.getElementById('btnAddScanned').textContent = window.tr('Ausgewählte hinzufügen')
+      } finally {
+        document.getElementById('btnAddScanned').disabled = false
+        document.getElementById('btnAddScanned').textContent = window.tr('Ausgewählte hinzufügen')
+      }
     }
 
     // ─────────────────────────────────────────────────────────
@@ -6715,6 +6807,15 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         if (g.favorite == null) { g.favorite = false; changed = true }
         if (g.icon && g.icon.startsWith('data:'))  { g.icon  = await persistMedia(g.id, 'icon',  g.icon);  changed = true }
         if (g.cover && g.cover.startsWith('data:')) { g.cover = await persistMedia(g.id, 'cover', g.cover); changed = true }
+        // Reparatur: "Icon ändern" speicherte in der nativen Version einen Dateipfad, den die
+        // WebView nicht anzeigen kann (leeres Symbol, kein Ersatzbild). Symbol aus der Datei
+        // neu erzeugen; klappt das nicht, Feld leeren, damit Cover/Buchstabenkachel greifen.
+        if (typeof g.icon === 'string' && g.icon && !g.icon.startsWith('data:') && window.chrome && window.chrome.webview && !mediaSrc(g.icon)) {
+          let fixed = null
+          try { fixed = await persistMedia(g.id, 'icon', await ipcRenderer.invoke('get-file-icon', g.icon)) } catch (e) { fixed = null }
+          g.icon = (fixed && (fixed.startsWith('data:') || mediaSrc(fixed))) ? fixed : null
+          changed = true
+        }
       }
       if (changed) {
         saveGames()
@@ -7116,6 +7217,8 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       // Rueckfrage-Dialog (u. a. Beitritt per Link bei laufendem Stream) liegt ueber allen
       // anderen Dialogen -> als ERSTES pruefen; B = Abbrechen.
       ['lumoraModalOverlay', () => _lumoraModalCancel()],
+      ['welcomeOverlay', () => welcomeDone(false)],   // Umstiegsseite: B = Schliessen
+      ['shareOverlay', () => { document.getElementById('shareOverlay').style.display = 'none' }],
       ['overlay', () => hideAddDialog()],
       ['scanOverlay', () => hideScanDialog()],
       ['aboutOverlay', () => hideAbout()],
@@ -7578,6 +7681,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const el = navFocusEl
       if (!el) return
       setNavMode(true)
+      // Ist inzwischen ein Dialog offen (z. B. Fehlermeldung nach einem fehlgeschlagenen
+      // Start, die erst nach dem await erscheint) und der Fokus steht noch dahinter, NICHT
+      // das Element hinter dem Dialog ausloesen - erst den Fokus in den Dialog holen.
+      const ov = navOpenOverlay()
+      if (ov && !ov.el.contains(el)) { navSyncContext(); if (navFocusEl && !ov.el.contains(navFocusEl)) { const it = navFocusables(); if (it.length) setNavFocus(navPickStart(it)) } return }
       if (el.tagName === 'SELECT') {
         el.selectedIndex = (el.selectedIndex + 1) % el.options.length
         el.dispatchEvent(new Event('change'))
@@ -7613,6 +7721,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const o = navOpenOverlay()
       if (o) { o.hide(); navSyncContext(); return }
       if (typeof ibCancelCapture === 'function' && ibCancelCapture()) return   // WheelToPad: Zuweisen abbrechen
+      if (document.activeElement && document.activeElement.id === 'detailNameInput') { cancelRename(); return }   // B = Umbenennen verwerfen
       if (isEditingField()) { document.activeElement.blur(); return }
       // B ist reine Zurück-/Schließen-Taste – kein Umschalten der Ansicht mehr.
     }
@@ -7900,7 +8009,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       else if (mods.length === 1 && window.MODE_TAB && window.MODE_TAB[mods[0]]) ziel(window.MODE_TAB[mods[0]])
     }
     migrateMedia()
-    if (games.length === 0 && window.APP_MODULES.includes('launcher')) showScanDialog(true)   // ohne Launcher nichts zu scannen
+    if (!gamesLoadBroken) takePendingPlaySessions()   // bei unlesbarer Liste nicht abholen (ginge verloren)
+    if (gamesLoadBroken) lumoraAlert(window.tr('Deine Spieleliste konnte nicht gelesen werden (Datei beschädigt). Die alte Datei bleibt als Sicherung „games.json.defekt-…“ im Datenordner erhalten.'))
+    else if (games.length === 0 && window.APP_MODULES.includes('launcher')) showScanDialog(true)   // ohne Launcher nichts zu scannen
 
     // Hotkey-Einstellungen früh laden, damit der Gamepad-Hotkey ab Start greift
     // (auch wenn der Einstellungsdialog nie geöffnet wird).
