@@ -19,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -104,8 +105,10 @@ struct Ring {
         uint32_t n = end < N ? end : N;
         for (uint32_t i = 0; i < n; ++i) {
             const T& e = buf[(end - 1 - i) % N];
-            if (e.t > t1) continue;
-            if (e.t < t0) break;   // rueckwaerts: aelter als t0 -> fertig
+            // KEIN Abbruch beim ersten aelteren Eintrag: Puffer verschiedener Kerne kommen
+            // ausser der Reihe an - ein spaet einsortiertes altes Ereignis schnitt sonst
+            // gueltige Ereignisse im Fenster ab. Voller Durchlauf (Ringe <= 16384, nur je Ruckler).
+            if (e.t > t1 || e.t < t0) continue;
             out.push_back(e);
         }
     }
@@ -211,11 +214,14 @@ public:
             && ft > (std::max)(cfg_.spikeK * med, med + cfg_.spikeAbsMs)) {
             if (t - lastSpikeT_ >= cfg_.debounceS) {
                 lastSpikeT_ = t;
-                // ERST die Nutzdaten, DANN das Release-Signal: andersherum konnte der
-                // Worker (wenn noch ein Wake anstand) zwischen Signal und Nutzdaten
-                // zugreifen und den Spike mit den Werten des VORIGEN analysieren.
-                pendingFt_ = ft; pendingMed_ = med; pendingT_ = t;
-                pendingSpike_.store(1 + (uint32_t)(t * 1000), std::memory_order_release);
+                // NICHT sofort auswerten: Kernel-Ereignisse kommen gepuffert (FlushTimer 1 s),
+                // ein CPU-Abschnitt schliesst erst beim naechsten Kontextwechsel, das Sensor-
+                // fenster reicht bis t+0,2 s. Die sofortige Analyse sah oft ein halbleeres
+                // Fenster und kippte zu "spielintern". Daher Warteschlange mit Faelligkeit.
+                {
+                    std::lock_guard<std::mutex> lk(pendMx_);
+                    if (pend_.size() < 64) pend_.push_back({ t, ft, med, GetTickCount64() + SPIKE_DELAY_MS });
+                }
                 wake();
             }
         }
@@ -518,11 +524,21 @@ private:
     }
 
     void workerLoop() {
-        while (!stop_) {
-            WaitForSingleObject(evt_, 200);
-            uint32_t p = pendingSpike_.exchange(0, std::memory_order_acquire);
-            if (!p || stop_) continue;
-            analyzeSpike(pendingT_, pendingFt_, pendingMed_);
+        for (;;) {
+            WaitForSingleObject(evt_, 100);
+            const bool ende = stop_.load();
+            // Faellige Ruckler auswerten; beim Stopp ALLE (die Quellen sind dann gestoppt,
+            // alle Daten zugestellt) - frueher ging ein noch anstehender Ruckler verloren.
+            for (;;) {
+                PendingSpike ps{}; bool hat = false;
+                {
+                    std::lock_guard<std::mutex> lk(pendMx_);
+                    if (!pend_.empty() && (ende || GetTickCount64() >= pend_.front().due)) { ps = pend_.front(); pend_.erase(pend_.begin()); hat = true; }
+                }
+                if (!hat) break;
+                analyzeSpike(ps.t, ps.ft, ps.med);
+            }
+            if (ende) break;
         }
     }
 
@@ -557,8 +573,11 @@ private:
     std::vector<uint8_t>     limitsSeries_;   // Broker-Schleife (sampleLimit)
     uint32_t nCores_ = 1;
     // Spike-Uebergabe an den Worker
-    std::atomic<uint32_t> pendingSpike_{ 0 };
-    double pendingT_ = 0, pendingFt_ = 0, pendingMed_ = 0;
+    // Erkannte, noch nicht ausgewertete Ruckler (Present-Thread schreibt, Worker liest).
+    struct PendingSpike { double t, ft, med; ULONGLONG due; };
+    static constexpr ULONGLONG SPIKE_DELAY_MS = 1500;   // > FlushTimer (1 s) der Kernel-Session
+    std::mutex pendMx_;
+    std::vector<PendingSpike> pend_;
     // Ergebnisse (nur Worker-Thread schreibt; Broker liest nach stop())
     std::vector<Finding> findings_;
     HANDLE evt_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -748,9 +767,35 @@ inline bool StutterAnalyzer::selfCheck(std::string& msg) {
             return false;
         }
     }
+    // Spaete Zustellung (wie im Feld): der Ruckler wird ERKANNT, bevor Kernel-Daten seines
+    // Fensters da sind; dazu ein altes Ereignis eines anderen Kerns AUSSER DER REIHE. Vor der
+    // verzoegerten Auswertung sah die Analyse ein leeres Fenster, und Ring::range brach am
+    // alten Ereignis ab.
+    bool spaetProc = false, spaetDrv = false;
+    {
+        auto bp = std::make_unique<StutterAnalyzer>();
+        StutterAnalyzer& b = *bp;
+        Finding g2; std::atomic<bool> c2{ false };
+        Config c3 = c; c3.onFinding = [&](const Finding& f) { g2 = f; c2 = true; };
+        b.start(c3);
+        double t2 = 0;
+        for (int i = 0; i < 180; ++i) { t2 = i * (1.0 / 60.0); b.pushFrame(100, t2); }
+        b.pushFrame(100, t2 + 0.090);                        // Ruckler zuerst erkannt ...
+        Sleep(200);                                          // ... Kernel-Puffer kommen spaeter
+        for (double bt = 2.75; bt < 3.0; bt += 0.05) {
+            for (int k = 0; k < 50; ++k) b.onCSwitch(bt + k * 0.001, 0, 0, 1, 200);
+            b.onCSwitch(bt + 0.0499, 0, 0, 0, 0);
+        }
+        b.pushDpcIsr(2.95, 1500.0, 0, false);                // im Fenster
+        b.pushDpcIsr(0.50, 10.0, 0, false);                  // alt, ausser der Reihe (anderer Kern)
+        for (int i = 0; i < 60 && !c2; ++i) Sleep(50);
+        b.stop();
+        if (c2) for (auto& s2 : g2.suspects) { if (s2.kind == "process" && s2.name == "stoerer.exe") spaetProc = true; if (s2.kind == "driver") spaetDrv = true; }
+    }
     msg = "Selbstcheck: Befund ft=" + std::to_string((int)got.ftMs) + "ms, Verdaechtige=" + std::to_string(got.suspects.size())
-        + (proc ? " [Prozess ok]" : " [PROZESS FEHLT]") + (drv ? " [Treiber ok]" : " [TREIBER FEHLT]") + " [v2 ok]";
-    return proc && drv;
+        + (proc ? " [Prozess ok]" : " [PROZESS FEHLT]") + (drv ? " [Treiber ok]" : " [TREIBER FEHLT]") + " [v2 ok]"
+        + (spaetProc && spaetDrv ? " [spaete Daten ok]" : std::string(" [SPAETE DATEN:") + (spaetProc ? "" : " Prozess fehlt") + (spaetDrv ? "" : " Treiber fehlt") + "]");
+    return proc && drv && spaetProc && spaetDrv;
 }
 
 } // namespace luana
