@@ -1783,6 +1783,18 @@ const I18N_EN = {
   'Abbrechen': 'Cancel',
   'OK': 'OK',
   'Fehler: ': 'Error: ',
+  'Bild wird geladen…': 'Loading image…',
+  'Bild-URL konnte nicht geladen werden (nur JPG/PNG).': 'Could not load the image URL (JPG/PNG only).',
+  'Weitere Quellen werden durchsucht': 'Searching more sources',
+  'Favorit': 'Favorite',
+  'Starten': 'Launch',
+  'Ordner': 'Folder',
+  ' wird gestartet…': ' is starting…',
+  'Eigenes Bild': 'Own image',
+  'Dieses Spiel ist bereits in der Liste.': 'This game is already in the list.',
+  'Dieses Spiel steht nicht in der Bibliothek.': 'This game is not in the library.',
+  'Start abgebrochen.': 'Launch cancelled.',
+  'Startfehler': 'Launch error',
   'Deine Spieleliste konnte nicht gelesen werden (Datei beschädigt). Die alte Datei bleibt als Sicherung „games.json.defekt-…“ im Datenordner erhalten.': 'Your game list could not be read (file damaged). The old file is kept as a backup “games.json.defekt-…” in the data folder.',
   '⚠ Der Scan ist fehlgeschlagen – bitte erneut versuchen.': '⚠ The scan failed – please try again.',
   'Das Spiel konnte nicht gestartet werden.': 'The game could not be started.',
@@ -2575,7 +2587,7 @@ function applyI18n() {
 
     function coverStatus(text) {
       document.getElementById('coverResults').innerHTML =
-        '<div class="cover-status">' + esc(text) + '</div>'
+        '<div class="cover-status">' + esc(window.tr(text)) + '</div>'
     }
 
     function addCurrentCell(box) {
@@ -2618,7 +2630,7 @@ function applyI18n() {
       }
       const status = document.createElement('div')
       status.className = 'cover-loading-status'
-      status.innerHTML = '<span class="cover-spinner"></span> Weitere Quellen werden durchsucht<span class="cover-dots"></span>'
+      status.innerHTML = '<span class="cover-spinner"></span> ' + esc(window.tr('Weitere Quellen werden durchsucht')) + '<span class="cover-dots"></span>'
       box.appendChild(status)
       coverLoadingAnchor = box.querySelector('.cover-skeleton')
 
@@ -2713,7 +2725,7 @@ function applyI18n() {
       let dataUrl = null
       try { dataUrl = await ipcRenderer.invoke('fetch-image-url', url) } catch {}
       if (!dataUrl) { coverStatus('Bild-URL konnte nicht geladen werden (nur JPG/PNG).'); return }
-      renderCoverResults([{ cover: dataUrl, source: 'URL', name: 'Eigenes Bild' }])
+      renderCoverResults([{ cover: dataUrl, source: 'URL', name: window.tr('Eigenes Bild') }])
       selectFirstResultCell({ cover: dataUrl, source: 'URL' })
     }
 
@@ -2747,7 +2759,7 @@ function applyI18n() {
           const hero = await artInvoke('fetch-hero', g.name, coverChoice.appId)
           if (hero && !isArtRetry(hero)) g.hero = await persistMedia(g.id, 'hero', hero)
           g.heroTriedV2 = !isArtRetry(hero)
-          const info = await artInvoke('fetch-game-info', g.name, coverChoice.appId)
+          const info = await artInvoke('fetch-game-info', g.name, coverChoice.appId, window.LANG)
           if (info && !isArtRetry(info)) g.info = info
           g.infoTriedV2 = !isArtRetry(info)
         }
@@ -2837,7 +2849,7 @@ function applyI18n() {
       if (!g.hero && !g.heroTriedV2) await fetchAndStoreHero(i)
       if (!g.infoTriedV2) {
         g.infoTriedV2 = true
-        const info = await artInvoke('fetch-game-info', g.name, g.steamAppId)
+        const info = await artInvoke('fetch-game-info', g.name, g.steamAppId, window.LANG)
         if (isArtRetry(info)) artNochmal(g, 'infoRetries', 'infoTriedV2')
         else if (info) g.info = info
         saveGames()
@@ -2962,14 +2974,14 @@ function applyI18n() {
         return
       }
       if (document.getElementById('streamSummaryOverlay').style.display === 'flex') { hideStreamSummary(); return }
-      if (document.getElementById('overlay').style.display === 'flex') hideAddDialog()
-      if (document.getElementById('scanOverlay').style.display === 'flex') hideScanDialog()
-      if (document.getElementById('aboutOverlay').style.display === 'flex') hideAbout()
+      // Ein offener Dialog wird geschlossen - und NUR er: vorher schloss Esc im Ueber-Dialog
+      // zugleich die darunter offenen Einstellungen; die Cover-Suche liess sich gar nicht schliessen.
+      const escDialoge = [['coverSearchOverlay', () => hideCoverSearch()], ['overlay', () => hideAddDialog()],
+        ['scanOverlay', () => hideScanDialog()], ['aboutOverlay', () => hideAbout()], ['optionsOverlay', () => hideOptions()],
+        ['updateOverlay', () => hideUpdateDialog()], ['whatsNewOverlay', () => whatsNewClose()], ['reviewOverlay', () => hideReview()],
+        ['welcomeOverlay', () => welcomeDone(false)]]
+      for (const [id, zu] of escDialoge) { const el = document.getElementById(id); if (el && el.style.display === 'flex') { zu(); return } }
       if (settingsTab != null) showLibraryView()
-      if (document.getElementById('optionsOverlay').style.display === 'flex') hideOptions()
-      if (document.getElementById('updateOverlay').style.display === 'flex') hideUpdateDialog()
-      if (document.getElementById('whatsNewOverlay').style.display === 'flex') whatsNewClose()
-      if (document.getElementById('reviewOverlay').style.display === 'flex') hideReview()
     })
 
     function saveGames() {
@@ -2995,9 +3007,12 @@ function applyI18n() {
 
     // Wandelt einen gespeicherten Wert (Dateipfad oder dataURL) in eine
     // anzeigbare Quelle um. Dateipfade werden als file:// URL kodiert.
+    // Nur gueltige Bild-data:-URLs durchlassen: der Wert landet in src="..." bzw. url("...") -
+    // ein manipulierter Eintrag in games.json konnte sonst aus dem Attribut ausbrechen.
+    const MEDIA_DATA_RE = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+\/=\s]*$/i
     function mediaSrc(v) {
-      if (!v) return ''
-      if (v.startsWith('data:')) return v
+      if (!v || typeof v !== 'string') return ''
+      if (v.startsWith('data:')) return MEDIA_DATA_RE.test(v) ? v : ''
       // Native Shell (WebView2): file:// ist von der https-App-Origin blockiert -> Medien
       // laufen ueber die media-Mappings der Shell (media.lumora = aktueller Ordner,
       // media0.lumora = alter hdr-launcher-Ordner). Electron behaelt den file://-Weg.
@@ -3009,7 +3024,7 @@ function applyI18n() {
         if (m) return 'https://media0.k-toolz/' + encodeURIComponent(m[1]).replace(/%2F/gi, '/')
         return ''
       }
-      return 'file:///' + v.replace(/\\/g, '/').replace(/ /g, '%20').replace(/#/g, '%23')
+      return 'file:///' + v.replace(/\\/g, '/').replace(/ /g, '%20').replace(/#/g, '%23').replace(/"/g, '%22').replace(/'/g, '%27').replace(/\(/g, '%28').replace(/\)/g, '%29')
     }
 
     function hashHue(s) {
@@ -3131,7 +3146,7 @@ function applyI18n() {
           (canDrag ? '<span class="game-item-drag">⠿</span>' : '') +
           `<span class="game-item-icon">${gameIcon(g)}</span>` +
           `<div class="game-item-info"><span class="game-item-name">${esc(g.name)}</span><span class="game-item-path">${sub}</span></div>` +
-          `<button class="game-item-fav${g.favorite ? ' on' : ''}" title="Favorit" onclick="toggleFavorite(${idx}, event)">${g.favorite ? '★' : '☆'}</button>`
+          `<button class="game-item-fav${g.favorite ? ' on' : ''}" title="${window.tr('Favorit')}" onclick="toggleFavorite(${idx}, event)">${g.favorite ? '★' : '☆'}</button>`
         el.onclick = () => { selectGame(idx); setNavFocus(null) }   // Maus-Auswahl -> Gamepad-Fokus folgt ihr
         el.oncontextmenu = (e) => showContextMenu(e, idx)
 
@@ -3252,8 +3267,8 @@ function applyI18n() {
         const sub = g.playtime ? formatPlaytime(g.playtime) : ''
         card.innerHTML =
           coverOpen +
-            `<button class="grid-fav${g.favorite ? ' on' : ''}" title="Favorit" onclick="toggleFavorite(${idx}, event)">${g.favorite ? '★' : '☆'}</button>` +
-            `<button class="grid-play" title="Starten" onclick="quickLaunch(${idx}, event)">▶</button>` +
+            `<button class="grid-fav${g.favorite ? ' on' : ''}" title="${window.tr('Favorit')}" onclick="toggleFavorite(${idx}, event)">${g.favorite ? '★' : '☆'}</button>` +
+            `<button class="grid-play" title="${window.tr('Starten')}" onclick="quickLaunch(${idx}, event)">▶</button>` +
           `</div>` +
           `<div class="grid-name">${esc(g.name)}</div>` +
           `<div class="grid-sub">${esc(sub)}</div>`
@@ -3338,6 +3353,12 @@ function applyI18n() {
       const name = document.getElementById('gameName').value.trim()
       const exePath = document.getElementById('gamePath').value.trim()
       if (!name || !exePath) return
+      const vorhanden = games.findIndex(g => String(g.path || '').toLowerCase() === exePath.toLowerCase())
+      if (vorhanden >= 0) {   // derselbe Pfad zweimal: Spielzeit/Start-Erkennung wuerden sich die Eintraege teilen
+        hideAddDialog(); selectGame(vorhanden)
+        streamToast(window.tr('Dieses Spiel ist bereits in der Liste.'))
+        return
+      }
       const id = newId()
       const rawIcon = await ipcRenderer.invoke('get-file-icon', exePath)
       const icon = await persistMedia(id, 'icon', rawIcon)
@@ -3366,6 +3387,15 @@ function applyI18n() {
       updateHdrSubLabel(on)
     }
 
+    // Fehlertexte der Shell (deutsch, teils ohne Umlaute) fuer die Anzeige aufbereiten/uebersetzen.
+    function trLaunchError(e) {
+      const en = window.LANG === 'en'
+      let m = /^"(.*)" laeuft bereits - bitte zuerst beenden\.$/.exec(e)
+      if (m) return en ? '"' + m[1] + '" is already running – please close it first.' : '„' + m[1] + '“ läuft bereits – bitte zuerst beenden.'
+      m = /^Das Spiel konnte nicht gestartet werden \(Windows-Fehler (\d+)\)\.$/.exec(e)
+      if (m) return en ? 'The game could not be started (Windows error ' + m[1] + ').' : e
+      return window.tr(e)
+    }
     let launchInFlight = false   // Start-Anfrage laeuft: weitere A/Klicks nicht erneut starten
     async function launchGame() {
       if (selectedIndex < 0 || launchInFlight) return
@@ -3388,7 +3418,7 @@ function applyI18n() {
         // Rueckweg auch bei null (Ausnahme in der Shell). Knopfzustand aus dem echten Status
         // ableiten: laeuft schon ein Spiel, zeigt er das statt "▶ Spiel starten".
         refreshLaunchBtn()
-        await lumoraAlert(window.tr('Fehler: ') + ((result && result.error) || window.tr('Das Spiel konnte nicht gestartet werden.')))
+        await lumoraAlert(window.tr('Fehler: ') + trLaunchError((result && result.error) || 'Das Spiel konnte nicht gestartet werden.'))
       }
       // Bei Erfolg steuern die 'launch-status'-Events den Button-Zustand
       // (verhindert versehentlichen Doppelstart, während das Spiel läuft)
@@ -4394,7 +4424,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
               <div class="review-bar"><div class="review-bar-fill" style="width:${pct}%"></div></div>
             </div>
             <span class="review-row-time">${esc(formatPlaytime(g.playtime))}</span>
-            <button class="review-row-reset" onclick="reviewResetGame('${esc(g.id)}')"
+            <button class="review-row-reset" data-id="${esc(g.id)}" onclick="reviewResetGame(this.dataset.id)"
                     title="${window.tr('Spielzeit dieses Spiels zurücksetzen')}"
                     aria-label="${window.tr('Spielzeit dieses Spiels zurücksetzen')}">↺</button>
           </div>`
@@ -6671,7 +6701,13 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       }
     }
 
+    let scanLaeuft = false
     async function runScan(isAuto) {
+      if (scanLaeuft) return   // zweiter Scan (Ordner hinzufuegen waehrend des Scans) wuerde das Ergebnis ueberschreiben
+      scanLaeuft = true
+      try { await runScanJetzt(isAuto) } finally { scanLaeuft = false }
+    }
+    async function runScanJetzt(isAuto) {
       document.getElementById('btnRunScan').disabled = true
       document.getElementById('scanStatus').style.display = 'flex'
       document.getElementById('scanStatusText').textContent = isAuto
@@ -6735,7 +6771,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           <label class="scan-item-label">
             <input type="checkbox" class="scan-check" data-idx="${i}" checked>
             <span class="scan-item-name">${esc(g.name)}</span>
-            <span class="scan-badge ${sourceClass}">${esc(g.source)}</span>
+            <span class="scan-badge ${sourceClass}">${esc(window.tr(g.source))}</span>
           </label>
           <span class="scan-item-path">${esc(g.path)}</span>`
         list.appendChild(item)
@@ -7705,7 +7741,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         const i = Number(el.dataset.idx)
         if (i >= 0) {
           selectedIndex = i
-          if (games[i]) showGamepadToast('▶ ' + games[i].name + ' wird gestartet…')
+          if (games[i]) showGamepadToast('▶ ' + games[i].name + window.tr(' wird gestartet…'))
           launchGame()
         }
         return

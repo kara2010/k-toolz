@@ -4,7 +4,7 @@
 // - SteamGridDB: autocomplete + grids/heroes (Bearer-Key aus den App-Einstellungen)
 // - Namensabgleich: cleanGameName (Editions-Suffix!) + closeNameMatch (0.7-Schwelle) -
 //   NIE blind "erstes Ergebnis" uebernehmen (Cover-Bug-Lehre).
-// Transport: WinHTTP, folgt Redirects, User-Agent "Lumora/1.0". Bilder als data-URLs.
+// Transport: WinHTTP, folgt Redirects, User-Agent "K-Toolz/1.0". Bilder als data-URLs.
 #pragma once
 #include <windows.h>
 #include <winhttp.h>
@@ -290,8 +290,13 @@ inline std::string msImageUrl(const std::string& url) {   // Resize mit '?' anha
 inline json fetchMsImage(const std::string& url) {
     HttpResp r = imgGet(msImageUrl(url));
     if (!(r.status == 200 && r.body.size() > 3000)) r = imgGet(url);
-    if (r.status == 200 && r.body.size() > 3000)
-        return "data:image/jpeg;base64," + b64((const uint8_t*)r.body.data(), r.body.size());
+    // Nur echte Bilder (JPEG/PNG anhand der ersten Bytes): eine HTML-Fehlerseite > 3000 B wurde
+    // sonst als "JPEG" gespeichert und blieb als kaputtes Cover stehen.
+    if (r.status == 200 && r.body.size() > 3000) {
+        const uint8_t* d = (const uint8_t*)r.body.data();
+        if (d[0] == 0xFF && d[1] == 0xD8) return "data:image/jpeg;base64," + b64(d, r.body.size());
+        if (d[0] == 0x89 && d[1] == 0x50) return "data:image/png;base64," + b64(d, r.body.size());
+    }
     return nullptr;
 }
 inline json fetchCoverMSStore(const std::string& gameName) {
@@ -347,10 +352,10 @@ inline json sgdbArtwork(const std::string& term, const std::string& kind, const 
 }
 
 // ---- Spiel-Infos (Steam appdetails, deutsch) ----
-inline json fetchGameInfo(const std::string& gameName, std::string appId) {
+inline json fetchGameInfo(const std::string& gameName, std::string appId, bool english = false) {
     if (appId.empty()) appId = resolveSteamAppId(gameName);
     if (appId.empty()) return nullptr;
-    HttpResp r = httpGet("https://store.steampowered.com/api/appdetails?appids=" + appId + "&l=german");
+    HttpResp r = httpGet("https://store.steampowered.com/api/appdetails?appids=" + appId + (english ? "&l=english" : "&l=german"));   // Sprache der Oberflaeche
     if (r.status != 200) return nullptr;
     json j = json::parse(r.body, nullptr, false);
     if (!j.is_object() || !j.contains(appId)) return nullptr;

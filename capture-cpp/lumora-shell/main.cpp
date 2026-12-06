@@ -548,6 +548,12 @@ static std::set<std::string> listRunningExes() {
     CloseHandle(snap);
     return out;
 }
+// Medien-ID (newId der UI: Base36) - wird Teil eines Dateinamens bzw. Suchmusters.
+static bool mediaIdOk(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (unsigned char c : id) if (!isalnum(c) && c != '-' && c != '_') return false;
+    return true;
+}
 // Bibliothek speichern (save-games) mit zwei Sicherungen; Zielordner als Parameter, damit der
 // Selbsttest (--test-launcher) in einem Temp-Ordner statt im echten Datenordner pruefen kann.
 // alt = letzter lesbarer Stand (readLibraryGames).
@@ -935,7 +941,7 @@ static void extWatchTick() {
         ExtSession s{ p, g.value("name", ""), GetTickCount64(), 0, false };
         lulaunch::playLog(dataDir(), "EXTERN erkannt: " + exe + " (" + s.name + ") hdr=" + (g.value("hdr", false) ? "true" : "false"));
         // HDR wie beim Eigenstart - nur wenn nicht schon eine andere Session HDR verwaltet
-        if (g.value("hdr", false) && !g_hdrByLauncher) {
+        if (g.value("hdr", false) && !g_hdrByLauncher && !lulaunch::hdrState().enabled) {   // schon an -> Nutzer-Zustand, nicht verwalten
             lulaunch::setHDR(true); g_hdrByLauncher = true; s.hdrOn = true;
             sendToUi("hdr-status", true);
         }
@@ -1149,6 +1155,9 @@ static json launchGame(const json& args) {
     // Antwort null -> der Startknopf blieb dauerhaft auf "Wird gestartet...".
     auto optBool = [&](const char* k) { auto it = opts.find(k); return it != opts.end() && it->is_boolean() && it->get<bool>(); };
     bool useHdr = optBool("useHdr");
+    // HDR war schon vor dem Start an (vom Nutzer gewollt): nicht umschalten und nach dem Spiel
+    // NICHT ausschalten - vorher wurde es am Ende immer aus- statt auf den alten Zustand gesetzt.
+    if (useHdr && lulaunch::hdrState().enabled) useHdr = false;
     bool admin = optBool("admin");
     auto ait = opts.find("args");
     std::wstring rawArgs = widen(ait != opts.end() && ait->is_string() ? ait->get<std::string>() : std::string());
@@ -1170,29 +1179,43 @@ static json launchGame(const json& args) {
         bool isLnk = low.size() > 4 && low.rfind(L".lnk") == low.size() - 4;
         bool isXbox = std::regex_search(gamePath, std::wregex(LR"(\\XboxGames\\)", std::regex::icase));
         std::string appId = isXbox ? "" : lulaunch::steamAppIdForExe(gamePath);
-        std::wstring gameDir = gamePath.substr(0, gamePath.find_last_of(L'\\'));
+        size_t dirSl = gamePath.find_last_of(L"\\/");
+        std::wstring gameDir = dirSl == std::wstring::npos ? std::wstring() : gamePath.substr(0, dirSl);   // ohne Trenner: kein Arbeitsordner statt der Exe selbst
         // Argumente so weitergeben, wie der Nutzer sie geschrieben hat: das Zerlegen + Zusammenfuegen
         // mit Leerzeichen entfernte Anfuehrungszeichen (-config "C:\Mein Ordner\x.ini" kam zerteilt an).
         std::wstring argStr = rawArgs;
         while (!argStr.empty() && iswspace(argStr.back())) argStr.pop_back();
         while (!argStr.empty() && iswspace(argStr.front())) argStr.erase(argStr.begin());
 
+        HINSTANCE rc = nullptr;
         if (isXbox) {
             // UWP: Exe ist gesperrt -> Start ueber die AUMID (shell:appsFolder)
             std::wstring aumid = lulaunch::xboxAumidForGame(gamePath);
-            if (!aumid.empty()) ShellExecuteW(nullptr, L"open", (L"shell:appsFolder\\" + aumid).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            else ShellExecuteW(nullptr, L"open", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), gameDir.c_str(), SW_SHOWNORMAL);
+            if (!aumid.empty()) rc = ShellExecuteW(nullptr, L"open", (L"shell:appsFolder\\" + aumid).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else rc = ShellExecuteW(nullptr, L"open", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), gameDir.empty() ? nullptr : gameDir.c_str(), SW_SHOWNORMAL);
         } else if (!appId.empty() && !admin) {
             // Steam-Spiel UEBER Steam (DRM + Steam-Spielzeit); Argumente via steam://run
             std::wstring url = largs.empty() ? (L"steam://rungameid/" + luart::toW(appId))
                 : (L"steam://run/" + luart::toW(appId) + L"//" + luart::toW(luart::urlEnc(narrow(argStr))));
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            rc = ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else if (isLnk) {
-            ShellExecuteW(nullptr, L"open", gamePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            rc = ShellExecuteW(nullptr, L"open", gamePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else if (admin) {
-            ShellExecuteW(nullptr, L"runas", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), gameDir.c_str(), SW_SHOWNORMAL);   // UAC
+            rc = ShellExecuteW(nullptr, L"runas", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), gameDir.empty() ? nullptr : gameDir.c_str(), SW_SHOWNORMAL);   // UAC
         } else {
-            ShellExecuteW(nullptr, L"open", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), gameDir.c_str(), SW_SHOWNORMAL);
+            rc = ShellExecuteW(nullptr, L"open", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), gameDir.empty() ? nullptr : gameDir.c_str(), SW_SHOWNORMAL);
+        }
+
+        // Start abgelehnt (Datei fehlt, keine Zuordnung z. B. Steam nicht installiert, UAC abgebrochen):
+        // sofort melden, statt 30 s auf ein Spiel zu warten, das nie kommt. HDR zuruecknehmen.
+        if ((INT_PTR)rc <= 32) {
+            DWORD le = GetLastError();
+            if (useHdr) { lulaunch::setHDR(false); sendToUi("hdr-status", false); }
+            sendToUi("launch-status", "idle");
+            lulaunch::playLog(dataDir(), "LAUNCH fehlgeschlagen - ShellExecute " + std::to_string((INT_PTR)rc) + " / " + std::to_string(le));
+            bool abgebrochen = le == ERROR_CANCELLED;
+            return { {"success", false}, {"error", abgebrochen ? std::string("Start abgebrochen.")
+                : "Das Spiel konnte nicht gestartet werden (Windows-Fehler " + std::to_string((INT_PTR)rc) + ")."} };
         }
 
         lulaunch::LaunchSession s;
@@ -1219,6 +1242,7 @@ static json launchGame(const json& args) {
             auto ext = g_extSessions.find(exeLow);        // lief es schon fremd? Dort sauber abschliessen (keine Doppelzaehlung)
             if (ext != g_extSessions.end()) {
                 sendToUi("play-session", { {"gamePath", ext->second.gamePath}, {"durationMs", (long long)(GetTickCount64() - ext->second.startTs)} });
+                extDetachHandle(ext->second);   // Exit-Wait + Prozess-Handle freigeben (vorher Leck)
                 g_extSessions.erase(ext);
                 sendExternalRunning();
             }
@@ -7107,8 +7131,9 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "fetch-game-info") {
         std::string name = args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "";
         std::string appId = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
+        bool en = args.size() >= 3 && args[2].is_string() && args[2].get<std::string>() == "en";
         luart::g_httpTransient = 0;
-        return artErgebnis(luart::fetchGameInfo(name, appId));
+        return artErgebnis(luart::fetchGameInfo(name, appId, en));
     }
     if (channel == "fetch-image-url")
         return luart::fetchImageUrl(args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "");
@@ -7133,6 +7158,10 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (id.empty() || kind.empty() || durl.rfind("data:image/", 0) != 0 || c == std::string::npos) return nullptr;
         std::string ext = durl.substr(11, c - 11);
         if (ext == "jpeg") ext = "jpg"; else if (ext == "x-icon") ext = "ico"; else if (ext == "svg+xml") ext = "svg";
+        // id/kind/Endung landen im Dateinamen: nur erwartete Werte (kein "..", kein Trenner, kein *).
+        // Abgelehnt -> null; die UI behaelt das Bild dann eingebettet (persistMedia-Rueckfall).
+        if (!mediaIdOk(id) || (kind != "icon" && kind != "cover" && kind != "hero")) return nullptr;
+        if (ext != "png" && ext != "jpg" && ext != "gif" && ext != "webp" && ext != "ico" && ext != "bmp" && ext != "svg") return nullptr;
         std::string b64 = durl.substr(c + 8);
         // Base64 -> Bytes
         static const auto dec = []() { std::array<int8_t, 256> t; t.fill(-1); const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; ++i) t[(uint8_t)a[i]] = (int8_t)i; return t; }();
@@ -7149,6 +7178,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         return narrow(file);
     }
     if (channel == "delete-media" && args.size() >= 1 && args[0].is_string()) {
+        if (!mediaIdOk(args[0].get<std::string>())) return false;   // "*" o. ae. loeschte sonst ALLE Medien
         std::wstring mdir = dataDir() + L"\\media", wid = widen(args[0].get<std::string>());
         WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((mdir + L"\\" + wid + L"-*").c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE) { do { DeleteFileW((mdir + L"\\" + fd.cFileName).c_str()); } while (FindNextFileW(h, &fd)); FindClose(h); }
@@ -8505,6 +8535,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         // 7c) Sonderzeichen: nur TM/(R)/(C) entfernen, Umlaute und Akzente bleiben
         std::string nm = luart::cleanGameName("Caf\xC3\xA9 \xC3\x84rger \xE2\x80\x93 Spiel\xE2\x84\xA2 \xC2\xAE");
         pruef("cleanGameName laesst Umlaute/Akzente/Gedankenstrich heil", nm == "Caf\xC3\xA9 \xC3\x84rger \xE2\x80\x93 Spiel");
+        // 7d) Medien-IDs (Dateiname/Suchmuster)
+        pruef("Medien-ID: normale ID ok, *, .. und Trenner abgelehnt", mediaIdOk("mxbid5g6q4gacm") && !mediaIdOk("*") && !mediaIdOk("..\\x") && !mediaIdOk("a/b") && !mediaIdOk(""));
         // 8) Laeuft-Erkennung: Sammelordner und Exe-Name+Ordner
         pruef("Sammelordner werden erkannt (Laufwerk, common, Program Files)", lulaunch::isGenericFolder(L"D:\\") && lulaunch::isGenericFolder(L"D:\\SteamLibrary\\steamapps\\common")
             && lulaunch::isGenericFolder(L"C:\\Program Files (x86)\\") && lulaunch::isGenericFolder(L"E:\\Spiele"));
