@@ -68,7 +68,8 @@
   // Sammelnamen nur bei den Arten, deren "Name" kein echter Prozess-/Treibername ist
   var SAMMEL = { 'GPU-Takteinbruch': 'GPU-Takteinbruch', 'VRAM-Anstieg': 'VRAM-Anstieg',
     'Datentraeger-Last': 'Datenträger-Last', 'Power-Limit': 'Power-Limit',
-    'Temperatur-Limit': 'Temperatur-Limit', 'Treiber-Limit': 'Treiber-Limit' };
+    'Temperatur-Limit': 'Temperatur-Limit', 'Treiber-Limit': 'Treiber-Limit',
+    'Hardware-Limit': 'Hardware-Limit' };
   function suspectName(kind, name) {
     if ((kind === 'gpu-throttle' || kind === 'vram' || kind === 'disk') && Object.prototype.hasOwnProperty.call(SAMMEL, name))
       return tr(SAMMEL[name]);

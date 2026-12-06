@@ -278,10 +278,18 @@ private:
                 // Kalibrierung bleibt als Absicherung (anderer Zeitstempel-Modus, alte Sessions).
                 int64_t rawDelta = h.TimeStamp.QuadPart - init;
                 if (rawDelta < winMin_) winMin_ = rawDelta;
-                if (epochOff_ == INT64_MAX) { epochOff_ = winMin_; winStart_ = h.TimeStamp.QuadPart; }
+                if (epochOff_ == INT64_MAX) { epochOff_ = rawDelta; winStart_ = h.TimeStamp.QuadPart; }
+                // Laufendes Minimum sofort uebernehmen - auch im ersten Fenster. Vorher galt bis
+                // 30 s der Wert des ALLERERSTEN Ereignisses; war das eine lange DPC, waren alle
+                // Dauern bis dahin zu kurz (Pruefbericht M8). Nach oben (Uhren-Drift) folgt der
+                // Sockel weiter nur alle 30 s dem Fenster-Minimum.
+                if (rawDelta < epochOff_) epochOff_ = rawDelta;
                 if (h.TimeStamp.QuadPart - winStart_ > qpf_ * 30) {
                     epochOff_ = winMin_; winMin_ = INT64_MAX; winStart_ = h.TimeStamp.QuadPart;
                 }
+                // Keine DPC/ISR dauert eine Sekunde: so ein Wert ist ein Sprung der Zeitbasis.
+                // Neu kalibrieren und das Ereignis nicht als Riesen-DPC melden.
+                if (rawDelta - epochOff_ > qpf_) { epochOff_ = rawDelta; winMin_ = rawDelta; winStart_ = h.TimeStamp.QuadPart; return; }
                 double durUs = (double)(rawDelta - epochOff_) * 1e6 / (double)qpf_;
                 if (durUs < 0) durUs = 0;
                 if (sinks_.dpcIsr) sinks_.dpcIsr(toT(h.TimeStamp.QuadPart), durUs, drivers_.indexOf(routine), op == OP_ISR);

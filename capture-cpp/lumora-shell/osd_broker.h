@@ -60,6 +60,64 @@ inline bool pdhGpu3dLast(PDH_HCOUNTER c, const wchar_t* luidPrefix, double& out)
     return true;
 }
 
+// Adapter, auf dem ein Prozess rendert: aus denselben PDH-Instanzen
+// (pid_<PID>_luid_0x<High>_0x<Low>_phys_..). Je LUID die 3D-Anteile des Prozesses summieren,
+// der Adapter mit dem hoechsten Anteil gewinnt (Optimus: rendert auf der dGPU, gibt ueber die
+// iGPU aus -> dGPU hat die Last). luidKey = "luid_0x.._0x.." (Praefix wie pdhGpu3dLast).
+// util = Anteil des Prozesses auf diesem Adapter. false = Prozess hat keine GPU-Instanz.
+inline bool pdhGpuLuidOfPid(PDH_HCOUNTER c, uint32_t pid, std::wstring& luidKey, double& util) {
+    if (!c || !pid) return false;
+    DWORD bs = 0, cnt = 0;
+    PDH_STATUS st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bs, &cnt, nullptr);
+    if (((DWORD)st != PDH_MORE_DATA && st != ERROR_SUCCESS) || !bs) return false;
+    std::vector<uint8_t> buf(bs);
+    auto* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)buf.data();
+    if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bs, &cnt, items) != ERROR_SUCCESS) return false;
+    wchar_t pre[32]; swprintf_s(pre, L"pid_%u_", pid);
+    const size_t pl = wcslen(pre);
+    std::map<std::wstring, double> jeLuid;
+    for (DWORD i = 0; i < cnt; ++i) {
+        const wchar_t* nm = items[i].szName;
+        if (!nm || _wcsnicmp(nm, pre, pl) != 0) continue;
+        const wchar_t* l = wcsstr(nm, L"luid_"); if (!l) continue;
+        const wchar_t* e = wcsstr(l, L"_phys_");
+        std::wstring key = e ? std::wstring(l, e) : std::wstring(l);
+        DWORD cs = items[i].FmtValue.CStatus;
+        double v = (cs == PDH_CSTATUS_VALID_DATA || cs == PDH_CSTATUS_NEW_DATA) ? items[i].FmtValue.doubleValue : 0.0;
+        jeLuid[key] += v;
+    }
+    if (jeLuid.empty()) return false;
+    auto best = jeLuid.begin();
+    for (auto it = jeLuid.begin(); it != jeLuid.end(); ++it) if (it->second > best->second) best = it;
+    luidKey = best->first; util = best->second;
+    return true;
+}
+// DXGI-Adapter (ohne Software-Adapter) mit LUID-Schluessel im PDH-Format.
+struct BrokerAdapter { UINT vendor = 0; std::string name; std::wstring luidKey; };
+inline std::vector<BrokerAdapter> brokerAdapters() {
+    std::vector<BrokerAdapter> v;
+    Microsoft::WRL::ComPtr<IDXGIFactory1> fac;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) || !fac) return v;
+    for (UINT i = 0;; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> ad; if (fac->EnumAdapters1(i, &ad) != S_OK) break;
+        DXGI_ADAPTER_DESC1 d{}; if (FAILED(ad->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+        wchar_t k[64]; swprintf_s(k, L"luid_0x%08X_0x%08X", (unsigned)d.AdapterLuid.HighPart, (unsigned)d.AdapterLuid.LowPart);
+        char nm[128] = {}; WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, nm, sizeof(nm) - 1, nullptr, nullptr);
+        v.push_back({ d.VendorId, nm, k });
+    }
+    return v;
+}
+// NVML-Karte zu einem Adapter: nur NVIDIA-Adapter; bei genau einer NVML-Karte diese, sonst
+// eindeutiger Namensvergleich. -1 = keine sichere Zuordnung (dann keine NVML-Werte, lieber
+// keine als die der falschen Karte - Pruefbericht M5).
+inline int nvIndexForAdapter(const BrokerAdapter& a, const std::vector<std::string>& nvNames) {
+    if (a.vendor != 0x10DE || nvNames.empty()) return -1;
+    if (nvNames.size() == 1) return 0;
+    int hit = -1, n = 0;
+    for (size_t i = 0; i < nvNames.size(); ++i) if (_stricmp(nvNames[i].c_str(), a.name.c_str()) == 0) { hit = (int)i; ++n; }
+    return n == 1 ? hit : -1;
+}
+
 // === Ruckler-Blackbox: Mess-Broker (--analyze-broker) ==============================
 // Explizite Mess-Session: Shell setzt wanted=1 im Kontroll-SHM und startet die
 // geplante Aufgabe LumoraOSD-Analyze; dieser Broker faehrt Kernel-ETW + eigene
@@ -123,6 +181,7 @@ inline int runAnalyzeBroker() {
              int (*memInfo)(void*, void*) = nullptr;
              int (*throttle)(void*, unsigned long long*) = nullptr;
              int (*util)(void*, void*) = nullptr; } nv;
+    std::vector<void*> nvDevs; std::vector<std::string> nvNames;   // alle NVML-Karten (Index = NVML-Index)
     {
         HMODULE m = LoadLibraryW(L"nvml.dll");
         if (!m) m = LoadLibraryW(L"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll");
@@ -137,9 +196,17 @@ inline int runAnalyzeBroker() {
             nv.memInfo = (int(*)(void*, void*))GetProcAddress(m, "nvmlDeviceGetMemoryInfo");
             nv.throttle = (int(*)(void*, unsigned long long*))GetProcAddress(m, "nvmlDeviceGetCurrentClocksThrottleReasons");
             nv.util = (int(*)(void*, void*))GetProcAddress(m, "nvmlDeviceGetUtilizationRates");   // GPU-Auslastung (Flaschenhals-Erkennung)
+            auto devCount = (int(*)(unsigned int*))GetProcAddress(m, "nvmlDeviceGetCount_v2");
             if (init && byIdx && init() == 0) {
-                byIdx(0, &nv.dev);
-                if (nv.dev && gname) gname(nv.dev, nv.name, sizeof(nv.name));
+                unsigned int n = 1;
+                if (!devCount || devCount(&n) != 0 || n == 0 || n > 16) n = 1;
+                for (unsigned int i = 0; i < n; ++i) {
+                    void* d = nullptr; char nm[96] = {};
+                    if (byIdx(i, &d) != 0 || !d) continue;
+                    if (gname) gname(d, nm, sizeof(nm));
+                    nvDevs.push_back(d); nvNames.push_back(nm);
+                }
+                if (!nvDevs.empty()) { nv.dev = nvDevs[0]; strncpy_s(nv.name, nvNames[0].c_str(), _TRUNCATE); }   // Rueckfall wie bisher: Karte 0
                 if (sysDrv) sysDrv(nv.drvVer, sizeof(nv.drvVer));
             }
         }
@@ -204,47 +271,76 @@ inline int runAnalyzeBroker() {
 
     // Sensor-Probe-Thread (10 Hz): NVML + RAM in den Sensor-Ring
     std::atomic<bool> run{ true };
+    const std::vector<BrokerAdapter> adapters = brokerAdapters();
+    std::mutex gpuSelMx; std::string gpuSelName; bool gpuSelNv = true;   // Karte des Spiels fuer den Bericht
     std::thread sensorThr([&]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         LARGE_INTEGER qpf, qpc; QueryPerformanceFrequency(&qpf);
         // PDH-3D-Engine als herstellerunabhaengige GPU-Auslastung (AMD/Intel, und
         // NVIDIA-Fallback falls NVML fehlt) - gleiche Zaehler wie das Gaming-OSD.
+        // Immer oeffnen (nicht nur ohne NVML): liefert NVML keinen Wert, faellt die Last auf
+        // PDH zurueck, und 1x/s wird hier der Adapter des Spiels bestimmt (Pruefbericht M5).
         PDH_HQUERY pq = nullptr; PDH_HCOUNTER pc = nullptr;
-        if (!nv.util) {
-            if (PdhOpenQueryW(nullptr, 0, &pq) == ERROR_SUCCESS)
-                if (PdhAddEnglishCounterW(pq, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &pc) != ERROR_SUCCESS) pc = nullptr;
-            if (pq) PdhCollectQueryData(pq);   // Basis-Sample
-        }
+        if (PdhOpenQueryW(nullptr, 0, &pq) == ERROR_SUCCESS)
+            if (PdhAddEnglishCounterW(pq, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &pc) != ERROR_SUCCESS) pc = nullptr;
+        if (pq) PdhCollectQueryData(pq);   // Basis-Sample
+        std::wstring gameLuid; void* dev = nv.dev; uint32_t tick = 0; int pdhLoad = -1;
         while (run.load()) {
             luana::SensorSample s{};
+            bool collected = false;
+            const uint32_t k = tick++;
+            // 1x/s: auf welchem Adapter rendert das Ziel? Danach NVML-Karte waehlen (oder
+            // keine, wenn das Spiel auf einer anderen Grafikkarte laeuft).
+            if (pc && (k % 10) == 0 && ana.targetPid()) {
+                PdhCollectQueryData(pq); collected = true;
+                std::wstring l; double u = 0;
+                if (pdhGpuLuidOfPid(pc, ana.targetPid(), l, u) && l != gameLuid && (gameLuid.empty() || u > 0)) {
+                    gameLuid = l;
+                    const BrokerAdapter* a = nullptr;
+                    for (auto& x : adapters) if (_wcsicmp(x.luidKey.c_str(), l.c_str()) == 0) { a = &x; break; }
+                    int ni = a ? nvIndexForAdapter(*a, nvNames) : -1;
+                    dev = ni >= 0 ? nvDevs[ni] : nullptr;
+                    std::lock_guard<std::mutex> lk(gpuSelMx);
+                    gpuSelName = a ? a->name : std::string(); gpuSelNv = ni >= 0;
+                }
+            }
             QueryPerformanceCounter(&qpc);
             const int64_t base = t0q.QuadPart;
             s.t = (double)(qpc.QuadPart - base) / (double)qpf.QuadPart;
-            if (nv.dev) {
+            if (dev) {
                 unsigned int v = 0;
-                if (nv.clock && nv.clock(nv.dev, 0, &v) == 0) s.gpuClockMHz = (int)v;
-                if (nv.temp && nv.temp(nv.dev, 0, &v) == 0) s.gpuTempC = (int)v;
-                if (nv.power && nv.power(nv.dev, &v) == 0) s.gpuPowerW = v / 1000.0f;
+                if (nv.clock && nv.clock(dev, 0, &v) == 0) s.gpuClockMHz = (int)v;
+                if (nv.temp && nv.temp(dev, 0, &v) == 0) s.gpuTempC = (int)v;
+                if (nv.power && nv.power(dev, &v) == 0) s.gpuPowerW = v / 1000.0f;
                 struct { unsigned long long total, freeB, used; } mi{};
-                if (nv.memInfo && nv.memInfo(nv.dev, &mi) == 0) {
+                if (nv.memInfo && nv.memInfo(dev, &mi) == 0) {
                     s.vramMB = (int64_t)(mi.used / 1048576);
                     s.vramTotalMB = (int64_t)(mi.total / 1048576);   // fuer die VRAM-Limit-Erkennung
                 }
                 unsigned long long tr = 0;
-                if (nv.throttle && nv.throttle(nv.dev, &tr) == 0) { s.throttleMask = tr; s.throttleKnown = 1; }
+                if (nv.throttle && nv.throttle(dev, &tr) == 0) { s.throttleMask = tr; s.throttleKnown = 1; }
                 struct { unsigned int gpu, mem; } ut{};
-                if (nv.util && nv.util(nv.dev, &ut) == 0) s.gpuLoadPct = (int)(ut.gpu > 100 ? 100 : ut.gpu);
+                if (nv.util && nv.util(dev, &ut) == 0) s.gpuLoadPct = (int)(ut.gpu > 100 ? 100 : ut.gpu);
             }
-            if (s.gpuLoadPct < 0 && pc) {   // Fallback (AMD/Intel): busiest 3D-Engine ueber alle Adapter
-                PdhCollectQueryData(pq);
-                double v = 0;
-                if (pdhGpu3dLast(pc, nullptr, v)) s.gpuLoadPct = (int)(v + 0.5);
+            // Rueckfall (AMD/Intel, NVML ohne Wert, Spiel auf anderer Karte): busiest 3D-Engine
+            // des Spiel-Adapters, solange der unbekannt ist ueber alle Adapter. Nur 2x/s neu
+            // abfragen, dazwischen halten: GEMESSEN (--test-pdh-kosten, 327 Instanzen) ~1,15 ms
+            // je Abfrage - 10x/s laege bei ~1,15 % eines Kerns und loeste allein die
+            // Selbstlast-Notbremse (10 Promille) aus; 2x/s ~0,23 %.
+            if (s.gpuLoadPct < 0 && pc) {
+                if (collected || (k % 5) == 0) {
+                    if (!collected) PdhCollectQueryData(pq);
+                    double v = 0;
+                    pdhLoad = pdhGpu3dLast(pc, gameLuid.empty() ? nullptr : gameLuid.c_str(), v) ? (int)(v + 0.5) : -1;
+                }
+                s.gpuLoadPct = pdhLoad;
             }
             MEMORYSTATUSEX ms{ sizeof(ms) };
             if (GlobalMemoryStatusEx(&ms)) s.ramMB = (int64_t)((ms.ullTotalPhys - ms.ullAvailPhys) / 1048576);
             ana.pushSensor(s);
             Sleep(100);
         }
+        if (pq) PdhCloseQuery(pq);
     });
 
     // --- Hauptschleife: SHM-Status, Ziel-Wahl, Selbst-CPU-Watchdog, Ende-Erkennung ---
@@ -252,6 +348,8 @@ inline int runAnalyzeBroker() {
     FILETIME cA, cB, kA, uA, kB, uB; GetProcessTimes(GetCurrentProcess(), &cA, &cB, &kA, &uA);
     uint64_t lastCpu100 = ((uint64_t)kA.dwHighDateTime << 32 | kA.dwLowDateTime) + ((uint64_t)uA.dwHighDateTime << 32 | uA.dwLowDateTime);
     bool cswDropped = false;
+    uint32_t candPid = 0, candStreak = 0;   // Ziel-Wechsel mit Hysterese (M3)
+    const DWORD selfPid = GetCurrentProcessId();
     for (;;) {
         Sleep(100);
         uint32_t now = GetTickCount();
@@ -260,10 +358,29 @@ inline int runAnalyzeBroker() {
             std::map<uint32_t, uint32_t> counts;
             { std::lock_guard<std::mutex> lk(electMx); counts.swap(presentsByPid); }
             if (!mem[18]) {
-                uint32_t best = 0, bestN = 0;
-                for (auto& [pid, n] : counts)
-                    if (n > bestN && !pmIgnore(luetw::pidExeName(pid))) { best = pid; bestN = n; }
-                if (best && bestN >= 20 && best != ana.targetPid()) ana.setTargetPid(best);   // >=20 fps: echtes Spiel/Anwendung
+                // Ziel-Wahl (Pruefbericht M3): das Vordergrundfenster gewinnt schon ab 5 Bildern/s
+                // (Spiel unter 20 fps oder auf 45 fps begrenzt schlaegt dann kein Browser-Video
+                // mehr), sonst der aktivste Praesentierer ab 20/s. Wechsel weg von einem Ziel,
+                // das weiter praesentiert, erst nach 3 s mit demselben Kandidaten - kein Springen.
+                auto zulaessig = [&](uint32_t pid) { return pid && pid != selfPid && !pmIgnore(luetw::pidExeName(pid)); };
+                DWORD fgPid = 0; { HWND fg = GetForegroundWindow(); if (fg) GetWindowThreadProcessId(fg, &fgPid); }
+                uint32_t cand = 0;
+                auto fgIt = counts.find(fgPid);
+                if (fgIt != counts.end() && fgIt->second >= 5 && zulaessig(fgPid)) cand = fgPid;
+                else {
+                    uint32_t bestN = 0;
+                    for (auto& [pid, n] : counts) if (n > bestN && zulaessig(pid)) { cand = pid; bestN = n; }
+                    if (bestN < 20) cand = 0;
+                }
+                const uint32_t cur = ana.targetPid();
+                auto curIt = counts.find(cur);
+                const bool curLebt = cur && curIt != counts.end() && curIt->second > 0;
+                if (!cand || cand == cur) { candPid = 0; candStreak = 0; }
+                else if (!curLebt) { ana.setTargetPid(cand); candPid = 0; candStreak = 0; }
+                else {
+                    if (cand != candPid) { candPid = cand; candStreak = 0; }
+                    if (++candStreak >= 3) { ana.setTargetPid(cand); candPid = 0; candStreak = 0; }
+                }
             } else if (ana.targetPid() != mem[18]) ana.setTargetPid(mem[18]);
             // Selbst-CPU (Permille eines Kerns) + CSwitch-Rate + Watchdog
             GetProcessTimes(GetCurrentProcess(), &cA, &cB, &kB, &uB);
@@ -275,7 +392,11 @@ inline int runAnalyzeBroker() {
             ana.sampleLimit();   // Flaschenhals-Klassifikation des letzten Sekundenfensters
             mem[13] = (uint32_t)ana.lastLimit();
             if (!cswDropped && permille > 10 && kernelOk) { kt.dropCSwitch(); cswDropped = true; mem[9] = 200; }   // Notbremse (>1% eines Kerns)
-            lastSec = now;
+            // Feste Sekunden-Schritte statt "now" (bei ~100-ms-Takt wurden es ~1,05 s pro
+            // Eintrag -> Limit-Zeitachse driftete um Minuten pro Stunde, M7). Nach langem
+            // Haenger (Standby) neu ansetzen statt Sekunden nachzuholen.
+            lastSec += 1000;
+            if (now - lastSec >= 3000) lastSec = now;
         }
         // Empfindlichkeit live aus dem App-Wunsch uebernehmen (UI-Regler wirkt sofort)
         { static int lastSense = -1; int sense = (mem[19] >> 4) & 3;
@@ -352,7 +473,12 @@ inline int runAnalyzeBroker() {
     std::string rep = head;
     rep += "\"verdictName\":\"" + luana::jsonEsc(verdictName) + "\",";
     rep += "\"game\":\"" + luana::jsonEsc(luetw::pidExeName(ana.targetPid())) + "\",";
-    rep += "\"gpu\":\"" + luana::jsonEsc(nv.name) + "\",\"gpuDriver\":\"" + luana::jsonEsc(nv.drvVer) + "\",";
+    {   // Karte, auf der das Spiel lief (M5); unbekannt -> wie bisher NVML-Karte 0. Der NVIDIA-
+        // Treiberstand gehoert nur zu einer NVIDIA-Karte.
+        std::string gName = nv.name, gDrv = nv.drvVer;
+        { std::lock_guard<std::mutex> lk(gpuSelMx); if (!gpuSelName.empty()) { gName = gpuSelName; if (!gpuSelNv) gDrv.clear(); } }
+        rep += "\"gpu\":\"" + luana::jsonEsc(gName) + "\",\"gpuDriver\":\"" + luana::jsonEsc(gDrv) + "\",";
+    }
     rep += "\"context\":" + ctx + ",\"note\":\"\",";
     rep += "\"ftSeries\":[";
     { std::vector<std::pair<double, float>> ser; ana.ftSeries(2000, ser);

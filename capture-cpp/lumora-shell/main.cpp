@@ -8936,6 +8936,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             // (real passiert: 0xC00000FD beim ersten Lauf dieses Tests).
             auto ap = std::make_unique<luana::StutterAnalyzer>();
             auto& a = *ap;
+            a.setTargetPid(42);   // ohne Ziel wertet der Analyzer bewusst nichts aus (Pruefbericht M3)
             for (int i2 = 0; i2 < 300; ++i2) a.pushFrame(42, 1.0 + i2 * (1.0 / 60.0));
             auto lv = a.live();
             bool lvOk = lv.medianFtMs > 16.0 && lv.medianFtMs < 17.5 && lv.avgFps > 58 && lv.avgFps < 62;
@@ -9013,6 +9014,60 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         m[17] = 0; m[2] = 0; m[15] = 0; m[63] = 0;
         UnmapViewOfFile(m);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res + (fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "alle ok\n"));
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-pdh-kosten") == 0) {
+        // Messung statt Annahme (Bedingung < 1 % Overhead): CPU-Zeit je PDH-Abfrage der
+        // GPU-3D-Zaehler inkl. Auswertung, wie sie der Analyse-Broker 1x/s (NVIDIA) bzw. 10x/s
+        // (Rueckfall) macht. Prueft zugleich pdhGpuLuidOfPid gegen die Instanz mit der hoechsten Last.
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res;
+        PDH_HQUERY pq = nullptr; PDH_HCOUNTER pc = nullptr;
+        if (PdhOpenQueryW(nullptr, 0, &pq) != ERROR_SUCCESS || PdhAddEnglishCounterW(pq, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &pc) != ERROR_SUCCESS) {
+            writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", "FEHL PDH-Zaehler nicht verfuegbar\n"); return 1;
+        }
+        PdhCollectQueryData(pq); Sleep(200);
+        // Wandzeit per QPC als OBERE Schranke der CPU-Zeit (ein Thread, kein Warten im Aufruf
+        // ausser PDH selbst); GetThreadTimes zaehlt nur in 15,6-ms-Schritten und taugt hier nicht.
+        LARGE_INTEGER qf; QueryPerformanceFrequency(&qf);
+        auto cpuUs = [&qf]() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return (uint64_t)(q.QuadPart * 1000000 / qf.QuadPart); };
+        const int N = 50; uint64_t sum = 0, mx = 0; int luidOk = 0, luidProben = 0; DWORD inst = 0;
+        for (int k = 0; k < N; ++k) {
+            Sleep(100);
+            uint64_t c0 = cpuUs();
+            PdhCollectQueryData(pq);
+            double v = 0; lubroker::pdhGpu3dLast(pc, nullptr, v);
+            // Instanz mit der hoechsten Last -> deren PID/LUID als Erwartung
+            DWORD bs = 0, cnt = 0; uint32_t pid = 0; std::wstring erwartet;
+            if (PdhGetFormattedCounterArrayW(pc, PDH_FMT_DOUBLE, &bs, &cnt, nullptr) == PDH_MORE_DATA && bs) {
+                std::vector<uint8_t> buf(bs); auto* it = (PDH_FMT_COUNTERVALUE_ITEM_W*)buf.data();
+                if (PdhGetFormattedCounterArrayW(pc, PDH_FMT_DOUBLE, &bs, &cnt, it) == ERROR_SUCCESS) {
+                    inst = cnt; double best = -1;
+                    for (DWORD j = 0; j < cnt; ++j) if (it[j].szName && it[j].FmtValue.doubleValue > best) {
+                        unsigned p2 = 0; if (swscanf_s(it[j].szName, L"pid_%u_", &p2) != 1) continue;
+                        const wchar_t* l = wcsstr(it[j].szName, L"luid_"); const wchar_t* e = l ? wcsstr(l, L"_phys_") : nullptr;
+                        if (!l || !e) continue;
+                        best = it[j].FmtValue.doubleValue; pid = p2; erwartet.assign(l, e);
+                    }
+                }
+            }
+            uint64_t c1 = cpuUs();
+            std::wstring l; double u = 0;
+            uint64_t c2 = cpuUs();
+            bool got = pid && lubroker::pdhGpuLuidOfPid(pc, pid, l, u);
+            uint64_t c3 = cpuUs();
+            uint64_t d = (c1 - c0) + (c3 - c2);   // Abfrage + Gesamtlast + LUID-Suche (ohne Testauswertung)
+            sum += d; if (d > mx) mx = d;
+            if (pid) { ++luidProben; if (got && _wcsicmp(l.c_str(), erwartet.c_str()) == 0) ++luidOk; }
+        }
+        PdhCloseQuery(pq);
+        double avg = (double)sum / N;
+        char b[256];
+        sprintf_s(b, "PDH-Instanzen: %lu\nZeit je Abfrage (obere Schranke CPU): Mittel %.0f us, Max %llu us\n", inst, avg, (unsigned long long)mx); res += b;
+        sprintf_s(b, "Last eines Kerns: 1 Hz = %.2f Promille, 10 Hz = %.2f Promille\n", avg / 1000.0, avg / 100.0); res += b;
+        sprintf_s(b, "%s LUID-Zuordnung %d/%d\n", (luidProben && luidOk == luidProben) ? "OK  " : "FEHL", luidOk, luidProben); res += b;
+        for (auto& a2 : lubroker::brokerAdapters()) { sprintf_s(b, "Adapter vendor=0x%04X %ls\n", a2.vendor, a2.luidKey.c_str()); res += b; }
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
         return 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-fps-proto") == 0) {

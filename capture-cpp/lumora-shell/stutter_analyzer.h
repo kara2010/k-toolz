@@ -76,6 +76,11 @@ struct CpuBucket {
 constexpr uint32_t TRACK_MAX = 57600;   // 4 h * 4 Buckets/s
 constexpr double   TRACK_DT  = 0.25;
 struct CpuTrackB  { uint32_t totalUs = 0; uint16_t maxCorePct = 0; uint8_t maxCore = 0; uint32_t topPid = 0, topUs = 0; };
+// NVML-ClocksThrottleReasons, die echte Drosselung bedeuten: HwSlowdown 0x8,
+// SwThermalSlowdown 0x20, HwThermalSlowdown 0x40, HwPowerBrakeSlowdown 0x80. NICHT dazu:
+// GpuIdle 0x1, ApplicationsClocksSetting 0x2, SwPowerCap 0x4 (normales Boost-Verhalten unter
+// Volllast), SyncBoost 0x10, DisplayClockSetting 0x100 (Pruefbericht M6).
+constexpr uint64_t kThrottleReal = 0x8ull | 0x20ull | 0x40ull | 0x80ull;
 struct GpuTrackB  { int32_t clockMHz = -1; int16_t loadPct = -1; int32_t vramMB = -1; uint8_t throttle = 0; };
 struct DpcTrackB  { uint32_t maxUs = 0; int32_t maxDrv = -1; uint32_t count = 0; };
 struct DiskTrackB { uint32_t kb = 0; uint16_t maxLat10 = 0; };   // Latenz in 0,1-ms-Schritten
@@ -195,7 +200,9 @@ public:
 
     // ---- Feeds (jeweils genau EIN Schreiber-Thread) -------------------------------
     void pushFrame(uint32_t pid, double t) {   // Present-Event -> Frametime des Ziel-PIDs
-        if (cfg_.targetPid && pid != cfg_.targetPid) return;
+        // Ohne Ziel nichts auswerten: die Presents ALLER Prozesse ergaben Schein-Frametimes,
+        // und das Spiel selbst konnte als "stoerendes Programm" erscheinen (Pruefbericht M3)
+        if (!cfg_.targetPid || pid != cfg_.targetPid) return;
         double last = lastPresent_;
         lastPresent_ = t;
         if (last <= 0) return;
@@ -250,15 +257,18 @@ public:
         if (s.gpuClockMHz > 0) c.clockMHz = s.gpuClockMHz;                     // letzter Wert
         if (s.gpuLoadPct > c.loadPct) c.loadPct = (int16_t)s.gpuLoadPct;      // Maximum
         if (s.vramMB > c.vramMB) c.vramMB = (int32_t)s.vramMB;
-        if (s.throttleKnown && (s.throttleMask & ~0x1ull)) c.throttle = 1;    // Bit 0x1 = GpuIdle
+        if (s.throttleKnown && (s.throttleMask & kThrottleReal)) c.throttle = 1;
     }
     // CSwitch-Aggregation (heissester Pfad! nur Integer, keine Allokation):
     void onCSwitch(double t, uint32_t cpu, uint32_t /*oldTid*/, uint32_t newTid, uint32_t newPid) {
         if (cpu >= 64) return;
         Core& c = cores_[cpu];
         if (c.pid) {   // Laufzeit des bisherigen Prozesses auf diesem Kern verbuchen
-            uint32_t us = (uint32_t)((t - c.since) * 1e6);
-            if (us > 0 && us < 60000000) { hashAdd(c.pid, us); busyUs_ += us; if (cpu < 64) coreUs_[cpu] += us; }
+            // (seit Bucket-Grenze; den Teil davor hat closeBucket schon gebucht, s. dort).
+            // Erst als double pruefen: Ereignisse anderer Kerne kommen ausser der Reihe, eine
+            // negative Differenz als uint32_t waere undefiniert.
+            double d = t - c.since;
+            if (d > 0 && d < 60.0) { uint32_t us = (uint32_t)(d * 1e6); hashAdd(c.pid, us); busyUs_ += us; coreUs_[cpu] += us; }
         }
         c.pid = newPid; c.since = t;
         if (t - bucketT0_ >= 0.05) closeBucket(t);
@@ -322,6 +332,10 @@ public:
     Limit classifyLimit() {
         double now = lastPresent_;
         if (now <= 0) return Limit::Unknown;
+        // Keine neuen Frames seit der letzten Sekunde (Spiel pausiert/minimiert): nicht das
+        // alte Fenster erneut klassifizieren, sonst verzerrt die Pause die Verteilung (M7)
+        if (now == lastClassT_) return Limit::Unknown;
+        lastClassT_ = now;
         std::vector<FrameSample> fr; frames_.range(now - 1.0, now + 0.01, fr);
         if (fr.size() < 20) return Limit::Unknown;                 // zu wenig Daten
         std::vector<SensorSample> ss; sensors_.range(now - 1.0, now + 0.01, ss);
@@ -348,7 +362,7 @@ public:
         for (auto& b : cb) for (int c = 0; c < 64; ++c) if (b.coreBusyPct[c] > coreMax) coreMax = b.coreBusyPct[c];
 
         // 1) Harte Ursachen zuerst (auslesbare Fakten statt Heuristik)
-        if (thrKnown && (thr & ~0x1ull) && gpuLoad > 50) return Limit::Throttle;   // Bit 0x1 = GpuIdle
+        if (thrKnown && (thr & kThrottleReal) && gpuLoad > 50) return Limit::Throttle;
         if (vramTot > 0 && vram > 0 && vram > vramTot * 94 / 100) return Limit::Vram;
         // 2) Framecap/VSync: sehr gleichmaessige Frametimes UND GPU nicht am Anschlag
         if (jitter < 0.12 && gpuLoad >= 0 && gpuLoad < 92) return Limit::Framecap;
@@ -503,6 +517,16 @@ private:
         }
     }
     void closeBucket(double t) {
+        // Laufende Threads anteilig verbuchen und neu verankern: vorher landete die gesamte
+        // Laufzeit erst beim Wegschalten im DANN aktuellen 50-ms-Abschnitt - ein Thread, der
+        // Sekunden ohne Kontextwechsel lief, stand dort mit 2000 % Kernlast (Pruefbericht M4).
+        for (int k = 0; k < 64; ++k) {
+            Core& c = cores_[k];
+            if (!c.pid) continue;
+            double d = t - c.since;
+            if (d > 0 && d < 60.0) { uint32_t us = (uint32_t)(d * 1e6); hashAdd(c.pid, us); busyUs_ += us; coreUs_[k] += us; }
+            if (d > 0) c.since = t;
+        }
         CpuBucket b; b.t = bucketT0_; b.totalUs = busyUs_;
         for (int c = 0; c < 64; ++c) { uint32_t p = (uint32_t)(coreUs_[c] / 500); b.coreBusyPct[c] = (uint16_t)(p > 100 ? 100 : p); }
         for (int k = 0; k < 8; ++k) {   // Top-8 per Auswahl (512 Slots, selten voll)
@@ -562,6 +586,7 @@ private:
     volatile uint64_t frameCount_ = 0;
     float recent_[64] = {};   // fester Live-Ring fuer recentFt (lockfrei, nie realloziert)
     Limit lastLimit_ = Limit::Unknown;
+    double lastClassT_ = -1;   // lastPresent_ der letzten Klassifikation (nur Broker-Schleife)
     uint32_t limitCount_[8] = {}, limitTotal_ = 0;   // Verteilung ueber die Session
     std::vector<double> allFtT_; std::vector<float> allFt_;   // Gesamtserie (Report)
     // v2-Session-Spuren (je genau EIN Schreiber-Thread, Leser erst nach stop())
@@ -659,9 +684,9 @@ inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
                 }
             }
             for (auto& s : ws) {
-                uint64_t neu = s.throttleMask & ~bMask & ~0x1ull;   // Bit 0x1 = GpuIdle, kein Drossel-Grund
+                uint64_t neu = s.throttleMask & ~bMask & kThrottleReal;   // nur echte Drossel-Gruende (M6)
                 if (s.throttleKnown && neu) {
-                    const char* grund = (neu & 0x4) ? "Power-Limit" : (neu & 0x60) ? "Temperatur-Limit" : "Treiber-Limit";
+                    const char* grund = (neu & 0x60) ? "Temperatur-Limit" : (neu & 0x80) ? "Power-Limit" : "Hardware-Limit";
                     sprintf_s(ev, "GPU drosselt: %s (Maske 0x%llx)", grund, (unsigned long long)neu);
                     f.suspects.push_back({ "gpu-throttle", grund, ev, 0.85 }); break;
                 }
@@ -792,10 +817,62 @@ inline bool StutterAnalyzer::selfCheck(std::string& msg) {
         b.stop();
         if (c2) for (auto& s2 : g2.suspects) { if (s2.kind == "process" && s2.name == "stoerer.exe") spaetProc = true; if (s2.kind == "driver") spaetDrv = true; }
     }
+    // Messqualitaet (Pruefbericht Schritt 6). Je ein frischer Analyzer, Ruckler bei t=3,09 s.
+    auto lauf = [&](uint32_t ziel, const std::function<void(StutterAnalyzer&)>& vorher, bool& befund) {
+        auto xp = std::make_unique<StutterAnalyzer>();
+        StutterAnalyzer& x = *xp;
+        Finding gx; std::atomic<bool> cx{ false };
+        Config cc = c; cc.targetPid = ziel;
+        cc.pidName = [](uint32_t pid) { return pid == 300 ? std::string("laeufer.exe") : pid == 200 ? std::string("stoerer.exe") : std::string("spiel.exe"); };
+        cc.onFinding = [&](const Finding& f) { gx = f; cx = true; };
+        x.start(cc);
+        vorher(x);
+        double tt = 0;
+        for (int i = 0; i < 180; ++i) { tt = i * (1.0 / 60.0); x.pushFrame(100, tt); if (!ziel) x.pushFrame(200, tt + 0.004); }
+        x.pushFrame(100, tt + 0.090);
+        for (int i = 0; i < 60 && !cx; ++i) Sleep(50);
+        x.stop();
+        befund = cx.load();
+        return gx;
+    };
+    // M3: ohne Ziel keine Schein-Frametimes aus zwei Praesentierern -> kein Befund
+    bool m3Befund = true; lauf(0, [](StutterAnalyzer&) {}, m3Befund);
+    const bool m3 = !m3Befund;
+    // M4: ein Thread laeuft von 0,5 s bis 2,95 s ohne Kontextwechsel auf Kern 1 (Kern 0 wechselt
+    // alle 10 ms). Er war die ganze Zeit gleich aktiv - kein Verdaechtiger. Vorher landeten
+    // 2,45 s in einem 50-ms-Abschnitt (~980 % Kernlast im Ruckler-Fenster).
+    // M6: SwPowerCap (0x4) taucht im Ruckler-Fenster neu auf - normales Boost-Verhalten, keine
+    // Drosselung. Danach Gegenfall: HwThermalSlowdown (0x40) muss als Temperatur-Limit kommen.
+    auto sensoren = [](StutterAnalyzer& x, uint64_t maske) {
+        for (double st = 0.5; st < 3.3; st += 0.1) {
+            SensorSample ss; ss.t = st; ss.gpuClockMHz = 1800; ss.throttleKnown = 1;
+            ss.throttleMask = st >= 2.95 ? maske : 0; x.pushSensor(ss);   // Maske erst im Ruckler-Fenster (Basis endet bei 2,89 s)
+        }
+    };
+    bool m4Befund = false;
+    Finding g4 = lauf(100, [&](StutterAnalyzer& x) {
+        x.onCSwitch(0.5, 1, 0, 1, 300);
+        bool raus = false;   // zeitlich geordnet einspeisen wie im Feld
+        for (double ct = 0.5; ct < 3.2; ct += 0.01) {
+            if (!raus && ct >= 2.95) { x.onCSwitch(2.95, 1, 0, 0, 0); raus = true; }
+            x.onCSwitch(ct, 0, 0, 0, 0);
+        }
+        sensoren(x, 0x4);
+    }, m4Befund);
+    bool m4 = true, m6a = true;
+    for (auto& sx : g4.suspects) { if (sx.name == "laeufer.exe") m4 = false; if (sx.kind == "gpu-throttle") m6a = false; }
+    bool m6Befund = false;
+    Finding g6 = lauf(100, [&](StutterAnalyzer& x) { sensoren(x, 0x40); }, m6Befund);
+    bool m6b = false;
+    for (auto& sx : g6.suspects) if (sx.kind == "gpu-throttle" && sx.name == "Temperatur-Limit") m6b = true;
+    const bool qual = m3 && m4 && m6a && m6b;
+
     msg = "Selbstcheck: Befund ft=" + std::to_string((int)got.ftMs) + "ms, Verdaechtige=" + std::to_string(got.suspects.size())
         + (proc ? " [Prozess ok]" : " [PROZESS FEHLT]") + (drv ? " [Treiber ok]" : " [TREIBER FEHLT]") + " [v2 ok]"
-        + (spaetProc && spaetDrv ? " [spaete Daten ok]" : std::string(" [SPAETE DATEN:") + (spaetProc ? "" : " Prozess fehlt") + (spaetDrv ? "" : " Treiber fehlt") + "]");
-    return proc && drv && spaetProc && spaetDrv;
+        + (spaetProc && spaetDrv ? " [spaete Daten ok]" : std::string(" [SPAETE DATEN:") + (spaetProc ? "" : " Prozess fehlt") + (spaetDrv ? "" : " Treiber fehlt") + "]")
+        + (qual ? " [Messqualitaet ok]" : std::string(" [MESSQUALITAET:") + (m3 ? "" : " M3 Befund ohne Ziel") + (m4 ? "" : " M4 Dauerlaeufer verdaechtigt")
+                  + (m6a ? "" : " M6 SwPowerCap als Drosselung") + (m6b ? "" : " M6 Temperatur-Limit fehlt") + "]");
+    return proc && drv && spaetProc && spaetDrv && qual;
 }
 
 } // namespace luana
