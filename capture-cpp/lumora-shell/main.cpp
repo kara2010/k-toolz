@@ -279,6 +279,7 @@ template<class F> static json settingsAendern(F&& f) {
     std::lock_guard<std::recursive_mutex> lk(g_settingsRmwMx);
     json s = loadSettings(); f(s); writeFile(settingsPath(), jdump(s, 2)); return s;
 }
+static bool g_ohneEinstellungenGestartet = false;   // Erstinstallation (app-settings.json fehlte beim Start)
 // Produkt-Version aus der eigenen VersionInfo (fuer get-version-sync im Shim).
 static std::string shellVersion() {
     wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -6486,9 +6487,65 @@ static void setupAutoUpdate() {
     }).detach();
 }
 
+// ---- "Was ist neu" nach einem Update ---------------------------------------------
+// Einmalige Uebersicht beim ersten Start einer neuen Version: Niemand soll eine neue Version
+// "untergejubelt" bekommen, ohne zu sehen, was sich geaendert hat - egal ob ueber das
+// Auto-Update, den Komponenten-Tausch oder den Installer von der Webseite.
+// Quelle: whatsnew.json im App-Ordner (vom Build aus _testlab\release-notes erzeugt), Format
+//   {"versions":[{"version":"4.1.1","de":"...","en":"..."}, ...]}
+// Gemerkt wird lastSeenVersion in app-settings.json. Erstinstallation -> keine Uebersicht.
+// Sprung ueber mehrere Versionen -> alle Eintraege dazwischen (neueste zuerst).
+namespace whatsnew {
+// a > b nach Zahlenteilen ("4.1.10" > "4.1.9"); fehlende Teile = 0.
+static bool neuer(const std::string& a, const std::string& b) {
+    auto teile = [](const std::string& v) { std::vector<long> t; size_t i = 0;
+        while (i < v.size()) { size_t j = v.find('.', i); if (j == std::string::npos) j = v.size();
+            t.push_back(atol(v.substr(i, j - i).c_str())); i = j + 1; } return t; };
+    auto x = teile(a), y = teile(b); size_t n = (std::max)(x.size(), y.size());
+    for (size_t i = 0; i < n; ++i) { long p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0; if (p != q) return p > q; }
+    return false;
+}
+// Eintraege, die zu zeigen sind: Version > letzte gesehene und <= aktuelle. Ohne gemerkte
+// Version (Update von einem Stand VOR dieser Funktion) nur die aktuelle Version.
+static json auswahl(const json& doc, const std::string& zuletzt, const std::string& aktuell) {
+    json out = json::array();
+    if (!doc.is_object() || !doc.contains("versions") || !doc["versions"].is_array()) return out;
+    for (auto& e : doc["versions"]) {
+        if (!e.is_object() || !e.contains("version") || !e["version"].is_string()) continue;
+        std::string v = e["version"].get<std::string>();
+        bool passt = zuletzt.empty() ? !neuer(v, aktuell) && !neuer(aktuell, v)
+                                     : neuer(v, zuletzt) && !neuer(v, aktuell);
+        if (!passt) continue;
+        out.push_back({ {"version", v}, {"de", e.value("de", "")}, {"en", e.value("en", "")} });
+    }
+    std::sort(out.begin(), out.end(), [](const json& a, const json& b) { return neuer(a["version"].get<std::string>(), b["version"].get<std::string>()); });
+    return out;
+}
+}
+// Zustand fuer die UI: {show, version, entries}. Gibt es nichts zu zeigen, wird die aktuelle
+// Version sofort als gesehen gemerkt (sonst kaeme die Frage bei jedem Start erneut).
+static json whatsNewState() {
+    std::string aktuell = shellVersion();
+    json s = loadSettings();
+    std::string zuletzt = (s.contains("lastSeenVersion") && s["lastSeenVersion"].is_string()) ? s["lastSeenVersion"].get<std::string>() : "";
+    if (zuletzt == aktuell) return { {"show", false} };
+    json entries = json::array();
+    if (!g_ohneEinstellungenGestartet) {
+        json doc = json::parse(readFile(g_appDir + L"\\whatsnew.json"), nullptr, false);
+        entries = whatsnew::auswahl(doc, zuletzt, aktuell);
+    }
+    if (entries.empty()) {   // Erstinstallation, Rueckstufung oder keine Notizen: still merken
+        settingsAendern([&](json& x) { x["lastSeenVersion"] = aktuell; });
+        return { {"show", false} };
+    }
+    return { {"show", true}, {"version", aktuell}, {"entries", entries} };
+}
+
 // Zentraler Kanal-Dispatcher (Phase-2-Checkliste: capture-cpp/lumora-shell/IPC-INVENTAR.md).
 // Unbekannte Kanaele -> null (Promise loest auf, UI haengt nicht).
 static json handleChannel(const std::string& channel, const json& args) {
+    if (channel == "whats-new") return whatsNewState();
+    if (channel == "whats-new-seen") { std::string v = shellVersion(); settingsAendern([&](json& x) { x["lastSeenVersion"] = v; }); return true; }
     if (channel == "check-for-updates") { checkForUpdates(true); return true; }
     if (channel == "download-update") {
         if (g_updBusy.load() || g_updUrl.empty()) return false;
@@ -7824,6 +7881,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         return 0;
     }
     if (!isTestRun) migrateDataDir();   // einmalig %APPDATA%\lumora -> %APPDATA%\K-Toolz (vor jedem Lesen der Einstellungen)
+    // Erstinstallation erkennen, BEVOR irgendetwas Einstellungen schreibt: dann gibt es keine
+    // "Was ist neu"-Uebersicht (siehe whatsNewState), nur nach einem echten Update.
+    if (!isTestRun) g_ohneEinstellungenGestartet = GetFileAttributesW(settingsPath().c_str()) == INVALID_FILE_ATTRIBUTES;
     // App-Ordner (index.html) finden: --appdir > aktuelles Verzeichnis > exe-Ordner >
     // von dort aufwaerts (Doppelklick aus build/Release im Quellbaum). Im spaeteren
     // Installer liegt das UI direkt neben der exe - dann greift Stufe 3 sofort.
@@ -8191,6 +8251,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     // PlainOSD-Profile: reine Logik ohne Datei (osdprof::). Prueft die Uebernahme des heutigen
     // Satzes, das Anwenden (fehlende Schluessel = Werkseinstellung), Grund-/Aktivprofil-Regeln,
     // Loeschen mit Verknuepfungen und die Reparatur kaputter Dateien.
+    // "Was ist neu": Versionsvergleich und Auswahl der zu zeigenden Eintraege (ohne Datei).
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-whatsnew") == 0) {
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* was, bool ok) { res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler; };
+        json doc = { {"versions", json::array({ { {"version","4.1.2"},{"de","c"},{"en","C"} }, { {"version","4.1.10"},{"de","d"} },
+                                               { {"version","4.1.1"},{"de","b"},{"en","B"} }, { {"version","4.1.0"},{"de","a"} }, 42 })} };
+        auto vers = [](const json& a) { std::string s; for (auto& e : a) s += e["version"].get<std::string>() + ","; return s; };
+        pruef("Zahlenvergleich 4.1.10 > 4.1.9", whatsnew::neuer("4.1.10", "4.1.9") && !whatsnew::neuer("4.1.9", "4.1.10"));
+        pruef("gleiche Version ist nicht neuer, fehlender Teil = 0", !whatsnew::neuer("4.1.0", "4.1") && !whatsnew::neuer("4.1", "4.1.0"));
+        pruef("Sprung 4.1.0 -> 4.1.2: zwei Eintraege, neueste zuerst", vers(whatsnew::auswahl(doc, "4.1.0", "4.1.2")) == "4.1.2,4.1.1,");
+        pruef("ohne gemerkte Version: nur die aktuelle", vers(whatsnew::auswahl(doc, "", "4.1.1")) == "4.1.1,");
+        pruef("keine Eintraege ueber der aktuellen Version", vers(whatsnew::auswahl(doc, "4.1.1", "4.1.2")) == "4.1.2,");
+        pruef("gleiche Version: nichts", whatsnew::auswahl(doc, "4.1.2", "4.1.2").empty());
+        pruef("Rueckstufung: nichts", whatsnew::auswahl(doc, "4.1.10", "4.1.2").empty());
+        pruef("kaputtes Dokument: nichts, kein Absturz", whatsnew::auswahl(json("x"), "4.1.0", "4.1.2").empty() && whatsnew::auswahl(json::object(), "", "4.1.2").empty());
+        pruef("fehlendes en wird leer geliefert", whatsnew::auswahl(doc, "4.1.2", "4.1.10")[0].value("en", "?") == "");
+        res += fehler ? ("FEHLER: " + std::to_string(fehler) + "\n") : "ALLE OK\n";
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return fehler ? 1 : 0;
+    }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-osdprofile") == 0) {
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         std::string res; int fehler = 0;

@@ -317,6 +317,27 @@ Write-Output ("Treiber-Setups: " + ($drivers.name -join ", "))
 # Lizenztexte (Distributionspflicht)
 foreach ($f in Get-ChildItem "$root\*-LICENSE.txt","$root\*LICENSE*.txt" -ErrorAction SilentlyContinue) { Copy-Item $f.FullName $stage }
 
+# "Was ist neu"-Uebersicht nach einem Update (Shell: whatsNewState): whatsnew.json mit den
+# Release-Notes ALLER Versionen aus _testlab\release-notes\<ver>.txt (DE, ===EN=== trennt EN;
+# alternativ <ver>.en.txt). Die App zeigt beim ersten Start einer neuen Version die Eintraege
+# zwischen der zuletzt gesehenen und der aktuellen Version. Ohne Notiz fuer DIESE Version
+# bricht der Bau ab - niemand soll eine neue Version ohne Erklaerung bekommen.
+$rnDir = "$root\_testlab\release-notes"
+$wn = @()
+foreach ($nf in Get-ChildItem "$rnDir\*.txt" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+(\.\d+)+\.txt$' }) {
+  $v = $nf.BaseName
+  $raw = [IO.File]::ReadAllText($nf.FullName, [Text.Encoding]::UTF8)
+  $parts = $raw -split "===EN===", 2
+  $de = $parts[0].Trim(); $en = if ($parts.Count -gt 1) { $parts[1].Trim() } else { "" }
+  if (-not $en -and (Test-Path "$rnDir\$v.en.txt")) { $en = [IO.File]::ReadAllText("$rnDir\$v.en.txt", [Text.Encoding]::UTF8).Trim() }
+  $wn += [ordered]@{ version = $v; de = $de; en = $en }
+}
+$wnSemver = ($version -split '\.')[0..2] -join '.'   # Testbuilds (vierteilig) zeigen die Notiz der Basisversion
+if (-not ($wn | Where-Object { $_.version -eq $wnSemver })) { throw "Release-Notes fehlen: $rnDir\$wnSemver.txt (Pflicht fuer die Was-ist-neu-Uebersicht)" }
+$wn = @($wn | Sort-Object { [version]$_.version } -Descending | Select-Object -First 15)
+[IO.File]::WriteAllText("$stage\whatsnew.json", (@{ versions = $wn } | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+Write-Output "Was-ist-neu: whatsnew.json mit $($wn.Count) Versionen (aktuell $wnSemver)"
+
 # WebView2-Evergreen-Bootstrapper (Win10-Absicherung; ~2 MB, laedt bei Bedarf nach)
 $bootstrap = "$stage\MicrosoftEdgeWebview2Setup.exe"
 if (-not (Test-Path "$shell\MicrosoftEdgeWebview2Setup.exe")) {

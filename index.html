@@ -1398,6 +1398,26 @@
     </div>
   </div>
 
+  <!-- Einmalige Uebersicht nach einem Update: was hat sich geaendert? -->
+  <div class="overlay" id="whatsNewOverlay" style="display:none">
+    <div class="dialog update-dialog">
+      <div class="update-hero">
+        <div class="update-hero-badge">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+        </div>
+        <div class="update-hero-text">
+          <div class="update-hero-title">Aktualisiert</div>
+          <div class="update-hero-sub"><span data-appname>K-Toolz</span> <span class="update-ver-pill" id="whatsNewVersion"></span> <span id="whatsNewSub">ist installiert</span></div>
+        </div>
+      </div>
+      <div class="update-section-label">Das hat sich geändert</div>
+      <div class="update-changelog" id="whatsNewList"></div>
+      <div class="dialog-actions">
+        <button class="btn-primary" id="whatsNewOk" onclick="whatsNewClose()">Alles klar</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Download-Fortschritt (unten rechts, nicht blockierend) -->
   <div class="update-toast" id="updateToast" style="display:none">
     <div class="update-toast-icon">⬆️</div>
@@ -1924,6 +1944,11 @@ const I18N_EN = {
   'Update verfügbar': 'Update available',
   'ist bereit zur Installation': 'is ready to install',
   'Das ist neu': "What's new",
+  'Aktualisiert': 'Updated',
+  'ist installiert': 'is installed',
+  'Das hat sich geändert': 'What has changed',
+  'Alles klar': 'Got it',
+  'Version {v}': 'Version {v}',
   'Später': 'Later',
   'Jetzt aktualisieren': 'Update now',
   'Update': 'Update',
@@ -2867,6 +2892,7 @@ function applyI18n() {
       if (settingsTab != null) showLibraryView()
       if (document.getElementById('optionsOverlay').style.display === 'flex') hideOptions()
       if (document.getElementById('updateOverlay').style.display === 'flex') hideUpdateDialog()
+      if (document.getElementById('whatsNewOverlay').style.display === 'flex') whatsNewClose()
       if (document.getElementById('reviewOverlay').style.display === 'flex') hideReview()
     })
 
@@ -6659,6 +6685,37 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       }
     }
 
+    // ---- "Was ist neu" nach einem Update (einmalig je Version) ----------------
+    // Die Shell entscheidet (whats-new): nur nach einem echten Update, nie bei der
+    // Erstinstallation; bei einem Sprung ueber mehrere Versionen alle dazwischen.
+    // Als gesehen gilt die Uebersicht erst nach "Alles klar" - startet die App
+    // unsichtbar im Infobereich, wartet der Dialog, bis das Fenster gezeigt wird.
+    function whatsNewClose() {
+      document.getElementById('whatsNewOverlay').style.display = 'none'
+      ipcRenderer.invoke('whats-new-seen').catch(() => {})
+    }
+    window.whatsNewClose = whatsNewClose
+    async function whatsNewCheck() {
+      const st = await ipcRenderer.invoke('whats-new').catch(() => null)
+      if (!st || st.show !== true || !Array.isArray(st.entries) || !st.entries.length) return
+      document.getElementById('whatsNewVersion').textContent = String(st.version || '')
+      const list = document.getElementById('whatsNewList')
+      list.innerHTML = ''
+      const mehrere = st.entries.length > 1
+      for (const e of st.entries) {
+        if (mehrere) {   // Ueberschrift je Version nur, wenn mehrere Versionen zusammenkommen
+          const h = document.createElement('div'); h.className = 'update-section-label'
+          h.textContent = window.tr('Version {v}').replace('{v}', () => String(e.version || ''))
+          list.appendChild(h)
+        }
+        const box = document.createElement('div'); list.appendChild(box)
+        renderChangelog(box, (window.LANG === 'en' && e.en) ? e.en : e.de)
+      }
+      document.getElementById('whatsNewOverlay').style.display = 'flex'
+      setTimeout(() => { const b = document.getElementById('whatsNewOk'); if (b) b.focus() }, 50)
+    }
+    setTimeout(whatsNewCheck, 1200)
+
     const updateOverlay = document.getElementById('updateOverlay')
     function hideUpdateDialog() { updateOverlay.style.display = 'none' }
     function startUpdateDownload() {
@@ -6921,6 +6978,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       ['optionsOverlay', () => hideOptions()],
       ['coverSearchOverlay', () => hideCoverSearch()],
       ['updateOverlay', () => hideUpdateDialog()],
+      ['whatsNewOverlay', () => whatsNewClose()],
       ['reviewOverlay', () => hideReview()],
       ['osdProfPickOverlay', () => osdProfPickClose()],   // PlainOSD-Profile: 'Programm waehlen'
       // StreamToFriend: Beitrittsdialog (B schliesst zuerst die offene Quellen-Liste, dann
