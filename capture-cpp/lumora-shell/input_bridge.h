@@ -56,7 +56,8 @@ inline std::string productName(const std::wstring& devName) {
     HANDLE h = CreateFileW(devName.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return "";
     wchar_t buf[256] = {};
-    std::string r = HidD_GetProductString(h, buf, sizeof(buf)) ? narrow8(buf) : "";
+    // Ein Zeichen Reserve: fuellt das Geraet alle 256 Zeichen ohne Nullterminator, laese narrow8 sonst ueber den Puffer hinaus.
+    std::string r = HidD_GetProductString(h, buf, sizeof(buf) - sizeof(wchar_t)) ? narrow8(buf) : "";
     CloseHandle(h);
     return r;
 }
@@ -124,54 +125,84 @@ struct AxisMap { USHORT usagePage = 1, usage = 0; Tgt target = Tgt::NONE;
                  double deadzone = 0, curve = 1.0; bool invert = false;
                  double mn = 0, mx = 1; bool hasRange = false; std::string vid, pid; };
 struct BtnMap  { USHORT usage = 0; Tgt target = Tgt::NONE; std::string vid, pid; };
-struct AxisBtn { USHORT usagePage = 1, usage = 0; double threshold = 0.7; Tgt target = Tgt::NONE; std::string vid, pid; };
+// below: Knopf gilt als gedrueckt, wenn die Achse UNTER die Schwelle faellt (Stick nach links/oben,
+// invertiertes Pedal). Alte Profile ohne das Feld: false = altes Verhalten "ab Schwelle".
+struct AxisBtn { USHORT usagePage = 1, usage = 0; double threshold = 0.7; bool below = false; Tgt target = Tgt::NONE; std::string vid, pid; };
 struct BtnAxis { USHORT usage = 0; Tgt target = Tgt::NONE; double value = 1.0; std::string vid, pid; };
 struct Profile {
     std::string vid, pid;                 // leer = jedes Geraet
+    // Alle Geraete, die das Profil speisen: das gewaehlte Geraet + jedes in einer Zuordnung
+    // hinterlegte (z. B. separates Pedal-Set). Schluessel "VID:PID".
+    std::set<std::string> devs;
     std::vector<AxisMap> axes;
     std::vector<BtnMap>  buttons;
     std::vector<AxisBtn> axisToButton;
     std::vector<BtnAxis> buttonToAxis;
 };
+// Typsichere Leser: input-profiles.json kann von Hand bearbeitet oder fremd sein. json::value()
+// wirft bei falschem Typ (z. B. "deadzone":"0.1", "vid":null) - und parseProfile laeuft auch
+// im Spielstart-Timer des UI-Threads, wo eine Ausnahme die App beendet haette.
+inline std::string jStr(const json& j, const char* k) {
+    auto it = j.find(k); return (it != j.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
+inline double jNum(const json& j, const char* k, double def) {
+    auto it = j.find(k); return (it != j.end() && it->is_number()) ? it->get<double>() : def;
+}
+inline bool jBool(const json& j, const char* k, bool def) {
+    auto it = j.find(k); return (it != j.end() && it->is_boolean()) ? it->get<bool>() : def;
+}
+inline USHORT jUsage(const json& j, const char* k, USHORT def) {
+    double d = jNum(j, k, def); return (d >= 0 && d <= 0xFFFF) ? (USHORT)d : def;
+}
+inline const json& jArr(const json& j, const char* k) {
+    static const json leer = json::array();
+    auto it = j.find(k); return (it != j.end() && it->is_array()) ? *it : leer;
+}
 // vid/pid aus einem JSON-Eintrag lesen + normalisieren (Grosschreibung wie ueberall sonst).
 inline void readDevTag(const json& j, std::string& vid, std::string& pid) {
-    vid = j.value("vid", ""); pid = j.value("pid", "");
+    vid = jStr(j, "vid"); pid = jStr(j, "pid");
     for (auto& c : vid) c = (char)toupper((unsigned char)c);
     for (auto& c : pid) c = (char)toupper((unsigned char)c);
 }
 inline Profile parseProfile(const json& p) {
     Profile r;
-    if (p.contains("device") && p["device"].is_object()) {
-        r.vid = p["device"].value("vid", ""); r.pid = p["device"].value("pid", "");
-        for (auto& c : r.vid) c = (char)toupper((unsigned char)c);
-        for (auto& c : r.pid) c = (char)toupper((unsigned char)c);
-    }
-    for (auto& a : p.value("axes", json::array())) {
-        AxisMap m; m.usagePage = (USHORT)a.value("usagePage", 1); m.usage = (USHORT)a.value("usage", 0);
-        m.target = tgtFromStr(a.value("target", "")); m.deadzone = a.value("deadzone", 0.0);
-        m.curve = a.value("curve", 1.0); m.invert = a.value("invert", false);
+    if (!p.is_object()) return r;
+    auto dev = p.find("device");
+    if (dev != p.end() && dev->is_object()) readDevTag(*dev, r.vid, r.pid);
+    auto tag = [&](const std::string& v, const std::string& i) { if (!v.empty()) r.devs.insert(v + ":" + i); };
+    tag(r.vid, r.pid);
+    for (auto& a : jArr(p, "axes")) {
+        if (!a.is_object()) continue;
+        AxisMap m; m.usagePage = jUsage(a, "usagePage", 1); m.usage = jUsage(a, "usage", 0);
+        m.target = tgtFromStr(jStr(a, "target")); m.deadzone = jNum(a, "deadzone", 0.0);
+        m.curve = jNum(a, "curve", 1.0); m.invert = jBool(a, "invert", false);
         readDevTag(a, m.vid, m.pid);
-        if (a.contains("min") && a["min"].is_number() && a.contains("max") && a["max"].is_number()) {
-            m.mn = a["min"].get<double>(); m.mx = a["max"].get<double>(); m.hasRange = (m.mx != m.mn);   // mn>mx erlaubt (invertierter Bereich, z.B. Bremse einer kombinierten Pedalachse)
+        auto mn = a.find("min"), mx = a.find("max");
+        if (mn != a.end() && mn->is_number() && mx != a.end() && mx->is_number()) {
+            m.mn = mn->get<double>(); m.mx = mx->get<double>(); m.hasRange = (m.mx != m.mn);   // mn>mx erlaubt (invertierter Bereich, z.B. Bremse einer kombinierten Pedalachse)
         }
-        if (m.target != Tgt::NONE && m.usage) r.axes.push_back(m);
+        if (m.target != Tgt::NONE && m.usage) { r.axes.push_back(m); tag(m.vid, m.pid); }
     }
-    for (auto& b : p.value("buttons", json::array())) {
-        BtnMap m; m.usage = (USHORT)b.value("usage", 0); m.target = tgtFromStr(b.value("target", ""));
+    for (auto& b : jArr(p, "buttons")) {
+        if (!b.is_object()) continue;
+        BtnMap m; m.usage = jUsage(b, "usage", 0); m.target = tgtFromStr(jStr(b, "target"));
         readDevTag(b, m.vid, m.pid);
-        if (m.target != Tgt::NONE && m.usage) r.buttons.push_back(m);
+        if (m.target != Tgt::NONE && m.usage) { r.buttons.push_back(m); tag(m.vid, m.pid); }
     }
-    for (auto& a : p.value("axisToButton", json::array())) {
-        AxisBtn m; m.usagePage = (USHORT)a.value("usagePage", 1); m.usage = (USHORT)a.value("usage", 0);
-        m.threshold = a.value("threshold", 0.7); m.target = tgtFromStr(a.value("target", ""));
+    for (auto& a : jArr(p, "axisToButton")) {
+        if (!a.is_object()) continue;
+        AxisBtn m; m.usagePage = jUsage(a, "usagePage", 1); m.usage = jUsage(a, "usage", 0);
+        m.threshold = jNum(a, "threshold", 0.7); m.below = jBool(a, "below", false);
+        m.target = tgtFromStr(jStr(a, "target"));
         readDevTag(a, m.vid, m.pid);
-        if (m.target != Tgt::NONE && m.usage) r.axisToButton.push_back(m);
+        if (m.target != Tgt::NONE && m.usage) { r.axisToButton.push_back(m); tag(m.vid, m.pid); }
     }
-    for (auto& b : p.value("buttonToAxis", json::array())) {
-        BtnAxis m; m.usage = (USHORT)b.value("usage", 0); m.target = tgtFromStr(b.value("target", ""));
-        m.value = b.value("value", 1.0);
+    for (auto& b : jArr(p, "buttonToAxis")) {
+        if (!b.is_object()) continue;
+        BtnAxis m; m.usage = jUsage(b, "usage", 0); m.target = tgtFromStr(jStr(b, "target"));
+        m.value = jNum(b, "value", 1.0);
         readDevTag(b, m.vid, m.pid);
-        if (m.target != Tgt::NONE && m.usage) r.buttonToAxis.push_back(m);
+        if (m.target != Tgt::NONE && m.usage) { r.buttonToAxis.push_back(m); tag(m.vid, m.pid); }
     }
     return r;
 }
@@ -195,6 +226,7 @@ inline std::atomic<bool> g_feeding{ false };   // ViGEm-Target aktiv (Pad sichtb
 inline std::atomic<bool> g_monitor{ false };   // Live-Zustand an die UI pushen
 inline std::atomic<bool> g_capture{ false };   // "Druecken zum Zuweisen"
 inline std::atomic<LONG> g_vigemSlot{ -1 };    // XInput-UserIndex des virtuellen Pads (Hotkey-Echo vermeiden)
+inline std::string g_activeId;                 // Profil-ID des laufenden Pads ("" = unbekannt/aus); unter g_mx
 inline HWND g_bridgeWnd = nullptr;
 inline std::thread g_thread;
 
@@ -284,11 +316,34 @@ inline DevCache& devCache(HANDLE hDev) {
     for (auto& bc : c.bcaps) if (bc.ReportID != 0) c.usesReportIds = true;
     UINT nsz = 0; GetRawInputDeviceInfoW(hDev, RIDI_DEVICENAME, nullptr, &nsz);
     if (nsz) { std::wstring nm(nsz, 0); if (GetRawInputDeviceInfoW(hDev, RIDI_DEVICENAME, &nm[0], &nsz) != (UINT)-1) vidPidFromName(nm, c.vid, c.pid); }
+    // Rueckfall wie in listDevices(): Pfade ohne "VID_xxxx" (u. a. Bluetooth-HID) liefern die
+    // IDs ueber RIDI_DEVICEINFO. Ohne diesen Rueckfall stand das Geraet in der Liste korrekt
+    // mit VID/PID, hier aber leer -> das gebundene Profil bekam nie Eingaben.
+    if (c.vid.empty() || c.pid.empty()) {
+        RID_DEVICE_INFO info{}; info.cbSize = sizeof(info); UINT isz = sizeof(info);
+        if (GetRawInputDeviceInfoW(hDev, RIDI_DEVICEINFO, &info, &isz) != (UINT)-1 && info.dwType == RIM_TYPEHID) {
+            char b[16];
+            if (c.vid.empty()) { snprintf(b, sizeof(b), "%04X", info.hid.dwVendorId); c.vid = b; }
+            if (c.pid.empty()) { snprintf(b, sizeof(b), "%04X", info.hid.dwProductId); c.pid = b; }
+        }
+    }
     return c;
 }
 inline bool deviceMatches(const DevCache& c, const Profile& p) {
     if (p.vid.empty() && p.pid.empty()) return true;   // Profil ohne Geraetebindung = alles
-    return c.vid == p.vid && c.pid == p.pid;
+    // Gebundenes Geraet ODER ein Geraet, das eine Zuordnung speist (separates Pedal-Set):
+    // vorher wurden dessen Berichte bei geschlossenem Reiter verworfen - Gas/Bremse blieben
+    // im Spiel tot, obwohl die Live-Vorschau beim Einrichten funktionierte.
+    return (c.vid == p.vid && c.pid == p.pid) || p.devs.count(c.vid + ":" + c.pid) > 0;
+}
+// Rohwert eines HID-Werts mit Vorzeichen nach der echten Feldbreite erweitern:
+// HidP_GetUsageValue liefert ihn ohne Vorzeichen. Vorher nur fuer 16 Bit - bei 8/10/12-Bit-
+// Achsen mit LogicalMin < 0 wurde die negative Haelfte zu Vollausschlag positiv.
+inline LONG hidSigned(ULONG raw, unsigned bits, LONG lmin, LONG lmax) {
+    LONG v = (LONG)raw;
+    if (lmin < 0 && v > lmax && bits > 0 && bits < 32 && (raw & (1UL << (bits - 1))))
+        v = (LONG)raw - (LONG)(1UL << bits);
+    return v;
 }
 // Achsenwert 0..1 mit Profil-Verarbeitung -> -1..1 (Sticks) bzw. 0..1 (Trigger)
 inline double shapeAxis(double v01, const AxisMap& m, bool trigger) {
@@ -345,10 +400,14 @@ inline void rebuildReport() {
         if (findBtnPressed(m.vid, m.pid, m.usage)) r.wButtons |= tgtButtonMask(m.target);
     for (auto& m : g_profile.axisToButton) {
         const double* pv = findAxisVal(m.vid, m.pid, m.usagePage, m.usage);
-        if (pv && *pv >= m.threshold) r.wButtons |= tgtButtonMask(m.target);
+        if (pv && *pv >= 0 && (m.below ? *pv <= m.threshold : *pv >= m.threshold)) r.wButtons |= tgtButtonMask(m.target);
     }
+    // Knopf -> Achse: value +1 = rechts/oben. setAxisTarget dreht Y um (HID "unten=positiv"),
+    // das gilt fuer echte Achsen - fuer einen festen Knopfwert hier gegensteuern, sonst
+    // drueckte "+1" auf LY/RY den Stick nach UNTEN.
     for (auto& m : g_profile.buttonToAxis)
-        if (findBtnPressed(m.vid, m.pid, m.usage)) setAxisTarget(r, m.target, m.value);
+        if (findBtnPressed(m.vid, m.pid, m.usage))
+            setAxisTarget(r, m.target, (m.target == Tgt::LY || m.target == Tgt::RY) ? -m.value : m.value);
     g_report = r;
     // Unter der Lifecycle-Sperre pruefen UND aufrufen: vigemStop() (UI-Thread,
     // Spielende-Hook) gibt g_target frei - ohne Sperre lag zwischen der Pruefung
@@ -421,9 +480,9 @@ inline void onRawInput(HRAWINPUT hRaw) {
     for (auto& vc : c.vcaps) {
         USHORT uMin = vc.IsRange ? vc.Range.UsageMin : vc.NotRange.Usage;
         USHORT uMax = vc.IsRange ? vc.Range.UsageMax : vc.NotRange.Usage;
-        for (USHORT u = uMin; u <= uMax; ++u) {
+        for (unsigned u = uMin; u <= uMax; ++u) {   // unsigned statt USHORT: bei UsageMax 0xFFFF sonst Endlosschleife
             ULONG raw = 0;
-            if (HidP_GetUsageValue(HidP_Input, vc.UsagePage, 0, u, &raw, pp, report, repLen) != HIDP_STATUS_SUCCESS) continue;
+            if (HidP_GetUsageValue(HidP_Input, vc.UsagePage, 0, (USAGE)u, &raw, pp, report, repLen) != HIDP_STATUS_SUCCESS) continue;
             LONG lmin = vc.LogicalMin, lmax = vc.LogicalMax;
             AxisKey key{ c.vid, c.pid, ((DWORD)vc.UsagePage << 16) | u };
             if (u == 0x39 && vc.UsagePage == 0x01) {
@@ -435,8 +494,7 @@ inline void onRawInput(HRAWINPUT hRaw) {
             } else {
                 // Manche Geraete melden signed-Werte; LogicalMin>LogicalMax kommt vor -> absichern.
                 if (lmax <= lmin) { g_vals[key] = 0; continue; }
-                LONG v = (LONG)raw;
-                if (lmin < 0 && v > lmax) v = (LONG)(int16_t)raw;   // sign-extend fuer 16-bit-signed-Reports
+                LONG v = hidSigned(raw, vc.BitSize, lmin, lmax);
                 double n = (double)(v - lmin) / (double)(lmax - lmin);
                 g_vals[key] = n < 0 ? 0 : n > 1 ? 1 : n;
             }
@@ -457,7 +515,7 @@ inline void onRawInput(HRAWINPUT hRaw) {
             if (bc.ReportID != repId) continue;              // Knopf-Cap gehoert zu einem anderen Report
             USHORT uMin = bc.IsRange ? bc.Range.UsageMin : bc.NotRange.Usage;
             USHORT uMax = bc.IsRange ? bc.Range.UsageMax : bc.NotRange.Usage;
-            for (USHORT u = uMin; u <= uMax; ++u) g_btns.erase(BtnKey{ c.vid, c.pid, u });
+            for (unsigned u = uMin; u <= uMax; ++u) g_btns.erase(BtnKey{ c.vid, c.pid, (USHORT)u });
             pages.insert(bc.UsagePage); any = true;
         }
         if (any) for (USHORT page : pages) {
@@ -476,7 +534,7 @@ inline void onRawInput(HRAWINPUT hRaw) {
                 if (vc.ReportID != repId) continue;
                 USHORT uMin = vc.IsRange ? vc.Range.UsageMin : vc.NotRange.Usage;
                 USHORT uMax = vc.IsRange ? vc.Range.UsageMax : vc.NotRange.Usage;
-                for (USHORT u = uMin; u <= uMax; ++u) { char b[16]; snprintf(b, sizeof(b), "%s0x%02X", axes.empty() ? "" : ",", u); axes += b; }
+                for (unsigned u = uMin; u <= uMax; ++u) { char b[16]; snprintf(b, sizeof(b), "%s0x%02X", axes.empty() ? "" : ",", u); axes += b; }
             }
             std::string btns;
             for (auto& bc : c.bcaps) {
@@ -546,7 +604,8 @@ inline void bridgeThreadProc() {
         { 0x01, 0x05, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, h },
         { 0x01, 0x08, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, h },
     };
-    RegisterRawInputDevices(rid, 3, sizeof(RAWINPUTDEVICE));
+    if (!RegisterRawInputDevices(rid, 3, sizeof(RAWINPUTDEVICE)) && g_diag)
+        g_diag("bridge: RegisterRawInputDevices fehlgeschlagen (" + std::to_string(GetLastError()) + ") - keine Geraete-Eingaben");
     SetTimer(h, 1, 100, nullptr);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
@@ -572,6 +631,9 @@ inline bool vigemStart() {
     g_target = vigem_target_x360_alloc();
     if (!g_target || !VIGEM_SUCCESS(vigem_target_add(g_vigem, g_target))) {
         if (g_target) { vigem_target_free(g_target); g_target = nullptr; }
+        // Verbindung verwerfen: sonst scheiterte jeder weitere Versuch an der alten
+        // (z. B. nach Neuinstallation des Busses) bis zum Neustart der App.
+        vigem_disconnect(g_vigem); vigem_free(g_vigem); g_vigem = nullptr;
         return false;
     }
     ULONG idx = 0;
@@ -605,23 +667,29 @@ inline void ensureThread() {
 // Ein zusaetzliches XInput-Geraet neben einem echten Controller ist nicht gratis:
 // Windows verteilt die vier XInput-Plaetze neu, und der echte Controller kann dabei
 // herausfallen. Kein Quellgeraet -> kein virtuelles Pad.
+// Gebundenes Profil: genau dieses Geraet muss da sein. "Alle Geraete": eines der Geraete, die
+// in den Zuordnungen hinterlegt sind (das UI taggt jede Zuweisung mit dem Geraet) - vorher
+// wurde ein solches Profil NIE automatisch aktiviert, obwohl das der Standard ist. Nur ein
+// Profil ganz ohne Geraetebezug (alte Profile) bleibt bei der Automatik aussen vor.
 inline bool profileDevicePresent(const Profile& p) {
-    if (p.vid.empty() && p.pid.empty()) return false;   // ohne Geraetebindung nicht automatisch aktivieren
+    const bool bound = !(p.vid.empty() && p.pid.empty());
+    if (!bound && p.devs.empty()) return false;
     for (auto& d : listDevices()) {
-        std::string v = d.value("vid", ""), i = d.value("pid", "");
+        std::string v = jStr(d, "vid"), i = jStr(d, "pid");
         for (auto& c : v) c = (char)toupper((unsigned char)c);
         for (auto& c : i) c = (char)toupper((unsigned char)c);
-        if (v == p.vid && i == p.pid) return true;
+        if (bound ? (v == p.vid && i == p.pid) : p.devs.count(v + ":" + i) > 0) return true;
     }
     return false;
 }
 // Pad aktivieren: Profil setzen + ViGEm-Target anlegen. reason nur fuer den UI-Push.
 // requireDevice=true (automatische Aktivierung): nur mit angeschlossenem Quellgeraet.
 // Der manuelle Weg aus der UI bleibt ohne diese Huerde (Einrichten/Testen).
-inline bool start(const json& profile, const std::string& reason, bool requireDevice = false) {
+inline bool start(const json& profile, const std::string& reason, bool requireDevice = false, const std::string& id = "") {
     {
         std::lock_guard<std::mutex> lk(g_mx);
         g_profile = parseProfile(profile);
+        g_activeId = id;
     }
     if (requireDevice) {
         Profile snap; { std::lock_guard<std::mutex> lk(g_mx); snap = g_profile; }
@@ -632,6 +700,9 @@ inline bool start(const json& profile, const std::string& reason, bool requireDe
     }
     ensureThread();
     bool ok = vigemStart();
+    // Report sofort aus dem aktuellen Eingabezustand bauen: ein beim Aktivieren schon
+    // gehaltenes Pedal erschien sonst erst, wenn es sich bewegte (vigemStart sendet neutral).
+    if (ok) { std::lock_guard<std::mutex> lk(g_mx); rebuildReport(); }
     if (g_push) g_push("input-bridge-active", { {"active", ok}, {"reason", ok ? reason : "vigem-fehler"} });
     return ok;
 }
@@ -639,6 +710,17 @@ inline void stop(const std::string& reason) {
     if (!g_feeding.load()) return;
     vigemStop();
     if (g_push) g_push("input-bridge-active", { {"active", false}, {"reason", reason} });
+}
+// Profil aus der UI uebernehmen (Regler wirken live). Laeuft das Pad mit einem ANDEREN Profil,
+// bleibt es unangetastet - vorher tauschte jedes Bearbeiten im Reiter das Profil des gerade
+// laufenden Spiels aus. Ohne laufendes Pad wird immer uebernommen (Live-Vorschau beim Einrichten).
+inline bool setProfile(const json& profile, const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_mx);
+    if (g_feeding.load() && !g_activeId.empty() && !id.empty() && id != g_activeId) return false;
+    g_profile = parseProfile(profile);
+    if (!id.empty()) g_activeId = id;
+    if (g_feeding.load()) rebuildReport();   // sofort wirksam, nicht erst beim naechsten Geraetebericht
+    return true;
 }
 // Monitor/Capture brauchen den Thread, aber kein aktives Pad.
 inline void setMonitor(bool on) { g_monitor = on; if (on) ensureThread(); }
@@ -651,14 +733,18 @@ inline void setCapture(bool on) {
     g_capture = on;
 }
 inline json status() {
-    return { {"active", g_feeding.load()}, {"busInstalled", busInstalled()}, {"slot", g_vigemSlot.load()} };
+    std::string id; { std::lock_guard<std::mutex> lk(g_mx); id = g_activeId; }
+    return { {"active", g_feeding.load()}, {"busInstalled", busInstalled()}, {"slot", g_vigemSlot.load()}, {"activeId", id} };
 }
 // Beim App-Ende: Pad weg, Thread beenden (ViGEm-Verbindung sauber schliessen).
 inline void shutdown() {
     vigemStop();
     if (g_vigem) { vigem_disconnect(g_vigem); vigem_free(g_vigem); g_vigem = nullptr; }
+    // Thread gerade erst gestartet (Fenster noch nicht angelegt): kurz warten, sonst ginge der
+    // Stopp ins Leere und join() blockierte das Beenden fuer immer.
+    for (int i = 0; i < 200 && g_running.load() && !g_bridgeWnd; ++i) Sleep(10);
     if (g_bridgeWnd) PostMessageW(g_bridgeWnd, LUBRIDGE_WM_STOP, 0, 0);
-    if (g_thread.joinable()) g_thread.join();
+    if (g_thread.joinable()) { if (g_bridgeWnd || !g_running.load()) g_thread.join(); else g_thread.detach(); }
     g_running = false;
 }
 

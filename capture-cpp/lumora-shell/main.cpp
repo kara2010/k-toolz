@@ -775,29 +775,38 @@ static json loadInputProfiles() {
     return j.is_object() ? j : json{ {"profiles", json::object()}, {"gameLinks", json::object()}, {"defaultProfile", nullptr} };
 }
 static std::string g_bridgeAutoGame;   // Spielpfad, der die Bruecke AUTO-aktiviert hat ("" = manuell/aus)
+// Liefert {id, profile} oder null. Typsicher (lubridge::jStr), weil die Datei von Hand
+// bearbeitet sein kann - der Aufruf laeuft im Spielstart-Timer des UI-Threads.
 static json inputProfileForGame(const std::string& gamePath) {
     json p = loadInputProfiles();
-    if (!p["gameLinks"].is_object()) return nullptr;
-    std::string id = p["gameLinks"].value(gamePath, "");
-    if (id.empty() || !p["profiles"].is_object() || !p["profiles"].contains(id)) return nullptr;
-    return p["profiles"][id];
+    auto gl = p.find("gameLinks"), pr = p.find("profiles");
+    if (gl == p.end() || !gl->is_object() || pr == p.end() || !pr->is_object()) return nullptr;
+    std::string id = lubridge::jStr(*gl, gamePath.c_str());
+    if (id.empty()) return nullptr;
+    auto it = pr->find(id);
+    if (it == pr->end() || !it->is_object()) return nullptr;
+    return { {"id", id}, {"profile", *it} };
 }
 // Aufruf NUR wenn das Spiel WIRKLICH laeuft (probeRunning/extWatch) - "Launch heisst
 // nicht laeuft": ein Startaufruf ohne erkannten Prozess aktiviert hier nie etwas.
 static void inputBridgeOnRunning(const std::string& gamePath) {
-    { json s = loadSettings(); if (!moduleActive(s, "wheel") || !s.value("inputBridgeAutoActivate", true)) return; }   // Modul WheelToPad aus = nie automatisch
-    if (lubridge::g_feeding.load()) return;        // manuell/anderes Spiel aktiv -> nicht anfassen
-    if (!lubridge::busInstalled()) return;         // Setup nie automatisch anstossen (kein UAC ohne Klick)
-    json prof = inputProfileForGame(gamePath);
-    if (prof.is_null()) return;
-    // requireDevice: bei Spielstart nur aktivieren, wenn das gemappte Lenkrad/Joystick
-    // wirklich angeschlossen ist - sonst entstuende grundlos ein zweites XInput-Geraet.
-    if (lubridge::start(prof, "auto", true)) g_bridgeAutoGame = gamePath;
+    // Laeuft aus WM_TIMER (launchTick/extWatchTick) ohne umgebendes try/catch: eine Ausnahme
+    // (kaputte Profildatei, Speicher) darf hier nicht die App beenden.
+    try {
+        { json s = loadSettings(); if (!moduleActive(s, "wheel") || !s.value("inputBridgeAutoActivate", true)) return; }   // Modul WheelToPad aus = nie automatisch
+        if (lubridge::g_feeding.load()) return;        // manuell/anderes Spiel aktiv -> nicht anfassen
+        if (!lubridge::busInstalled()) return;         // Setup nie automatisch anstossen (kein UAC ohne Klick)
+        json hit = inputProfileForGame(gamePath);
+        if (hit.is_null()) return;
+        // requireDevice: bei Spielstart nur aktivieren, wenn das gemappte Lenkrad/Joystick
+        // wirklich angeschlossen ist - sonst entstuende grundlos ein zweites XInput-Geraet.
+        if (lubridge::start(hit["profile"], "auto", true, hit["id"].get<std::string>())) g_bridgeAutoGame = gamePath;
+    } catch (const std::exception& e) {
+        bcLogStream(std::string("input-bridge: Auto-Aktivierung fehlgeschlagen: ") + e.what());
+    } catch (...) {
+        bcLogStream("input-bridge: Auto-Aktivierung fehlgeschlagen (unbekannte Ausnahme)");
+    }
 }
-// --- Tastatur-Modus: dieselben zwei Haken, aber eigene Bedingungen ------------------
-// Zuordnung ueber den EXE-Namen im Profil ("spiel"), nicht ueber eine gameLinks-Tabelle:
-// ein getauschtes Community-Profil bringt seinen Spielbezug selbst mit und wirkt sofort,
-// ohne dass der Nutzer es erst mit einem Bibliothekseintrag verheiraten muss.
 static void inputBridgeOnEnd(const std::string& gamePath) {
     if (!g_bridgeAutoGame.empty() && g_bridgeAutoGame == gamePath) {
         lubridge::stop("spiel-beendet");
@@ -5011,8 +5020,10 @@ static void analyzeTick() {   // TIMER_ANALYZE (100 ms): Heartbeat, Tail, Status
 // waere hier Zufall. Deinstallation macht der ViGEmBus-Installer selbst ueber
 // Apps & Features (registriert sich dort als "Nefarius Virtual Gamepad Emulation Bus").
 static std::atomic<bool> g_vigemSetupRunning{ false };
+static std::mutex g_bridgePendingMx;            // Worker-Thread (input-bridge-start) vs. Setup-Thread
 static json g_bridgePendingProfile;   // Profil, mit dem nach dem Treiber-Setup automatisch gestartet wird
-static bool g_bridgeStartAfterSetup = false;   // true, wenn der Nutzer "Aktivieren" geklickt hat (nicht nur Setup)
+static std::string g_bridgePendingId;           // dessen Profil-ID
+static std::atomic<bool> g_bridgeStartAfterSetup{ false };   // true, wenn der Nutzer "Aktivieren" geklickt hat (nicht nur Setup)
 static void ensureVigemSetup() {
     if (g_vigemSetupRunning.load() || lubridge::busInstalled()) return;
     if (loadSettings().value("inputBridgeSetupDeclined", false)) return;
@@ -5031,28 +5042,47 @@ static void ensureVigemSetup() {
             statusOff();   // Schalter zurueck, nicht staendig neu fragen
             g_vigemSetupRunning = false; return;
         }
-        // 1) Installer non-elevated laden + Authenticode-Signatur pruefen (wie PawnIO).
+        // 1) Installer non-elevated laden + pruefen: Authenticode-Signatur UND SHA-256-Pin.
+        //    "Status = Valid" allein hiess nur "irgendwer hat gueltig signiert" - eine beliebige
+        //    signierte EXE unter diesem Namen (der Paketordner ist benutzerbeschreibbar) haette
+        //    gereicht. Der Pin ist derselbe wie in build-installer.ps1 (dort gemessen); beide
+        //    nur gemeinsam und bewusst aendern.
+        static const wchar_t* VIGEM_SHA256 = L"89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A";
+        auto pruefPs = [&](const std::wstring& p) {
+            return L"$f='" + q(p) + L"'; if ((Get-AuthenticodeSignature $f).Status -eq 'Valid' -and (Get-FileHash $f -Algorithm SHA256).Hash -eq '"
+                + VIGEM_SHA256 + L"') { 'PRUEFUNG-OK' }";
+        };
         std::wstring setupExe = bundledSetup(L"ViGEmBus_1.22.0_x64_x86_arm64.exe"), dl;
         if (!setupExe.empty()) {
             status("WheelToPad: Prüfe die Signatur des mitgelieferten ViGEmBus-Installers ...");
-            dl = L"(Get-AuthenticodeSignature '" + q(setupExe) + L"').Status";
+            dl = pruefPs(setupExe);
             bcLogStream("vigem-setup: ViGEmBus aus dem Paket: " + narrow(setupExe));
         } else {
             status("WheelToPad: Lade ViGEmBus-Treiber herunter und prüfe die Signatur ...");
             wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
             setupExe = std::wstring(tmp) + L"ViGEmBus_1.22.0_x64_x86_arm64.exe";
             dl = L"Invoke-WebRequest -Uri 'https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe' -OutFile '"
-                + q(setupExe) + L"' -UseBasicParsing; (Get-AuthenticodeSignature '" + q(setupExe) + L"').Status";
+                + q(setupExe) + L"' -UseBasicParsing; " + pruefPs(setupExe);
         }
         std::string out = runCaptureOutput(L"powershell -NoProfile -Command \"" + dl + L"\"", 180000);
-        if (out.find("Valid") == std::string::npos) {
+        if (out.find("PRUEFUNG-OK") == std::string::npos) {
             statusOff();
             MessageBoxW(g_hwnd, L"Der ViGEmBus-Treiber konnte nicht geladen oder verifiziert werden.\nBitte Internetverbindung prüfen - die Einrichtung wird beim nächsten Aktivieren erneut angeboten.",
                 L"ViGEmBus-Download fehlgeschlagen", MB_OK | MB_ICONERROR);
             g_vigemSetupRunning = false; return;
         }
         // 2) EIN elevated Aufruf: Silent-Install (Advanced-Installer-Bundle: /exenoui /qn /norestart).
-        std::wstring inner = L"Start-Process -FilePath '" + q(setupExe) + L"' -ArgumentList '/exenoui','/qn','/norestart' -Wait";
+        //    Die erhoehte Seite kopiert den Installer zuerst nach %ProgramFiles% (fuer normale
+        //    Benutzer nur lesbar, per icacls gemessen), prueft die KOPIE erneut und startet nur
+        //    sie. Sonst haette Schadcode mit Benutzerrechten die Datei zwischen Pruefung und
+        //    UAC-Bestaetigung austauschen koennen - und als Admin laufen lassen.
+        std::wstring inner =
+            L"$d = Join-Path $env:ProgramFiles ('K-Toolz-Setup-' + [guid]::NewGuid().ToString('N')); "
+            L"New-Item -ItemType Directory -Path $d -Force | Out-Null; $e = Join-Path $d 'ViGEmBus-Setup.exe'; "
+            L"try { Copy-Item -LiteralPath '" + q(setupExe) + L"' -Destination $e -Force; "
+            L"if ((Get-AuthenticodeSignature $e).Status -eq 'Valid' -and (Get-FileHash $e -Algorithm SHA256).Hash -eq '" + std::wstring(VIGEM_SHA256) + L"') { "
+            L"Start-Process -FilePath $e -ArgumentList '/exenoui','/qn','/norestart' -Wait } } "
+            L"finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }";
         std::string b64 = b64encode((const uint8_t*)inner.data(), inner.size() * 2);   // UTF-16LE wie PowerShell -EncodedCommand
         std::wstring b64w = widen(b64);
         std::wstring elevExe = binDir() + L"\\k-toolz-elevate.exe";
@@ -5067,7 +5097,11 @@ static void ensureVigemSetup() {
         // Der Nutzer hat "Aktivieren" geklickt (nicht nur eingerichtet) -> Bruecke jetzt auch
         // WIRKLICH starten, sonst bliebe der Schalter trotz erfolgreicher Installation auf "aus".
         // lubridge::start pusht input-bridge-active -> die UI kippt den Schalter auf "an".
-        if (ok && g_bridgeStartAfterSetup) { g_bridgeAutoGame.clear(); lubridge::start(g_bridgePendingProfile, "nach-setup"); }
+        if (ok && g_bridgeStartAfterSetup) {
+            json prof; std::string id;
+            { std::lock_guard<std::mutex> lk(g_bridgePendingMx); prof = g_bridgePendingProfile; id = g_bridgePendingId; }
+            g_bridgeAutoGame.clear(); lubridge::start(prof, "nach-setup", false, id);
+        }
         g_bridgeStartAfterSetup = false;
         statusDone(ok ? "WheelToPad eingerichtet und aktiviert - das virtuelle Gamepad ist an. ✓"
                       : "Einrichtung nicht abgeschlossen - erneut über Einstellungen → WheelToPad.");
@@ -7313,29 +7347,34 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "input-bridge-list-devices") return lubridge::listDevices();
     if (channel == "input-bridge-get-profiles") return loadInputProfiles();
     if (channel == "input-bridge-save-profiles" && args.size() >= 1 && args[0].is_object()) {
-        writeFile(inputProfilesPath(), args[0].dump(2));   // UI liefert das komplette Objekt (wie save-games)
-        return true;
+        // UI liefert das komplette Objekt (wie save-games). Ergebnis ehrlich melden - vorher
+        // kam immer true, auch wenn das Schreiben scheiterte.
+        return writeFile(inputProfilesPath(), args[0].dump(2));
     }
     if (channel == "input-bridge-start") {   // slow channel: kann Setup-Dialog + Download anstossen
         if (!lubridge::busInstalled()) {
             settingsAendern([&](json& s) { s["inputBridgeSetupDeclined"] = false; });
             // Profil merken + Merker setzen: nach dem Setup startet ensureVigemSetup die Bruecke
             // automatisch, damit der EINE "Aktivieren"-Klick reicht (kein zweiter noetig).
-            g_bridgePendingProfile = args.size() >= 1 && args[0].is_object() ? args[0] : json::object();
+            {
+                std::lock_guard<std::mutex> lk(g_bridgePendingMx);
+                g_bridgePendingProfile = args.size() >= 1 && args[0].is_object() ? args[0] : json::object();
+                g_bridgePendingId = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
+            }
             g_bridgeStartAfterSetup = true;
             ensureVigemSetup();                        // Einwilligung + Download + EIN UAC (detached)
             return { {"ok", false}, {"setup", true} }; // UI: Setup laeuft, danach automatischer Start
         }
         json prof = args.size() >= 1 && args[0].is_object() ? args[0] : json::object();
+        std::string id = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
         g_bridgeAutoGame.clear();                      // manueller Start gehoert dem Nutzer, nicht der Automatik
-        return { {"ok", lubridge::start(prof, "manuell")} };
+        return { {"ok", lubridge::start(prof, "manuell", false, id)} };
     }
     if (channel == "input-bridge-stop") { g_bridgeAutoGame.clear(); lubridge::stop("manuell"); return true; }
     if (channel == "input-bridge-set-profile" && args.size() >= 1 && args[0].is_object()) {
-        // Regler-Aenderung live nachziehen (auch waehrend die Bruecke aktiv ist)
-        std::lock_guard<std::mutex> lk(lubridge::g_mx);
-        lubridge::g_profile = lubridge::parseProfile(args[0]);
-        return true;
+        // Regler-Aenderung live nachziehen - aber nur fuers AKTIVE Profil (args[1] = Profil-ID),
+        // sonst bliebe das laufende Pad unangetastet (s. lubridge::setProfile).
+        return lubridge::setProfile(args[0], args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "");
     }
     if (channel == "input-bridge-monitor") { lubridge::setMonitor(args.size() >= 1 && args[0].is_boolean() && args[0].get<bool>()); return true; }
     if (channel == "input-bridge-capture") { lubridge::setCapture(args.size() >= 1 && args[0].is_boolean() && args[0].get<bool>()); return true; }
@@ -8268,6 +8307,69 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         pruef("Rueckstufung: nichts", whatsnew::auswahl(doc, "4.1.10", "4.1.2").empty());
         pruef("kaputtes Dokument: nichts, kein Absturz", whatsnew::auswahl(json("x"), "4.1.0", "4.1.2").empty() && whatsnew::auswahl(json::object(), "", "4.1.2").empty());
         pruef("fehlendes en wird leer geliefert", whatsnew::auswahl(doc, "4.1.2", "4.1.10")[0].value("en", "?") == "");
+        res += fehler ? ("FEHLER: " + std::to_string(fehler) + "\n") : "ALLE OK\n";
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return fehler ? 1 : 0;
+    }
+    // WheelToPad: Profil-Parser (kaputte Typen), Geraetezuordnung (Pedale), Achse->Knopf mit
+    // Richtung, Knopf->Stick in beide Richtungen, Vorzeichen kleiner Achsen, aktives Profil.
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-wheel") == 0) {
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* was, bool ok) { res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler; };
+        using namespace lubridge;
+        bool warf = false;
+        try {
+            parseProfile(json::parse(R"({"device":{"vid":null,"pid":5},"axes":[{"usage":"48","target":"LX","deadzone":"0.1","vid":null},7,null],
+                "buttons":"x","axisToButton":[{"usage":49,"target":"A","threshold":"hoch"}],"buttonToAxis":[{"usage":1,"target":"LY","value":null}]})"));
+            parseProfile(json("kein Objekt")); parseProfile(json::array());
+        } catch (...) { warf = true; }
+        pruef("kaputte Typen in input-profiles.json werfen nicht", !warf);
+        Profile p = parseProfile(json::parse(R"({"device":{"vid":"AAAA","pid":"0001"},
+            "axes":[{"usagePage":1,"usage":48,"target":"LX","vid":"AAAA","pid":"0001"},{"usagePage":1,"usage":49,"target":"RT","vid":"BBBB","pid":"0002"}],
+            "axisToButton":[{"usagePage":1,"usage":50,"target":"A","threshold":0.25,"below":true},{"usagePage":1,"usage":51,"target":"B","threshold":0.75}],
+            "buttonToAxis":[{"usage":3,"target":"LY","value":1},{"usage":4,"target":"LY","value":-1},{"usage":5,"target":"LX","value":-1}]})"));
+        pruef("Geraete-Tags gesammelt (Lenkrad + Pedale)", p.devs.count("AAAA:0001") && p.devs.count("BBBB:0002") && p.devs.size() == 2);
+        DevCache rad; rad.vid = "AAAA"; rad.pid = "0001";
+        DevCache pedal; pedal.vid = "BBBB"; pedal.pid = "0002";
+        DevCache fremd; fremd.vid = "CCCC"; fremd.pid = "0003";
+        pruef("gebundenes Lenkrad passt", deviceMatches(rad, p));
+        pruef("zugewiesene Pedale passen auch bei geschlossenem Reiter", deviceMatches(pedal, p));
+        pruef("fremdes Geraet passt nicht", !deviceMatches(fremd, p));
+        Profile alle; pruef("Profil ohne Bindung: jedes Geraet", deviceMatches(fremd, alle));
+        pruef("Vorzeichen 8 Bit: 0x81 bei -127..127 = -127", hidSigned(0x81, 8, -127, 127) == -127);
+        pruef("Vorzeichen 8 Bit: 0x7F bleibt 127", hidSigned(0x7F, 8, -127, 127) == 127);
+        pruef("Vorzeichen 12 Bit: 0x801 bei -2047..2047 = -2047", hidSigned(0x801, 12, -2047, 2047) == -2047);
+        pruef("Vorzeichen 16 Bit wie bisher", hidSigned(0x8001, 16, -32767, 32767) == -32767);
+        pruef("ohne Vorzeichen unveraendert", hidSigned(200, 8, 0, 255) == 200);
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            g_profile = p; g_vals.clear(); g_btns.clear();
+            auto key = [](const char* v, const char* i, USHORT u) { return AxisKey{ v, i, (1u << 16) | u }; };
+            g_vals[key("AAAA", "0001", 50)] = 0.1;   // unter 0.25 -> A
+            g_vals[key("AAAA", "0001", 51)] = 0.5;   // nicht ueber 0.75 -> kein B
+            g_btns.insert(BtnKey{ "AAAA", "0001", 3 });  // LY +1 = oben
+            rebuildReport();
+            pruef("Achse->Knopf 'unter Schwelle' loest aus", (g_report.wButtons & XUSB_GAMEPAD_A) != 0);
+            pruef("Achse->Knopf 'ab Schwelle' loest bei Ruhe nicht aus", (g_report.wButtons & XUSB_GAMEPAD_B) == 0);
+            pruef("Knopf->Stick Y +1 drueckt nach OBEN", g_report.sThumbLY > 30000);
+            g_btns.clear(); g_btns.insert(BtnKey{ "AAAA", "0001", 4 }); g_btns.insert(BtnKey{ "AAAA", "0001", 5 });
+            rebuildReport();
+            pruef("Knopf->Stick Y -1 drueckt nach UNTEN", g_report.sThumbLY < -30000);
+            pruef("Knopf->Stick X -1 drueckt nach LINKS", g_report.sThumbLX < -30000);
+            g_vals[key("AAAA", "0001", 50)] = -1;   // Hat-neutral-Marke: nie als "unter Schwelle" werten
+            g_btns.clear(); rebuildReport();
+            pruef("neutraler Wert (-1) loest 'unter' nicht aus", (g_report.wButtons & XUSB_GAMEPAD_A) == 0);
+            g_profile = Profile{}; g_vals.clear(); g_btns.clear(); g_report = XUSB_REPORT{};
+        }
+        g_feeding = true;
+        { std::lock_guard<std::mutex> lk(g_mx); g_activeId = "pA"; }
+        json pj = json::parse(R"({"axes":[{"usage":48,"target":"RX"}]})");
+        pruef("laufendes Pad: anderes Profil wird NICHT uebernommen", !setProfile(pj, "pB"));
+        pruef("laufendes Pad: aktives Profil wird uebernommen", setProfile(pj, "pA"));
+        g_feeding = false;
+        pruef("ohne laufendes Pad: jedes Profil (Live-Vorschau)", setProfile(pj, "pB"));
+        { std::lock_guard<std::mutex> lk(g_mx); g_activeId.clear(); g_profile = Profile{}; }
         res += fehler ? ("FEHLER: " + std::to_string(fehler) + "\n") : "ALLE OK\n";
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
         return fehler ? 1 : 0;

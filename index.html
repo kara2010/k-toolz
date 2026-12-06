@@ -263,7 +263,7 @@
         <input type="text" id="lumoraModalInput">
       </div>
       <div class="dialog-actions">
-        <button class="btn-cancel" id="lumoraModalCancel" onclick="_lumoraModalCancel()">Abbrechen</button>
+        <button class="btn-cancel" id="lumoraModalCancel" onclick="_lumoraModalCancelBtn()">Abbrechen</button>
         <button class="btn-primary" id="lumoraModalOkBtn" onclick="_lumoraModalOk()">OK</button>
       </div>
     </div>
@@ -1022,11 +1022,8 @@
 
         <!-- ===== EINGABE-BRUECKE ===== -->
         <div class="settings-panel" data-panel="eingabe" hidden>
-          <!-- Der Reiter hat ZWEI eigenstaendige Modi, die in entgegengesetzte
-               Richtungen uebersetzen. Sie teilen sich nichts ausser dem Reiter -
-               eigene Profile, eigene Dateien, eigene Schalter. Deshalb steht hier
-               oben die Landkarte, und darunter kommen die Modi NACHEINANDER, nie
-               ineinander verschachtelt. -->
+          <!-- WheelToPad: beliebiges HID-Geraet -> virtuelles Xbox-Pad (input_bridge.h).
+               Profile in input-profiles.json, Kanaele input-bridge-*. -->
           <div class="form-group">
             <label>WheelToPad – Lenkrad als Gamepad</label>
             <p class="settings-hint">Verwandelt jedes Eingabegerät (Joystick, Lenkrad, Flightstick …) in ein virtuelles Xbox-Gamepad. Damit lassen sich auch Spiele steuern, die nur Gamepads kennen – inklusive Microsoft-Store-/Game-Pass-Titeln, wo Steam Input nicht greift. Auch für Barrierefreiheit: einzelne Knöpfe können Achsen ersetzen (z.&nbsp;B. Knopf = Vollgas) und umgekehrt.</p>
@@ -1115,6 +1112,7 @@
           <div class="form-group">
             <label>Mit Spielen verknüpfen</label>
             <p class="settings-hint">Startet das Spiel (egal ob über K-Toolz oder direkt), aktiviert sich das verknüpfte Profil automatisch – aber erst, wenn das Spiel wirklich läuft. Beim Beenden geht das virtuelle Pad wieder aus.</p>
+            <p class="settings-hint" id="ibAutoHint" style="display:none">⚠ Dieses Profil ist an kein Gerät gebunden – automatisch aktiviert wird es so nicht. Oben das Gerät wählen oder die Eingaben neu zuweisen.</p>
             <div class="path-row">
               <select id="ibLinkGameSel" class="sort-select" style="flex:1"></select>
               <button class="btn-browse" onclick="ibLinkGame()">Verknüpfen</button>
@@ -1709,7 +1707,7 @@ const I18N_EN = {
   'Feineinstellungen': 'Fine-tuning', 'Deadzone': 'Deadzone', 'Kurve': 'Curve',
   'Invertieren': 'Invert', 'Bereich': 'Range', 'von': 'from', 'bis': 'to',
   '1 = linear, höher = feinfühliger um die Mitte': '1 = linear, higher = finer around center',
-  'Für geteilte Achsen, z. B. kombiniertes Gas/Bremse-Pedal. Leer = ganze Achse; „bis“ kleiner als „von“ kehrt die Richtung um.': 'For split axes, e.g. a combined throttle/brake pedal. Empty = full axis; "to" smaller than "from" reverses direction.',
+  'Für geteilte Achsen, z. B. kombiniertes Gas/Bremse-Pedal. Leer = ganze Achse; „bis“ kleiner als „von“ kehrt die Richtung um.': 'For split axes, e.g. a combined throttle/brake pedal. Empty = full axis; “to” smaller than “from” reverses direction.',
   '🎮 PlayStation-Controller erkannt – Standard-Belegung übernommen. Alles anpassbar.': '🎮 PlayStation controller detected – default mapping applied. Everything stays adjustable.',
   ' — belegt: ': ' — mapped: ', ' — nicht belegt (klicken zum Zuweisen)': ' — not mapped (click to assign)',
   'Profilname:': 'Profile name:', 'Profil ': 'Profile ',
@@ -1719,6 +1717,15 @@ const I18N_EN = {
   'Erst ein Profil anlegen und Eingaben zuweisen.': 'Create a profile and assign inputs first.',
   'Keine Achsen erkannt – Gerät bewegen.': 'No axes detected – move the device.',
   'Knöpfe: ': 'Buttons: ', 'Knöpfe: –': 'Buttons: –',
+  'Alle Geräte': 'All devices', 'Knopf ': 'Button ', ' (invertiert)': ' (inverted)', 'ab': 'from', 'unter': 'below',
+  'POV-Hat': 'POV hat', 'Guide (Xbox-Taste)': 'Guide (Xbox button)',
+  'Keine Spiele in der Bibliothek': 'No games in the library', 'Noch keine Verknüpfung.': 'No links yet.',
+  'In welche Richtung soll der Knopf den Stick drücken?': 'Which direction should the button push the stick?',
+  '▲ Oben': '▲ Up', '▼ Unten': '▼ Down', '▶ Rechts': '▶ Right', '◀ Links': '◀ Left',
+  '⚠ WheelToPad-Profile konnten nicht gespeichert werden (Datei gesperrt?).': '⚠ WheelToPad profiles could not be saved (file locked?).',
+  '🎮 WheelToPad: Profil nicht aktiviert – das zugeordnete Gerät ist nicht angeschlossen bzw. das Profil an kein Gerät gebunden.': '🎮 WheelToPad: profile not activated – the assigned device is not connected or the profile is not bound to a device.',
+  '⚠ WheelToPad: Das virtuelle Gamepad konnte nicht angelegt werden (ViGEmBus-Treiber nicht erreichbar). Ein Neustart des PCs hilft oft.': '⚠ WheelToPad: the virtual gamepad could not be created (ViGEmBus driver not reachable). Restarting the PC often helps.',
+  '⚠ Dieses Profil ist an kein Gerät gebunden – automatisch aktiviert wird es so nicht. Oben das Gerät wählen oder die Eingaben neu zuweisen.': '⚠ This profile is not bound to a device, so it will not be activated automatically. Select the device above or reassign the inputs.',
   // Komponenten-Updater
   'Update installiert': 'Update installed',
   'Neustart nach dem Stream – ein Stream läuft gerade.': 'Restart after the stream – a stream is currently running.',
@@ -2332,20 +2339,32 @@ function applyI18n() {
       const { resolve, mode } = _lumoraModalResolve
       document.getElementById('lumoraModalOverlay').style.display = 'none'
       _lumoraModalResolve = null
-      resolve(mode === 'prompt' ? document.getElementById('lumoraModalInput').value : true)
+      resolve(mode === 'prompt' ? document.getElementById('lumoraModalInput').value : mode === 'choice' ? 'a' : true)
     }
     function _lumoraModalCancel() {
       if (!_lumoraModalResolve) return
       const { resolve, mode } = _lumoraModalResolve
       document.getElementById('lumoraModalOverlay').style.display = 'none'
       _lumoraModalResolve = null
-      resolve(mode === 'prompt' ? null : false)
+      resolve(mode === 'prompt' || mode === 'choice' ? null : false)
+    }
+    // Zweiter Knopf: im Auswahl-Modus ist er eine echte Antwort ('b'), Esc/B bleiben Abbruch (null).
+    function _lumoraModalCancelBtn() {
+      if (_lumoraModalResolve && _lumoraModalResolve.mode === 'choice') {
+        const { resolve } = _lumoraModalResolve
+        document.getElementById('lumoraModalOverlay').style.display = 'none'
+        _lumoraModalResolve = null
+        resolve('b'); return
+      }
+      _lumoraModalCancel()
     }
     window.lumoraAlert = (msg) => _lumoraModalShow(msg, { mode: 'alert' })
     // opts durchreichen (okText/cancelText): eine Rueckfrage, deren Knopf die Tat
     // benennt ("Zuruecksetzen"), ist klarer als ein generisches OK.
     window.lumoraConfirm = (msg, opts) => _lumoraModalShow(msg, Object.assign({ mode: 'confirm' }, opts))
     window.lumoraPrompt = (msg, defaultValue) => _lumoraModalShow(msg, { mode: 'prompt', defaultValue })
+    // Zwei gleichwertige Antworten: 'a' (rechter Knopf), 'b' (linker Knopf), null = Esc/B.
+    window.lumoraChoice = (msg, textA, textB) => _lumoraModalShow(msg, { mode: 'choice', okText: textA, cancelText: textB })
 
     // Spiele & Einstellungen aus Dateien laden (kein localStorage → kein langsames
     // leveldb-Recovery beim Start, zuverlässige Persistenz).
@@ -2876,6 +2895,7 @@ function applyI18n() {
       hideContextMenu()
       if (document.getElementById('detailNameInput').style.display !== 'none') { cancelRename(); return }
       if (document.getElementById('lumoraModalOverlay').style.display === 'flex') { _lumoraModalCancel(); return }
+      if (typeof ibCancelCapture === 'function' && ibCancelCapture()) return   // WheelToPad: laufendes Zuweisen abbrechen, Einstellungen bleiben offen
       // 'Programm waehlen' (PlainOSD-Profile) liegt ueber den Einstellungen: nur den Dialog schliessen, nicht die Einstellungen
       if (document.getElementById('osdProfPickOverlay').style.display === 'flex') { osdProfPickClose(); return }
       // StreamToFriend-Dialoge liegen ueber dem Stream-Reiter: nur den Dialog schliessen (die
@@ -3332,32 +3352,57 @@ let ibProfiles = null, ibCurrent = null, ibCaptureTarget = null, ibDevices = []
 let ibTweakOpen = {}   // je Achsen-Ziel: Feineinstellungen (⚙) auf-/zugeklappt
 function ibToggleTweaks(target) { ibTweakOpen[target] = !ibTweakOpen[target]; ibRenderMap() }
 const IB_AXES = [['LX','Linker Stick X'],['LY','Linker Stick Y'],['RX','Rechter Stick X'],['RY','Rechter Stick Y'],['LT','Linker Trigger'],['RT','Rechter Trigger']]
-const IB_BTNS = [['A','A'],['B','B'],['X','X'],['Y','Y'],['LB','LB (Schulter links)'],['RB','RB (Schulter rechts)'],['BACK','Back / View'],['START','Start / Menü'],['LS','Linker Stick (Klick)'],['RS','Rechter Stick (Klick)'],['DPAD_UP','Steuerkreuz ▲'],['DPAD_DOWN','Steuerkreuz ▼'],['DPAD_LEFT','Steuerkreuz ◀'],['DPAD_RIGHT','Steuerkreuz ▶']]
+const IB_BTNS = [['A','A'],['B','B'],['X','X'],['Y','Y'],['LB','LB (Schulter links)'],['RB','RB (Schulter rechts)'],['BACK','Back / View'],['START','Start / Menü'],['LS','Linker Stick (Klick)'],['RS','Rechter Stick (Klick)'],['DPAD_UP','Steuerkreuz ▲'],['DPAD_DOWN','Steuerkreuz ▼'],['DPAD_LEFT','Steuerkreuz ◀'],['DPAD_RIGHT','Steuerkreuz ▶'],['GUIDE','Guide (Xbox-Taste)']]   // GUIDE: belegt u. a. die PlayStation-Vorbelegung - muss sicht- und entfernbar sein
 const IB_AXIS_NAMES = { 0x30:'X', 0x31:'Y', 0x32:'Z', 0x33:'Rx', 0x34:'Ry', 0x35:'Rz', 0x36:'Schieberegler', 0x37:'Drehregler', 0x39:'POV-Hat' }
 function ibAxisName(up, u) { return IB_AXIS_NAMES[u] ? window.tr(IB_AXIS_NAMES[u]) : (window.tr('Achse 0x') + u.toString(16).toUpperCase()) }
 function ibProf() { return (ibProfiles && ibCurrent && ibProfiles.profiles[ibCurrent]) || null }
-function ibSave() {
+let ibSaveWarned = false
+async function ibSave() {
   if (!ibProfiles) return
-  ipcRenderer.invoke('input-bridge-save-profiles', ibProfiles)
-  const p = ibProf(); if (p) ipcRenderer.invoke('input-bridge-set-profile', p)   // Regler wirken sofort
+  // Die Shell wendet das Profil nur dann aufs laufende Pad an, wenn es das AKTIVE ist
+  // (oder gar keins laeuft) - sonst tauschte jedes Bearbeiten eines anderen Profils das
+  // Profil des gerade laufenden Spiels aus.
+  const p = ibProf(); if (p) ipcRenderer.invoke('input-bridge-set-profile', p, ibCurrent)   // Regler wirken sofort
+  const ok = await ipcRenderer.invoke('input-bridge-save-profiles', ibProfiles)
+  if (ok === false && !ibSaveWarned) { ibSaveWarned = true; streamToast(window.tr('⚠ WheelToPad-Profile konnten nicht gespeichert werden (Datei gesperrt?).')) }
+  if (ok) ibSaveWarned = false
+}
+// Profildatei tolerant lesen: fehlende/kaputte Felder auffuellen, statt den Reiter mit
+// einem TypeError leer stehen zu lassen (Handbearbeitung, alte Versionen).
+function ibNormalize(pr) {
+  if (!pr || typeof pr !== 'object' || Array.isArray(pr)) pr = {}
+  const out = { ...pr }
+  out.profiles = (pr.profiles && typeof pr.profiles === 'object' && !Array.isArray(pr.profiles)) ? pr.profiles : {}
+  out.gameLinks = (pr.gameLinks && typeof pr.gameLinks === 'object' && !Array.isArray(pr.gameLinks)) ? pr.gameLinks : {}
+  for (const id of Object.keys(out.profiles)) {
+    const p = out.profiles[id]
+    if (!p || typeof p !== 'object') { delete out.profiles[id]; continue }
+    for (const k of ['axes', 'buttons', 'axisToButton', 'buttonToAxis']) if (!Array.isArray(p[k])) p[k] = []
+    if (p.device && (typeof p.device !== 'object' || !p.device.vid)) p.device = null
+  }
+  return out
 }
 async function ibOpen() {   // beim Oeffnen des Tabs: alles frisch laden
-  ibProfiles = await ipcRenderer.invoke('input-bridge-get-profiles') || { profiles: {}, gameLinks: {}, defaultProfile: null }
-  if (!ibProfiles.profiles) ibProfiles.profiles = {}
-  if (!ibProfiles.gameLinks) ibProfiles.gameLinks = {}
+  ibProfiles = ibNormalize(await ipcRenderer.invoke('input-bridge-get-profiles'))
   const ids = Object.keys(ibProfiles.profiles)
+  // Laeuft das Pad gerade, das AKTIVE Profil zeigen - Bearbeiten wirkt dann sichtbar live.
+  const st = await ipcRenderer.invoke('input-bridge-status') || {}
+  if (st.active && st.activeId && ibProfiles.profiles[st.activeId]) ibCurrent = st.activeId
   if (!ibCurrent || !ibProfiles.profiles[ibCurrent]) ibCurrent = ids[0] || null
   ibRenderProfiles(); ibRenderMap(); ibRenderLinks(); ibRefreshDevices(); ibRefreshStatus()
 }
 function ibRenderProfiles() {
   const sel = document.getElementById('ibProfileSel')
   const ids = Object.keys(ibProfiles.profiles)
-  sel.innerHTML = ids.length ? ids.map(id => `<option value="${id}" ${id === ibCurrent ? 'selected' : ''}>${(ibProfiles.profiles[id].name || id)}</option>`).join('')
+  sel.innerHTML = ids.length ? ids.map(id => `<option value="${esc(id)}" ${id === ibCurrent ? 'selected' : ''}>${esc(ibProfiles.profiles[id].name || id)}</option>`).join('')
     : `<option value="">${window.tr ? window.tr('Noch kein Profil – mit „+ Neu" anlegen') : 'Noch kein Profil'}</option>`
 }
-function ibSelectProfile(id) { if (ibProfiles.profiles[id]) { ibCurrent = id; ibRenderMap(); ibRenderDeviceSel() } }
+function ibSelectProfile(id) { if (ibProfiles.profiles[id]) { ibCancelCapture(); ibCurrent = id; ibRenderMap(); ibRenderDeviceSel() } }
 async function ibNewProfile() {
-  const name = (await lumoraPrompt(window.tr('Profilname:'), window.tr('Profil ') + (Object.keys(ibProfiles.profiles).length + 1))) || (window.tr('Profil ') + (Object.keys(ibProfiles.profiles).length + 1))
+  const vorschlag = window.tr('Profil ') + (Object.keys(ibProfiles.profiles).length + 1)
+  const eingabe = await lumoraPrompt(window.tr('Profilname:'), vorschlag)
+  if (eingabe === null) return   // Abbrechen legt KEIN Profil an
+  const name = eingabe.trim() || vorschlag
   const id = 'p' + Date.now()
   ibProfiles.profiles[id] = { name, device: null, axes: [], buttons: [], axisToButton: [], buttonToAxis: [] }
   ibCurrent = id; ibSave(); ibRenderProfiles(); ibRenderMap(); ibRenderDeviceSel()
@@ -3374,6 +3419,11 @@ async function ibDeleteProfile() {
     ? `Delete profile “${name}”? All button/axis mappings and game links for it will be lost.`
     : `Profil „${name}" wirklich löschen? Alle Tasten-/Achsenzuordnungen und Spiel-Verknüpfungen dafür gehen verloren.`
   if (!await lumoraConfirm(msg)) return
+  // Laeuft das Pad gerade mit GENAU diesem Profil, geht es mit aus - sonst liefe ein
+  // geloeschtes Profil unsichtbar weiter.
+  const st = await ipcRenderer.invoke('input-bridge-status') || {}
+  if (st.active && st.activeId === ibCurrent) { await ipcRenderer.invoke('input-bridge-stop'); ibShowActive(false) }
+  ibCancelCapture()
   delete ibProfiles.profiles[ibCurrent]
   for (const g of Object.keys(ibProfiles.gameLinks)) if (ibProfiles.gameLinks[g] === ibCurrent) delete ibProfiles.gameLinks[g]
   ibCurrent = Object.keys(ibProfiles.profiles)[0] || null
@@ -3387,15 +3437,18 @@ function ibRenderDeviceSel() {
   const sel = document.getElementById('ibDeviceSel'); if (!sel) return
   const p = ibProf()
   const cur = p && p.device ? (p.device.vid + ':' + p.device.pid) : ''
-  let opts = `<option value="">Alle Geräte</option>`
+  // Geraetenamen kommen ungefiltert vom HID-Geraet (HidD_GetProductString) bzw. aus der
+  // Profildatei -> immer maskieren, sonst fuehrt ein praepariertes Geraet Code in der UI aus.
+  let opts = `<option value="">${window.tr('Alle Geräte')}</option>`
   const seen = new Set()
   for (const d of ibDevices) {
     const key = d.vid + ':' + d.pid
     if (seen.has(key)) continue; seen.add(key)
-    opts += `<option value="${key}" ${key === cur ? 'selected' : ''}>${d.name} (${key})</option>`
+    opts += `<option value="${esc(key)}" ${key === cur ? 'selected' : ''}>${esc(d.name)} (${esc(key)})</option>`
   }
-  if (cur && !seen.has(cur)) opts += `<option value="${cur}" selected>${(p.device.name || window.tr('Getrenntes Gerät'))} (${cur})${window.tr(' – nicht verbunden')}</option>`
+  if (cur && !seen.has(cur)) opts += `<option value="${esc(cur)}" selected>${esc(p.device.name || window.tr('Getrenntes Gerät'))} (${esc(cur)})${window.tr(' – nicht verbunden')}</option>`
   sel.innerHTML = opts
+  ibRenderAutoHint()
 }
 function ibSetDevice(val) {
   const p = ibProf(); if (!p) return
@@ -3439,15 +3492,23 @@ function ibMaybeAutoMap(p, vid) {
 }
 // Zuordnungs-Tabelle: pro Xbox-Ziel die aktuelle Quelle + Regler (nur Achsen-Ziele).
 function ibSourceLabel(p, target) {
+  const teile = []
   const ax = p.axes.find(a => a.target === target)
-  if (ax) return `${ibAxisName(ax.usagePage, ax.usage)}${ax.invert ? ' (invertiert)' : ''}`
-  const ba = p.buttonToAxis.find(b => b.target === target)
-  if (ba) return `Knopf ${ba.usage} (= ${Math.round(ba.value * 100)} %)`
+  if (ax) teile.push(`${ibAxisName(ax.usagePage, ax.usage)}${ax.invert ? window.tr(' (invertiert)') : ''}`)
+  // Knopf -> Achse: mehrere Quellen je Ziel (z. B. ◀ und ▶ auf "Linker Stick X")
+  for (const ba of p.buttonToAxis.filter(b => b.target === target))
+    teile.push(`${window.tr('Knopf ')}${ba.usage} (${ibDirLabel(target, ba.value)})`)
   const bt = p.buttons.find(b => b.target === target)
-  if (bt) return `Knopf ${bt.usage}`
+  if (bt) teile.push(`${window.tr('Knopf ')}${bt.usage}`)
   const ab = p.axisToButton.find(a => a.target === target)
-  if (ab) return `${ibAxisName(ab.usagePage, ab.usage)} ab ${Math.round(ab.threshold * 100)} %`
-  return '–'
+  if (ab) teile.push(`${ibAxisName(ab.usagePage, ab.usage)} ${window.tr(ab.below ? 'unter' : 'ab')} ${Math.round(ab.threshold * 100)} %`)
+  return teile.length ? teile.join(', ') : '–'
+}
+// Richtung eines Knopf->Achse-Werts: Sticks ◀/▶ bzw. ▲/▼ (positiv = rechts/oben), Trigger in %.
+function ibDirLabel(target, value) {
+  if (target === 'LT' || target === 'RT') return `= ${Math.round(Math.abs(value) * 100)} %`
+  const y = target === 'LY' || target === 'RY'
+  return value < 0 ? (y ? '▼' : '◀') : (y ? '▲' : '▶')
 }
 function ibClear(target) {
   const p = ibProf(); if (!p) return
@@ -3461,17 +3522,40 @@ function ibTweak(target, field, val) {
   const p = ibProf(); if (!p) return
   const ax = p.axes.find(a => a.target === target); if (!ax) return
   if (field === 'invert') ax.invert = !!val
-  else if (field === 'min' || field === 'max') {   // Bereich: 0..1; leer = ganze Achse (Feld entfernen)
-    if (val === '' || val === null) { delete ax.min; delete ax.max }
-    else { ax[field] = Math.max(0, Math.min(1, parseFloat(val))); if (typeof ax.min !== 'number') ax.min = 0; if (typeof ax.max !== 'number') ax.max = 1 }
+  else if (field === 'min' || field === 'max') {   // Bereich: 0..1; leer = ganze Achse
+    // Ein geleertes Feld faellt auf seinen Standard zurueck (von = 0, bis = 1) - vorher
+    // loeschte das Leeren von NUR "bis" auch den gesetzten "von"-Wert.
+    const n = parseFloat(val)
+    if (val === '' || val === null || isNaN(n)) ax[field] = field === 'min' ? 0 : 1
+    else ax[field] = Math.max(0, Math.min(1, n))
+    if (typeof ax.min !== 'number') ax.min = 0
+    if (typeof ax.max !== 'number') ax.max = 1
+    if (ax.min === 0 && ax.max === 1) { delete ax.min; delete ax.max }   // ganze Achse = kein Bereich
   }
   else ax[field] = Math.max(0, Math.min(field === 'curve' ? 4 : 0.9, parseFloat(val) || 0)) || (field === 'curve' ? 1 : 0)
   ibSave()
 }
+// Zuweisen-Modus: endet mit einem Treffer, mit erneutem Klick auf dasselbe Ziel, mit
+// Esc/B, beim Verlassen des Reiters, beim Profilwechsel und spaetestens nach 20 s.
+// Vorher lief er unbegrenzt weiter - ein spaeterer Tastendruck IM SPIEL ueberschrieb dann
+// die Belegung und schaltete das laufende Pad auf das UI-Profil um.
+let ibCaptureTimer = null
 function ibAssign(target) {
+  if (!ibProf()) return
+  if (ibCaptureTarget === target) { ibCancelCapture(); return }
   ibCaptureTarget = target
+  clearTimeout(ibCaptureTimer)
+  ibCaptureTimer = setTimeout(ibCancelCapture, 20000)
   ipcRenderer.invoke('input-bridge-capture', true)
   ibRenderMap()
+}
+function ibCancelCapture() {
+  clearTimeout(ibCaptureTimer); ibCaptureTimer = null
+  if (ibCaptureTarget == null) return false
+  ibCaptureTarget = null
+  ipcRenderer.invoke('input-bridge-capture', false)
+  ibRenderMap()
+  return true
 }
 function ibRenderMap() {
   const el = document.getElementById('ibMapTable'); if (!el) return
@@ -3517,6 +3601,7 @@ function ibRenderMap() {
   }
   el.innerHTML = IB_AXES.map(([k, l]) => row(k, window.tr(l), true)).join('') + IB_BTNS.map(([k, l]) => row(k, window.tr(l), false)).join('')
   ibRenderController()
+  ibRenderAutoHint()
 }
 // Interaktiver Controller: belegte Bauteile gruen, das gerade zugewiesene pulsiert,
 // Tooltip zeigt Ziel + aktuelle Quelle. Klick auf ein Bauteil startet die Zuweisung.
@@ -3555,14 +3640,32 @@ function ibHatToggle(on) {
 // Achsen/Knoepfe nur nach usagePage/usage abgeglichen; bei ZWEI gleichzeitig genutzten
 // Geraeten (z.B. Lenkrad + separates Pedal-Set - beide melden unabhaengig voneinander
 // generische Achsen wie X/Y/Z) konnte ein Geraet die Werte des anderen ueberschreiben.
-ipcRenderer.on('input-bridge-captured', (e, hit) => {
+ipcRenderer.on('input-bridge-captured', async (e, hit) => {
   const p = ibProf(), target = ibCaptureTarget
   ibCaptureTarget = null
+  clearTimeout(ibCaptureTimer); ibCaptureTimer = null
   if (!p || !target || !hit) { ibRenderMap(); return }
-  ibClear(target)   // alte Zuordnung dieses Ziels ersetzen (ibClear speichert schon)
   const isAxisTarget = IB_AXES.some(([k]) => k === target)
   const isTrigger = target === 'LT' || target === 'RT'
   const dev = { vid: hit.vid || '', pid: hit.pid || '' }
+  const ohneZiel = (arr) => arr.filter(m => m.target !== target)
+  // Knopf -> Stick-Achse: Richtung erfragen und NUR die Knopf-Quelle derselben Richtung
+  // ersetzen - so lassen sich ◀ und ▶ (bzw. ▲ und ▼) auf zwei Knoepfe legen, eine
+  // zugewiesene echte Achse bleibt daneben bestehen. Vorher ging nur EINE Richtung, und auf
+  // den Y-Achsen war es wegen der HID-Umkehr ausgerechnet "unten".
+  if (hit.type !== 'axis' && isAxisTarget && !isTrigger) {
+    const y = target === 'LY' || target === 'RY'
+    const wahl = await lumoraChoice(window.tr('In welche Richtung soll der Knopf den Stick drücken?'),
+      y ? window.tr('▲ Oben') : window.tr('▶ Rechts'), y ? window.tr('▼ Unten') : window.tr('◀ Links'))
+    if (wahl === null) { ibRenderMap(); return }   // Esc/B: nichts aendern
+    const value = wahl === 'a' ? 1 : -1
+    p.buttonToAxis = p.buttonToAxis.filter(m => !(m.target === target && Math.sign(m.value) === value))
+    p.buttonToAxis.push({ usage: hit.usage, target, value, ...dev })
+    ibSave(); ibRenderMap(); return
+  }
+  // sonst: alte Zuordnung dieses Ziels komplett ersetzen
+  p.axes = ohneZiel(p.axes); p.buttons = ohneZiel(p.buttons)
+  p.axisToButton = ohneZiel(p.axisToButton); p.buttonToAxis = ohneZiel(p.buttonToAxis)
   if (hit.type === 'axis' && isAxisTarget && isTrigger && typeof hit.base === 'number') {
     // Auto-Kalibrierung: Ruhelage (hit.base) soll 0 ergeben. Invert so, dass Druecken
     // zu hohen Werten fuehrt; Deadzone knapp ueber der (ggf. invertierten) Ruhelage.
@@ -3572,8 +3675,18 @@ ipcRenderer.on('input-bridge-captured', (e, hit) => {
     p.axes.push({ usagePage: hit.usagePage, usage: hit.usage, target, deadzone: +dz.toFixed(2), curve: 1, invert, ...dev })
   }
   else if (hit.type === 'axis' && isAxisTarget) p.axes.push({ usagePage: hit.usagePage, usage: hit.usage, target, deadzone: isTrigger ? 0.05 : 0.1, curve: 1, invert: false, ...dev })
-  else if (hit.type === 'axis') p.axisToButton.push({ usagePage: hit.usagePage, usage: hit.usage, threshold: 0.7, target, ...dev })
-  else if (isAxisTarget) p.buttonToAxis.push({ usage: hit.usage, target, value: 1, ...dev })
+  else if (hit.type === 'axis') {
+    // Achse -> Knopf: Richtung und Ruhelage aus der Zuweis-Bewegung. Schwelle = halber Weg
+    // von der Ruhelage zum Anschlag in Bewegungsrichtung (Stick links: Ruhe 0.5 -> "unter
+    // 25 %"; invertiertes Pedal, Ruhe 1.0 -> "unter 50 %"). Vorher fest "ab 70 %": Stick nach
+    // links loeste nie aus, ein invertiertes Pedal hielt den Knopf dauerhaft gedrueckt.
+    const base = typeof hit.base === 'number' ? hit.base : 0
+    const val = typeof hit.val === 'number' ? hit.val : 1
+    const below = val < base
+    const threshold = +(below ? base / 2 : base + (1 - base) / 2).toFixed(3)
+    p.axisToButton.push({ usagePage: hit.usagePage, usage: hit.usage, threshold, below, target, ...dev })
+  }
+  else if (isAxisTarget) p.buttonToAxis.push({ usage: hit.usage, target, value: 1, ...dev })   // Trigger
   else p.buttons.push({ usage: hit.usage, target, ...dev })
   ibSave(); ibRenderMap()
 })
@@ -3614,7 +3727,23 @@ function ibAnimatePad(o) {
   })
 }
 // Aktiv/inaktiv (manuell, auto beim Spielstart, Spielende, Fehler).
-ipcRenderer.on('input-bridge-active', (e, st) => ibShowActive(st && st.active))
+// reason wird jetzt ausgewertet: vorher sah der Nutzer bei Fehlschlaegen nur "aus".
+ipcRenderer.on('input-bridge-active', (e, st) => {
+  ibShowActive(st && st.active)
+  const r = st && st.reason
+  if (r === 'quellgeraet-fehlt') streamToast(window.tr('🎮 WheelToPad: Profil nicht aktiviert – das zugeordnete Gerät ist nicht angeschlossen bzw. das Profil an kein Gerät gebunden.'))
+  else if (r === 'vigem-fehler') streamToast(window.tr('⚠ WheelToPad: Das virtuelle Gamepad konnte nicht angelegt werden (ViGEmBus-Treiber nicht erreichbar). Ein Neustart des PCs hilft oft.'))
+})
+// Auto-Aktivierung braucht ein Quellgeraet: entweder oben gewaehlt oder in den
+// Zuordnungen hinterlegt (beim Zuweisen automatisch). Fehlt beides, sagt es der Reiter
+// jetzt, statt "Mit Spielen verknuepfen" still wirkungslos zu lassen.
+function ibRenderAutoHint() {
+  const el = document.getElementById('ibAutoHint'); if (!el) return
+  const p = ibProf()
+  const tagged = p && ['axes', 'buttons', 'axisToButton', 'buttonToAxis'].some(k => (p[k] || []).some(m => m && m.vid))
+  const show = !!p && !(p.device && p.device.vid) && !tagged
+  el.style.display = show ? 'block' : 'none'
+}
 function ibShowActive(on) {
   const lbl = document.getElementById('ibStatusLabel'), btn = document.getElementById('ibToggleBtn')
   if (!lbl || !btn) return
@@ -3633,24 +3762,31 @@ async function ibToggle() {
   if (btn.dataset.on) { await ipcRenderer.invoke('input-bridge-stop'); ibShowActive(false); return }
   const p = ibProf()
   if (!p) { await lumoraAlert(window.tr('Erst ein Profil anlegen und Eingaben zuweisen.')); return }
-  const r = await ipcRenderer.invoke('input-bridge-start', p) || {}
+  const r = await ipcRenderer.invoke('input-bridge-start', p, ibCurrent) || {}
   if (r.setup) return   // Treiber-Einrichtung laeuft (Status-Toasts); danach erneut aktivieren
   ibShowActive(!!r.ok)
   ibRefreshStatus()
+  // Kein Fehlerhinweis noetig: lubridge::start pusht bei Fehlschlag reason 'vigem-fehler'.
 }
 // Spiel-Verknuepfungen (Schluessel = Spielpfad aus games.json).
 function ibRenderLinks() {
   const sel = document.getElementById('ibLinkGameSel'), list = document.getElementById('ibLinkList')
   if (!sel || !list) return
-  sel.innerHTML = (games || []).map(g => `<option value="${encodeURIComponent(g.path)}">${g.name}</option>`).join('') || '<option value="">Keine Spiele in der Bibliothek</option>'
-  const rows = Object.entries(ibProfiles.gameLinks).map(([path, pid]) => {
+  // Spielnamen/-pfade maskieren; der Pfad wandert NICHT ins onclick (ein Apostroph wie in
+  // "Baldur's Gate" brach das Inline-JS, ein gezielter Pfad haette Code ausgefuehrt) -
+  // stattdessen ein Index in ibLinkPaths.
+  sel.innerHTML = (games || []).map(g => `<option value="${esc(encodeURIComponent(g.path))}">${esc(g.name)}</option>`).join('') || `<option value="">${window.tr('Keine Spiele in der Bibliothek')}</option>`
+  ibLinkPaths = Object.keys(ibProfiles.gameLinks)
+  const rows = ibLinkPaths.map((path, i) => {
+    const pid = ibProfiles.gameLinks[path]
     const g = (games || []).find(x => x.path === path)
     const prof = ibProfiles.profiles[pid]
-    return `<div class="setting-toggle-row"><span class="setting-toggle-label">${g ? g.name : path}</span>
-      <span style="opacity:.8">${prof ? (prof.name || pid) : '?'}</span>
-      <button class="btn-browse" onclick="ibUnlink('${encodeURIComponent(path)}')">✕</button></div>`
+    return `<div class="setting-toggle-row"><span class="setting-toggle-label">${esc(g ? g.name : path)}</span>
+      <span style="opacity:.8">${esc(prof ? (prof.name || pid) : '?')}</span>
+      <button class="btn-browse" onclick="ibUnlink(${i})">✕</button></div>`
   })
-  list.innerHTML = rows.join('') || '<p class="settings-hint">Noch keine Verknüpfung.</p>'
+  list.innerHTML = rows.join('') || `<p class="settings-hint">${window.tr('Noch keine Verknüpfung.')}</p>`
+  ibRenderAutoHint()
 }
 function ibLinkGame() {
   const sel = document.getElementById('ibLinkGameSel')
@@ -3658,7 +3794,8 @@ function ibLinkGame() {
   ibProfiles.gameLinks[decodeURIComponent(sel.value)] = ibCurrent
   ibSave(); ibRenderLinks()
 }
-function ibUnlink(encPath) { delete ibProfiles.gameLinks[decodeURIComponent(encPath)]; ibSave(); ibRenderLinks() }
+let ibLinkPaths = []
+function ibUnlink(i) { const path = ibLinkPaths[i]; if (path == null) return; delete ibProfiles.gameLinks[path]; ibSave(); ibRenderLinks() }
 // Einrichtungs-Status (Download/Signatur/UAC) - gleicher Sticky-Toast wie beim OSD.
 ipcRenderer.on('input-bridge-setup-status', (e, msg, done) => {
   const t = document.getElementById('gamepadToast')
@@ -4256,10 +4393,17 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.querySelectorAll('.settings-panel').forEach(p => p.hidden = p.dataset.panel !== tab)
       refreshStreamPreview()   // startet/stoppt die Vorschau je nach Tab (+ Fenster sichtbar + Stream aktiv)
       ipcRenderer.send('input-bridge-monitor', tab === 'eingabe')   // Live-Monitor nur bei offenem Eingabe-Tab
+      if (tab !== 'eingabe') ibCancelCapture()   // Zuweisen endet mit dem Reiter
       if (tab === 'eingabe') ibOpen()
       if (tab === 'analyse') anOpen()
     }
-    function showLibraryView() { stopStreamPreview(); applyLibView() }   // zurück zur Bibliothek (setzt settingsTab=null)
+    function showLibraryView() {   // zurück zur Bibliothek (setzt settingsTab=null)
+      stopStreamPreview()
+      // WheelToPad: Live-Monitor und Zuweisen gehoeren zum Eingabe-Reiter - beim Verlassen der
+      // Einstellungen liefen beide bisher weiter (10-Hz-Push, Zuweisung auf spaeteren Tastendruck).
+      if (settingsTab === 'eingabe') { ipcRenderer.send('input-bridge-monitor', false); ibCancelCapture() }
+      applyLibView()
+    }
     async function showSettings(tab) {
       if (tab && window.APP_MODULES && typeof tabAllowed === 'function' && !tabAllowed(tab)) tab = 'allgemein'   // Modul aus -> Reiter gibt es nicht
       settingsTab = tab || 'allgemein'
@@ -7310,6 +7454,10 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         if (v !== parseFloat(fromEl.value)) {
           fromEl.value = v
           fromEl.dispatchEvent(new Event('input', { bubbles: true }))
+          // Wie die Pfeiltasten im Browser: jeder Schritt ist auch ein 'change' - sonst
+          // wirkten Regler, die erst bei onchange speichern (WheelToPad Deadzone/Kurve), per
+          // Gamepad gar nicht.
+          fromEl.dispatchEvent(new Event('change', { bubbles: true }))
         }
         return
       }
@@ -7464,6 +7612,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       if (ctx) { hideContextMenu(); navSyncContext(); return }
       const o = navOpenOverlay()
       if (o) { o.hide(); navSyncContext(); return }
+      if (typeof ibCancelCapture === 'function' && ibCancelCapture()) return   // WheelToPad: Zuweisen abbrechen
       if (isEditingField()) { document.activeElement.blur(); return }
       // B ist reine Zurück-/Schließen-Taste – kein Umschalten der Ansicht mehr.
     }
