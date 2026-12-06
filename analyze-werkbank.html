@@ -239,6 +239,9 @@
     'StutterHunter Analyse-Werkbank': 'StutterHunter Analysis Workbench',
     'StutterHunter · Analyse-Werkbank': 'StutterHunter · Analysis Workbench',
     'Ruckler': 'Stutters',
+    'unvollständig': 'incomplete',
+    'Unvollständige Messung (abgebrochen): nur die Ruckler-Befunde sind erhalten, keine Frame-Kurve.': 'Incomplete measurement (aborted): only the stutter findings were kept, no frame curve.',
+    'Sehr langer Lauf: die Frame-Kurve endet nach 2 Mio. Bildern – Befunde und Ø FPS decken den ganzen Lauf ab.': 'Very long run: the frame curve ends after 2 million frames – findings and avg FPS cover the whole run.',
     // Urteil/Bericht-Texte aus analyze-report.js (fehlten: Urteil blieb im englischen Kopf deutsch)
     "Sauberer Lauf – keine Ruckler über der Schwelle. 👍": "Clean run – no stutters above the threshold. 👍",
     "Hauptverdächtiger: der Treiber ": "Main suspect: the driver ",
@@ -532,11 +535,17 @@
     setTimeout(() => timeline.zeichnen(), 80)
     const alt = document.querySelector('#zeitleiste .pille')
     if (alt) alt.remove()
-    if (!bericht.ftFull) {
+    // Hinweis-Pille: gerettete Blackbox (M2), gedeckelte Kurve (M10) oder alter v1-Bericht
+    const pilleTxt = bericht.incomplete
+      ? tr('Unvollständige Messung (abgebrochen): nur die Ruckler-Befunde sind erhalten, keine Frame-Kurve.')
+      : (bericht.ftFull && bericht.ftFull.truncated)
+        ? tr('Sehr langer Lauf: die Frame-Kurve endet nach 2 Mio. Bildern – Befunde und Ø FPS decken den ganzen Lauf ab.')
+        : (!bericht.ftFull ? tr('Älterer Bericht (v1): Kurve in Berichtsauflösung, keine Spuren.') : '')
+    if (pilleTxt) {
       const p = document.createElement('div')
       p.className = 'pille'
       p.style.cssText = 'position:absolute;top:10px;left:52px'
-      p.textContent = tr('Älterer Bericht (v1): Kurve in Berichtsauflösung, keine Spuren.')
+      p.textContent = pilleTxt
       document.getElementById('zeitleiste').appendChild(p)
     }
   }
@@ -554,6 +563,7 @@
         + '<span class="spiel">' + LumoraReport.esc(spiel) + '</span>'
         + '<span class="kw">' + (h.avgFps || 0).toFixed(0) + ' fps<br>' + (h.spikesPerMin || 0).toFixed(1) + ' ' + tr('R/min') + '</span>'
         + '<span class="zeit">' + LumoraReport.esc((h.wall || '').replace('T', ' ')) + ' · ' + fmtDauer(h.durS)
+        + (h.incomplete ? ' · ⚠ ' + tr('unvollständig') : '')
         + (h.note ? ' · ' + LumoraReport.esc(h.note) : '') + '</span>'
         + '<span class="vgl' + (vglFile === h.file ? ' an' : '') + '" data-vgl="' + LumoraReport.esc(h.file) + '">'
         + (vglFile === h.file ? tr('Vergleich aktiv') : tr('Vergleichen')) + '</span>'

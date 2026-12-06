@@ -5081,8 +5081,66 @@ static void analyzeFinish(const std::wstring& report, int err) {
     sendToUi("analyze-done", newest.empty() ? json(nullptr) : json(narrow(newest)));
     bcLogStream("analyze: Messung beendet" + (newest.empty() ? std::string(" ohne Bericht (Grund ") + std::to_string(err) + ")" : " -> " + narrow(newest)));
 }
+// Berichtsdateien: Verlauf, Laden, Notiz, Loeschen und das Retten der Blackbox laufen im
+// Hintergrund (Slow-Channel) und teilen sich diese Sperre (Meta-Cache, Lesen/Schreiben).
+static std::mutex g_anFileMx;
+// Blackbox retten (Pruefbericht M2): Endete eine Messung ohne Bericht (Broker-Absturz,
+// Herunterfahren, Bericht nicht schreibbar), liegt current\\findings.jsonl noch da. Vorher
+// loeschte der naechste Start sie ungelesen. Jetzt wird daraus ein als unvollstaendig
+// markierter Bericht: Befunde + Urteil, ohne Frame-Kurve. Nie waehrend ein Broker arbeitet.
+static void analyzeRescueFindings() {
+    std::lock_guard<std::mutex> lk(g_anFileMx);
+    if (g_anMeasuring) return;
+    uint32_t m[64] = {};
+    if (anShmRead(m) && (m[2] == 1 || m[2] == 3) && (uint32_t)(GetTickCount() - m[1]) < 5000) return;
+    const std::wstring cur = analyzeDirW() + L"\\current", jf = cur + L"\\findings.jsonl";
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(jf.c_str(), GetFileExInfoStandard, &fa)) return;
+    const std::string raw = readFile(jf);
+    json fs = json::array();
+    size_t a = 0;
+    while (a < raw.size() && fs.size() < 5000) {
+        size_t e = raw.find('\n', a); if (e == std::string::npos) e = raw.size();
+        json f = json::parse(raw.substr(a, e - a), nullptr, false);   // letzte Zeile evtl. abgeschnitten -> verworfen
+        if (f.is_object() && f.contains("suspects") && f["suspects"].is_array() && f.value("t", -1.0) >= 0) fs.push_back(std::move(f));
+        a = e + 1;
+    }
+    if (fs.empty()) { DeleteFileW(jf.c_str()); return; }
+    FILETIME lft{}; SYSTEMTIME st{};
+    FileTimeToLocalFileTime(&fa.ftLastWriteTime, &lft); FileTimeToSystemTime(&lft, &st);
+    char ts[32], wall[32];
+    sprintf_s(ts, "%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    sprintf_s(wall, "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    double durS = 0;
+    std::vector<std::pair<std::pair<std::string, std::string>, int>> agg;   // je Befund nur der Hauptverdaechtige (wie der Broker)
+    for (auto& f : fs) {
+        durS = (std::max)(durS, f.value("t", 0.0));
+        if (f["suspects"].empty() || !f["suspects"][0].is_object()) continue;
+        auto key = std::make_pair(f["suspects"][0].value("kind", ""), f["suspects"][0].value("name", ""));
+        bool da = false; for (auto& x : agg) if (x.first == key) { x.second++; da = true; break; }
+        if (!da) agg.push_back({ key, 1 });
+    }
+    std::stable_sort(agg.begin(), agg.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+    json ctx = json::parse(readFile(cur + L"\\context.json"), nullptr, false);
+    if (!ctx.is_object()) ctx = json::object();
+    std::string game = ctx.value("game", "");
+    { size_t sl = game.find_last_of("\\/"); if (sl != std::string::npos) game = game.substr(sl + 1); }
+    json ag = json::array();
+    for (size_t i = 0; i < agg.size() && i < 8; ++i) ag.push_back({ {"kind", agg[i].first.first}, {"name", agg[i].first.second}, {"hits", agg[i].second} });
+    json rep = { {"version", 2}, {"incomplete", true}, {"wall", wall}, {"durS", std::round(durS)}, {"pid", 0}, {"frames", 0},
+                 {"avgFps", 0}, {"p1LowFps", 0}, {"medianFtMs", 0}, {"p99FtMs", 0},
+                 {"spikes", (int)fs.size()}, {"spikesPerMin", durS > 0 ? fs.size() * 60.0 / durS : 0.0},
+                 {"verdictKey", agg.empty() ? "clean" : agg[0].first.first}, {"verdictHits", agg.empty() ? 0 : agg[0].second},
+                 {"verdictName", agg.empty() ? "" : agg[0].first.second}, {"game", game}, {"gpu", ""}, {"gpuDriver", ""},
+                 {"context", ctx}, {"note", ""}, {"ftSeries", json::array()}, {"findings", fs}, {"aggregate", ag} };
+    const std::wstring out = analyzeDirW() + L"\\report-" + widen(ts) + L".json";
+    if (GetFileAttributesW(out.c_str()) == INVALID_FILE_ATTRIBUTES && !writeFile(out, rep.dump(-1, ' ', false, json::error_handler_t::replace))) return;   // nicht schreibbar: Blackbox liegen lassen
+    DeleteFileW(jf.c_str());
+    bcLogStream("analyze: Blackbox einer abgebrochenen Messung gerettet (" + std::to_string(fs.size()) + " Befunde)");
+}
 static void analyzeStartMeasurement() {
     if (g_anMeasuring) return;
+    analyzeRescueFindings();   // VOR dem neuen Kontext: context.json gehoert noch zur abgebrochenen Messung
     analyzeWriteContext();
     g_anTailOff = 0; g_anLastFindingPushed = 0;
     DeleteFileW((analyzeDirW() + L"\\current\\findings.jsonl").c_str());
@@ -7372,6 +7430,8 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "osd-preview" && args.size() >= 1 && args[0].is_boolean()) { osdPreviewMode(args[0].get<bool>()); return true; }
     if (channel == "osd-preview-data" && args.size() >= 1 && args[0].is_boolean()) { osdPreviewData(args[0].get<bool>()); return true; }   // PlainOSD-Reiter offen/zu
     if (channel == "analyze-list") {   // Verlauf: alle Berichte mit Kopf-Metadaten (neueste zuerst)
+        analyzeRescueFindings();   // liegengebliebene Blackbox zuerst als Bericht sichern (M2)
+        std::lock_guard<std::mutex> lkF(g_anFileMx);   // Slow-Channel: Meta-Cache nie parallel
         // Meta-Cache je Datei (Groesse+Schreibzeit als Schluessel): v2-Reports sind
         // 1-2 MB gross - ohne Cache parste jede Verlaufs-Anzeige alle Dateien komplett
         // (bei 20 Laeufen spuerbar, bei 100 sekundenlang). Der erste Aufruf nach dem
@@ -7401,7 +7461,7 @@ static json handleChannel(const std::string& channel, const json& args) {
                            {"avgFps", j.value("avgFps", 0.0)}, {"p1LowFps", j.value("p1LowFps", 0.0)},
                            {"spikesPerMin", j.value("spikesPerMin", 0.0)},
                            {"verdictKey", j.value("verdictKey", "")}, {"verdictName", j.value("verdictName", "")},
-                           {"note", j.value("note", "")},
+                           {"note", j.value("note", "")}, {"incomplete", j.value("incomplete", false)},
                            // Teil-Angaben mitgeben, damit der Verlauf "geteilt" zeigen
                            // und den Link/die Ruecknahme anbieten kann.
                            {"share", j.contains("share") ? j["share"] : json(nullptr)} };
@@ -7421,11 +7481,13 @@ static json handleChannel(const std::string& channel, const json& args) {
     };
     if (channel == "analyze-get") {
         std::wstring fn = anSafeName(args); if (fn.empty()) return nullptr;
+        std::lock_guard<std::mutex> lkF(g_anFileMx);
         json j = json::parse(readFile(analyzeDirW() + L"\\" + fn), nullptr, false);
         return j.is_object() ? j : json(nullptr);
     }
     if (channel == "analyze-delete") {
         std::wstring fn = anSafeName(args); if (fn.empty()) return false;
+        std::lock_guard<std::mutex> lkF(g_anFileMx);
         return DeleteFileW((analyzeDirW() + L"\\" + fn).c_str()) != 0;
     }
     // Analyse-Werkbank oeffnen (leeres Argument = ohne vorgewaehlten Lauf). Der
@@ -7444,6 +7506,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     }
     if (channel == "analyze-note" && args.size() >= 2 && args[1].is_string()) {
         std::wstring fn = anSafeName(args); if (fn.empty()) return false;
+        std::lock_guard<std::mutex> lkF(g_anFileMx);
         json j = json::parse(readFile(analyzeDirW() + L"\\" + fn), nullptr, false);
         if (!j.is_object()) return false;
         j["note"] = args[1];
@@ -7693,6 +7756,9 @@ static bool isSlowChannel(const std::string& c) {
            c == "group-start" || c == "group-join" || c == "group-leave" || c == "group-status" ||
            c == "test-connectivity" ||   // STUN+UPnP-Proben ~10s   // Vermittlungs-Netz
            c == "analyze-share" || c == "analyze-unshare" ||   // HTTP zum Berichts-Endpunkt
+           // Berichte sind je 1-2 MB (Mehrstunden-Laeufe mehr): Liste/Laden/Notiz parsen sie -
+           // im UI-Thread hing die Oberflaeche sekundenlang (Pruefbericht M10)
+           c == "analyze-list" || c == "analyze-get" || c == "analyze-note" || c == "analyze-delete" ||
            c == "input-bridge-start" || c == "input-bridge-list-devices" ||   // ViGEm-Connect / HID-Handles
            // PlainOSD-Profile: Fensterliste (enumSources wie list-sources) bzw. Verknuepfungen aufloesen
            // (ShellLink je Bibliothekseintrag) - blockierte sonst den UI-Thread.
@@ -9013,6 +9079,49 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         } else pruef("C (ohne Rechte) Fehlercode Messquelle", m[9] == 100 && m[2] == 2, "mem9=" + std::to_string(m[9]) + " state=" + std::to_string(m[2]));
         m[17] = 0; m[2] = 0; m[15] = 0; m[63] = 0;
         UnmapViewOfFile(m);
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res + (fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "alle ok\n"));
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-analyze-rettung") == 0) {
+        // Blackbox-Rettung (Pruefbericht M2) mit dem ECHTEN Code: liegengebliebene findings.jsonl
+        // (eine Zeile abgeschnitten wie nach Absturz) -> unvollstaendiger Bericht, jsonl weg.
+        // Vorhandene echte Dateien werden vorher weggesichert und danach zurueckgelegt.
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* n, bool ok, const std::string& d) { res += std::string(ok ? "OK   " : "FEHL ") + n + "  -> " + d + "\n"; if (!ok) ++fehler; };
+        const std::wstring cur = analyzeDirW() + L"\\current", jf = cur + L"\\findings.jsonl", cf = cur + L"\\context.json";
+        CreateDirectoryW(analyzeDirW().c_str(), nullptr); CreateDirectoryW(cur.c_str(), nullptr);
+        const bool hatJ = MoveFileExW(jf.c_str(), (jf + L".testsicherung").c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+        const bool hatC = MoveFileExW(cf.c_str(), (cf + L".testsicherung").c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+        writeFile(cf, "{\"game\":\"C:\\\\Spiele\\\\Test\\\\testspiel.exe\",\"resolution\":\"1920x1080@60\"}");
+        writeFile(jf,
+            "{\"id\":1,\"t\":12.500,\"ftMs\":80.0,\"medianMs\":16.7,\"suspects\":[{\"kind\":\"process\",\"name\":\"stoerer.exe\",\"evidence\":\"62% Kernlast im Ruckler-Fenster (Basis 3%)\",\"score\":0.90}]}\n"
+            "{\"id\":2,\"t\":30.000,\"ftMs\":70.0,\"medianMs\":16.7,\"suspects\":[{\"kind\":\"process\",\"name\":\"stoerer.exe\",\"evidence\":\"x\",\"score\":0.80}]}\n"
+            "{\"id\":3,\"t\":61.200,\"ftMs\":95.0,\"medianMs\":16.7,\"suspects\":[{\"kind\":\"game-internal\",\"name\":\"\",\"evidence\":\"\",\"score\":0.30}]}\n"
+            "{\"id\":4,\"t\":70.0,\"ftMs\":9");   // abgeschnitten
+        WIN32_FILE_ATTRIBUTE_DATA fa{}; GetFileAttributesExW(jf.c_str(), GetFileExInfoStandard, &fa);
+        FILETIME lft{}; SYSTEMTIME st{}; FileTimeToLocalFileTime(&fa.ftLastWriteTime, &lft); FileTimeToSystemTime(&lft, &st);
+        char ts[32]; sprintf_s(ts, "%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        const std::wstring rp = analyzeDirW() + L"\\report-" + widen(ts) + L".json";
+        const bool schonDa = GetFileAttributesW(rp.c_str()) != INVALID_FILE_ATTRIBUTES;
+        analyzeRescueFindings();
+        json r = json::parse(readFile(rp), nullptr, false);
+        pruef("Bericht entstanden", !schonDa && r.is_object(), narrow(rp.substr(rp.find_last_of(L'\\') + 1)));
+        if (r.is_object()) {
+            pruef("als unvollstaendig markiert", r.value("incomplete", false), "");
+            pruef("3 Befunde (abgeschnittene Zeile verworfen)", r.value("spikes", 0) == 3 && r["findings"].size() == 3, std::to_string(r.value("spikes", 0)));
+            pruef("Urteil = Hauptverdaechtiger", r.value("verdictKey", "") == "process" && r.value("verdictName", "") == "stoerer.exe" && r.value("verdictHits", 0) == 2,
+                  r.value("verdictKey", "") + "/" + r.value("verdictName", "") + "/" + std::to_string(r.value("verdictHits", 0)));
+            pruef("Spiel aus context.json", r.value("game", "") == "testspiel.exe", r.value("game", ""));
+            pruef("Dauer = letzter Befund", r.value("durS", 0.0) == 61.0, std::to_string(r.value("durS", 0.0)));
+            pruef("Werkbank-tauglich (ftSeries-Array)", r.contains("ftSeries") && r["ftSeries"].is_array(), "");
+        }
+        pruef("findings.jsonl danach weg", GetFileAttributesW(jf.c_str()) == INVALID_FILE_ATTRIBUTES, "");
+        // aufraeumen + Originale zuruecklegen
+        if (!schonDa) DeleteFileW(rp.c_str());
+        DeleteFileW(jf.c_str()); DeleteFileW(cf.c_str());
+        if (hatJ) MoveFileExW((jf + L".testsicherung").c_str(), jf.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (hatC) MoveFileExW((cf + L".testsicherung").c_str(), cf.c_str(), MOVEFILE_REPLACE_EXISTING);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res + (fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "alle ok\n"));
         return 0;
     }

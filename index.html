@@ -1628,6 +1628,7 @@ const I18N_EN = {
   "Zuordnung entfernen": "Remove mapping",
   "Ø FPS": "Avg FPS",
   "R/min": "st/min",
+  "unvollständig": "incomplete",
   // --- Spielzeit-Rueckblick: Zuruecksetzen ---
   "Spielzeit zurücksetzen": "Reset playtime",
   "Spielzeit dieses Spiels zurücksetzen": "Reset playtime for this game",
@@ -4071,7 +4072,7 @@ async function anRefreshHistory() {
       + '<input type="checkbox" ' + (anSel.includes(h.file) ? 'checked' : '') + ' onclick="event.stopPropagation()" onchange="anSelToggle(\'' + anEsc(h.file) + '\', this.checked)" title="' + window.tr('Für Vergleich auswählen') + '">'
       + '<span class="dot" style="background:' + col + '"></span>'
       + '<span class="an-hgame">' + anEsc(h.game || '–') + '</span>'
-      + '<span class="an-hmeta">' + anEsc((h.wall || '').replace('T', ' ')) + ' · ' + anDauer(h.durS) + ' · ' + (h.avgFps || 0).toFixed(0) + ' fps · ' + (h.spikesPerMin || 0).toFixed(1) + ' ' + window.tr('R/min') + '</span>'
+      + '<span class="an-hmeta">' + anEsc((h.wall || '').replace('T', ' ')) + ' · ' + anDauer(h.durS) + (h.incomplete ? ' · ⚠ ' + window.tr('unvollständig') : ' · ' + (h.avgFps || 0).toFixed(0) + ' fps') + ' · ' + (h.spikesPerMin || 0).toFixed(1) + ' ' + window.tr('R/min') + '</span>'
       + '<input class="an-note" placeholder="' + window.tr('Notiz…') + '" value="' + anEsc(h.note || '') + '" onclick="event.stopPropagation()" onchange="anNote(\'' + anEsc(h.file) + '\', this.value)">'
       // Echter Knopf statt Hinweis-Text: per Tab, Enter und Gamepad-A erreichbar (Pruefbericht M13)
       + '<button type="button" class="an-wb-hint" onclick="event.stopPropagation(); anWerkbank(\'' + anEsc(h.file) + '\')">' + window.tr('Details ansehen') + '</button>'

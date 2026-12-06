@@ -209,7 +209,12 @@ public:
         float ft = (float)((t - last) * 1000.0);
         if (ft <= 0 || ft > 5000) return;
         frames_.push({ t, ft, pid });
-        allFtT_.push_back(t); allFt_.push_back(ft);        // Gesamtserie fuer den Report
+        // Gesamtserie fuer den Report, gedeckelt (Pruefbericht M10): ohne Grenze wuchs sie bei
+        // Mehrstunden-Laeufen unbegrenzt (Speicher, Berichtsgroesse). 2 Mio. Bilder = ~3,9 h
+        // bei 144 fps, ~24 MB. Danach zaehlen Mittelwert und Befunde weiter, die Kurve nicht.
+        if (allFt_.size() < kMaxFullFrames) { allFtT_.push_back(t); allFt_.push_back(ft); }
+        else fullTruncated_ = true;
+        sumFtAll_ += ft; ++nFtAll_;
         // Fester Live-Ring fuer recentFt (OSD-Schrieb): der grosse Vektor darf von fremden
         // Threads NICHT gelesen werden (push_back-Reallokation -> Use-after-free; real
         // passiert: Broker-Absturz nach ~5 Minuten Messung). Ring ist fix + lockfrei.
@@ -308,8 +313,8 @@ public:
         std::sort(v.begin(), v.end());
         s.medianFtMs = v[v.size() / 2];
         s.p99FtMs = v[(size_t)((double)(v.size() - 1) * 0.99)];
-        double sum = 0; for (float f : v) sum += f;
-        s.avgFps = sum > 0 ? 1000.0 * v.size() / sum : 0;
+        // Mittelwert ueber ALLE Bilder (auch jenseits des Deckels); Median/Perzentil aus der Serie
+        s.avgFps = sumFtAll_ > 0 ? 1000.0 * (double)nFtAll_ / sumFtAll_ : 0;
         s.p1LowFps = s.p99FtMs > 0 ? 1000.0 / s.p99FtMs : 0;   // 1%-Low ~ 99. Perzentil der Frametime
         return s;
     }
@@ -418,7 +423,9 @@ public:
           for (size_t i = 0; i < allFtT_.size(); i += 512) {
               sprintf_s(b, "%s[%zu,%.4f]", first ? "" : ",", i, allFtT_[i]); o += b; first = false;
           } }
-        o += "]},";
+        o += "]";
+        if (fullTruncated_) o += ",\"truncated\":true";   // Kurve endet am Deckel (Werkbank zeigt Hinweis)
+        o += "},";
         // tracks: feste 250-ms-Buckets, Index = Zeitraster ab Session-Beginn.
         // Der letzte (angefangene) cur-Bucket wird mit emittiert; Spuren duerfen
         // unterschiedlich lang sein (verschiedene letzte Ereignisse).
@@ -589,6 +596,9 @@ private:
     double lastClassT_ = -1;   // lastPresent_ der letzten Klassifikation (nur Broker-Schleife)
     uint32_t limitCount_[8] = {}, limitTotal_ = 0;   // Verteilung ueber die Session
     std::vector<double> allFtT_; std::vector<float> allFt_;   // Gesamtserie (Report)
+    static constexpr size_t kMaxFullFrames = 2000000;
+    bool fullTruncated_ = false;
+    double sumFtAll_ = 0; uint64_t nFtAll_ = 0;   // Mittelwert ueber alle Bilder
     // v2-Session-Spuren (je genau EIN Schreiber-Thread, Leser erst nach stop())
     SessionTrack<CpuTrackB>  trkCpu_;    // ETW-Thread (via closeBucket)
     SessionTrack<GpuTrackB>  trkGpu_;    // Sensor-Thread

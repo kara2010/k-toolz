@@ -118,6 +118,26 @@ inline int nvIndexForAdapter(const BrokerAdapter& a, const std::vector<std::stri
     return n == 1 ? hit : -1;
 }
 
+// ETW-Session per Name stoppen (Aufraeumen; Fehler egal, z. B. wenn keine laeuft).
+inline void etwStopByName(const wchar_t* name) {
+    const size_t sz = sizeof(EVENT_TRACE_PROPERTIES) + 1024;
+    std::vector<char> buf(sz, 0);
+    auto* p = (EVENT_TRACE_PROPERTIES*)buf.data();
+    p->Wnode.BufferSize = (ULONG)sz;
+    p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    ControlTraceW(0, name, p, EVENT_TRACE_CONTROL_STOP);
+}
+// Stuerzt der Mess-Broker ab, sollen seine Sessions nicht ohne Abnehmer weiterlaufen - die
+// Kernel-Session protokolliert jeden Kontextwechsel, bis zur naechsten Messung oder zum
+// Neustart (Pruefbericht M9). Unbehandelte Ausnahme und std::terminate (z. B. bad_alloc in
+// einem Thread) raeumen deshalb beide Sessions, bevor der Prozess endet.
+inline void analyzeStopSessions() {
+    etwStopByName(L"KToolzAnalyzeTrace");
+    etwStopByName(L"KToolzAnalyzePresent");
+}
+inline LONG WINAPI analyzeCrashFilter(EXCEPTION_POINTERS*) { analyzeStopSessions(); return EXCEPTION_CONTINUE_SEARCH; }
+inline void analyzeTerminate() { analyzeStopSessions(); abort(); }
+
 // === Ruckler-Blackbox: Mess-Broker (--analyze-broker) ==============================
 // Explizite Mess-Session: Shell setzt wanted=1 im Kontroll-SHM und startet die
 // geplante Aufgabe LumoraOSD-Analyze; dieser Broker faehrt Kernel-ETW + eigene
@@ -172,6 +192,11 @@ inline int runAnalyzeBroker() {
       CreateDirectoryW(curDir.c_str(), nullptr);
       DeleteFileW((curDir + L"\\findings.jsonl").c_str()); }
     bool presentOnly = (mem[19] & 1) != 0;   // Selbsttest-Modus A: ohne Kernel-Provider
+    // M9: Leichen eines frueheren Absturzes IMMER raeumen (auch ohne Kernel-Provider, dort
+    // raeumte bisher niemand die Kernel-Session) und fuer einen eigenen Absturz vorsorgen.
+    luetw::KernelTrace::stopOrphan();
+    SetUnhandledExceptionFilter(analyzeCrashFilter);
+    std::set_terminate(analyzeTerminate);
 
     // --- NVML lokal laden (eigener Prozess; Klon des Shell-Musters main.cpp L2753) ---
     struct { void* dev = nullptr; char name[96] = {}; char drvVer[64] = {};
