@@ -117,8 +117,9 @@
     <div class="axis2" id="axis2"></div>
   </div>
   <div id="find"></div>
-  <div class="foot"><span class="dot" id="hdot"></span><span id="hint">Messung laeuft – Alt+A beendet sie</span></div>
+  <div class="foot"><span class="dot" id="hdot"></span><span id="hint">Messung läuft</span></div>
 </div>
+<script src="analyze-report.js"></script>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
@@ -136,10 +137,11 @@
     'Ruckler': 'Stutters',
     'Ruckler #': 'Stutter #',
     'Median': 'Median',
-    'Messung laeuft – Alt+A beendet sie': 'Measuring – Alt+A stops it',
-    ' – Alt+A beendet die Messung': ' – Alt+A stops the measurement',
+    'Messung läuft': 'Measuring',
+    'Messung läuft – %s beendet sie': 'Measuring – %s stops it',
+    ' – %s beendet die Messung': ' – %s stops the measurement',
     'Entlastet: Prozess-Detailmessung aus (Selbstlast)': 'Relieved: per-process details off (self-load)',
-    'Eingeschraenkt: Kernel-Messung nicht verfuegbar': 'Limited: kernel tracing unavailable',
+    'Eingeschränkt: Kernel-Messung nicht verfügbar': 'Limited: kernel tracing unavailable',
     'VORSCHAU – so sieht die Messung aus': 'PREVIEW – this is what a measurement looks like',
     'DEMO – beispielspiel.exe': 'DEMO – examplegame.exe',
     'GPU-Limit': 'GPU-bound',
@@ -152,10 +154,27 @@
     'Programm': 'Program',
     'GPU': 'GPU',
     'Grafikspeicher': 'Video memory',
-    'Datentraeger': 'Disk',
+    'Datenträger': 'Disk',
     'Programmstart': 'Program start',
     'Spiel selbst': 'Game itself',
     'DPC/ISR max 812us, Summe 1943us im Fenster (Basis max 40us)': 'DPC/ISR max 812us, total 1943us in window (baseline max 40us)',
+  // Analyzer-Belege und Sammelnamen (LumoraReport.evidenceText/suspectName, Pruefbericht M15)
+  "{0}% Kernlast im Ruckler-Fenster (Basis {1}%)": "{0}% core load in the stutter window (baseline {1}%)",
+  "DPC/ISR max {0} µs, Summe {1} µs im Fenster (Basis max {2} µs)": "DPC/ISR max {0} µs, total {1} µs in the window (baseline max {2} µs)",
+  "GPU-Takt {0} MHz (Basis {1} MHz)": "GPU clock {0} MHz (baseline {1} MHz)",
+  "GPU drosselt: {0} (Maske {1})": "GPU throttling: {0} (mask {1})",
+  "VRAM-Sprung auf {0} MB (+{1})": "VRAM jump to {0} MB (+{1})",
+  "{0} MB Datenträger-Zugriffe, max. Latenz {1} ms": "{0} MB disk access, max. latency {1} ms",
+  "Prozess startete {0} s vor dem Ruckler": "Process started {0} s before the stutter",
+  "Kein Systemstörer im Fenster gefunden – vermutlich spielintern (z. B. Shader/Streaming)": "No system-level offender in the window – probably inside the game (e.g. shaders/streaming)",
+  "GPU-Takteinbruch": "GPU clock drop",
+  "VRAM-Anstieg": "VRAM increase",
+  "Datenträger-Last": "Disk load",
+  "Power-Limit": "Power limit",
+  "Temperatur-Limit": "Temperature limit",
+  "Treiber-Limit": "Driver limit",
+  "„": "\"",
+  "“": "\"",
   };
   let LANG = 'de';
   try {
@@ -163,6 +182,14 @@
     LANG = (q === 'en' || q === 'de') ? q : (localStorage.getItem('ktoolzLang') || ((navigator.language || 'en').toLowerCase().startsWith('de') ? 'de' : 'en'));
   } catch (e) {}
   const tr = (t) => (LANG === 'en' && Object.prototype.hasOwnProperty.call(I18N_EN, t)) ? I18N_EN[t] : t;
+  // Beleg-Texte/Sammelnamen wie in der Werkbank uebersetzen (analyze-report.js, M15)
+  const RPT = window.LumoraReport || null
+  if (RPT) RPT.setTranslator(tr)
+  // Werte aus Dateinamen/Analyzer nie als HTML einsetzen (Pruefbericht M12)
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  // Hinweiszeile mit dem Hotkey, den die Shell WIRKLICH registriert hat ("" = aus) (M14)
+  let hotkey = '';
+  const idleHint = () => hotkey ? tr('Messung läuft – %s beendet sie').replace('%s', hotkey) : tr('Messung läuft');
   document.querySelectorAll('.title, .stat .k, #hint').forEach((el) => { el.textContent = tr(el.textContent); });
 
   // ---- Panelgroesse an die Shell melden (Fenster = nur Panelflaeche, click-through) --
@@ -342,10 +369,11 @@
       setLimit(d.limit);
       const perm = d.selfPermille | 0;
       $('hdot').className = 'dot' + (perm > 10 || d.err ? ' warn' : '');
-      let hint = tr('Messung laeuft – Alt+A beendet sie');
+      hotkey = typeof d.hotkey === 'string' ? d.hotkey : '';
+      let hint = idleHint();
       if (d.err === 200) hint = tr('Entlastet: Prozess-Detailmessung aus (Selbstlast)');
-      else if (d.err) hint = tr('Eingeschraenkt: Kernel-Messung nicht verfuegbar');
-      else if (d.target) hint = d.target + tr(' – Alt+A beendet die Messung');
+      else if (d.err) hint = tr('Eingeschränkt: Kernel-Messung nicht verfügbar');
+      else if (d.target) hint = d.target + (hotkey ? tr(' – %s beendet die Messung').replace('%s', hotkey) : '');
       $('hint').textContent = hint;
       scheduleBounds();
     });
@@ -353,10 +381,10 @@
       if (!f || !f.suspects || !f.suspects.length) return;
       const s = f.suspects[0];
       const kindTxt = { driver: tr('Treiber'), process: tr('Programm'), 'gpu-throttle': tr('GPU'), vram: tr('Grafikspeicher'),
-                        disk: tr('Datentraeger'), 'proc-start': tr('Programmstart'), 'game-internal': tr('Spiel selbst') }[s.kind] || s.kind;
+                        disk: tr('Datenträger'), 'proc-start': tr('Programmstart'), 'game-internal': tr('Spiel selbst') }[s.kind] || s.kind;
       const el = $('find');
-      el.innerHTML = '<b>' + tr('Ruckler #') + f.id + ' · ' + (f.ftMs | 0) + ' ms</b> – ' + kindTxt +
-                     (s.name ? ': ' + s.name : '') + '<span class="sub">' + (s.evidence || '') + '</span>';
+      el.innerHTML = '<b>' + tr('Ruckler #') + (f.id | 0) + ' · ' + (f.ftMs | 0) + ' ms</b> – ' + esc(kindTxt) +
+                     (s.name ? ': ' + esc(RPT ? RPT.suspectName(s.kind, s.name) : s.name) : '') + '<span class="sub">' + esc(RPT ? RPT.evidenceText(s.evidence) : (s.evidence || '')) + '</span>';
       el.style.display = 'block';
       el.style.animation = 'none'; void el.offsetWidth; el.style.animation = '';
       clearTimeout(el._t); el._t = setTimeout(() => { el.style.display = 'none'; scheduleBounds(); }, 6000);
@@ -401,7 +429,7 @@
   function stopDemo() {
     if (!demoTimer) return;
     clearInterval(demoTimer); demoTimer = null;
-    $('hint').textContent = tr('Messung laeuft – Alt+A beendet sie');
+    $('hint').textContent = idleHint();
     $('find').style.display = 'none';
     lastFrameNo = 0; lastSpikes = 0;   // echte Messdaten wieder sauber anknuepfen
   }

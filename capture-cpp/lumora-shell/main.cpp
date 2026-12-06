@@ -3711,6 +3711,7 @@ static bool gamepadComboDown(const json& combo) {
 struct KbHotkey { UINT vk; bool alt, ctrl, shift; std::function<void()> action; bool down; };
 static std::vector<KbHotkey> g_kbHotkeys;
 static std::mutex g_kbMx;
+static std::string g_anHotkeyTxt;   // aktiver Mess-Hotkey fuers Analyse-OSD ("" = aus/ungueltig), unter g_kbMx
 // Nur einen EINZELNEN XInput-Leseaussetzer (1 Tick = 40 ms) einer GEHALTENEN Kombi ueberbruecken,
 // damit ein Glitch waehrend des Haltens keine zweite Umschaltung ausloest. Frueher 150 ms - das
 // verschluckte aber jeden bewussten schnellen Wiederholdruck innerhalb von 150 ms (Ursache des
@@ -5034,6 +5035,7 @@ static void analyzeFeedOsd() {
                {"selfPermille", (int)m[8]}, {"err", (int)m[9]},
                {"limit", LIMKEY[m[13] < 7 ? m[13] : 0]},
                {"target", m[11] ? luetw::pidExeName(m[11]) : ""} };
+    { std::lock_guard<std::mutex> lk(g_kbMx); d["hotkey"] = g_anHotkeyTxt; }
     sendToAnalyzeOsd("an-data", d);
 }
 static void analyzeTailFindings() {   // neue Befund-Zeilen aus findings.jsonl an UI/OSD pushen
@@ -5119,11 +5121,17 @@ static void ensureAnalyzeSetup() {
         if (analyzeTaskPresent()) {
             g_anReady = 1; g_anSetupRunning = false; analyzePushStatus(); return;
         }
-        std::wstring dlg = L"Für die Messung richtet " + appDisplayName() + L" einmalig einen Hintergrunddienst ein\n"
-            L"(Windows-Leistungsdaten lesen: Frametimes, Treiber-Latenzen, Prozess-Last).\n\n"
-            L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte).\n"
-            L"Es wird KEIN Treiber installiert.";
-        if (MessageBoxW(g_hwnd, dlg.c_str(), L"StutterHunter einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
+        const bool en = uiLang() == L"en";   // Einrichtungs-Meldungen in der Oberflaechensprache (Pruefbericht, Anzeige)
+        std::wstring dlg = en
+            ? L"For measuring, " + appDisplayName() + L" sets up a background service once\n"
+              L"(reads Windows performance data: frame times, driver latencies, process load).\n\n"
+              L"Windows will ask for your confirmation ONCE (administrator rights).\n"
+              L"NO driver is installed."
+            : L"Für die Messung richtet " + appDisplayName() + L" einmalig einen Hintergrunddienst ein\n"
+              L"(Windows-Leistungsdaten lesen: Frametimes, Treiber-Latenzen, Prozess-Last).\n\n"
+              L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte).\n"
+              L"Es wird KEIN Treiber installiert.";
+        if (MessageBoxW(g_hwnd, dlg.c_str(), en ? L"Set up StutterHunter" : L"StutterHunter einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
             g_anSetupRunning = false; analyzePushStatus(); return;
         }
         auto q = [](std::wstring s) { size_t p = 0; while ((p = s.find(L'\'', p)) != std::wstring::npos) { s.insert(p, 1, L'\''); p += 2; } return s; };
@@ -5152,9 +5160,18 @@ static void ensureAnalyzeSetup() {
         analyzePushStatus();
         // KEIN Auto-Messstart: bewusst getrennter Schritt, damit der erste echte Lauf
         // ohne Setup-/UAC-Stoergeraeusche ablaeuft (am besten VOR dem Spielstart einrichten).
-        if (ok) MessageBoxW(g_hwnd, L"Einrichtung abgeschlossen. ✓\n\nStutterHunter ist jetzt bereit - starte eine Messung am besten,\nBEVOR du das Spiel startest bzw. während das Spiel bereits ruhig läuft.",
-                            L"StutterHunter", MB_OK | MB_ICONINFORMATION);
-        else MessageBoxW(g_hwnd, L"Die Einrichtung wurde nicht abgeschlossen (Windows-Sicherheitsabfrage abgelehnt?).\nEinfach erneut starten, wenn du die Analyse nutzen möchtest.", L"StutterHunter", MB_OK | MB_ICONWARNING);
+        if (ok) MessageBoxW(g_hwnd, en
+                ? L"Setup complete. ✓\n\nStutterHunter is ready - ideally start a measurement\nBEFORE you launch the game, or while the game is already running smoothly."
+                : L"Einrichtung abgeschlossen. ✓\n\nStutterHunter ist jetzt bereit - starte eine Messung am besten,\nBEVOR du das Spiel startest bzw. während das Spiel bereits ruhig läuft.",
+                L"StutterHunter", MB_OK | MB_ICONINFORMATION);
+        else if (abgelehnt) MessageBoxW(g_hwnd, en
+                ? L"The Windows security prompt was declined, so setup was not completed.\nJust start again whenever you want to use the analysis."
+                : L"Die Windows-Sicherheitsabfrage wurde abgelehnt, die Einrichtung ist nicht abgeschlossen.\nEinfach erneut starten, wenn du die Analyse nutzen möchtest.",
+                L"StutterHunter", MB_OK | MB_ICONWARNING);
+        else MessageBoxW(g_hwnd, en
+                ? L"Setup was not completed.\nJust start again whenever you want to use the analysis."
+                : L"Die Einrichtung wurde nicht abgeschlossen.\nEinfach erneut starten, wenn du die Analyse nutzen möchtest.",
+                L"StutterHunter", MB_OK | MB_ICONWARNING);
     }).detach();
 }
 static void analyzeStop() {
@@ -6415,8 +6432,10 @@ static void createWerkbankWindow(const std::string& file) {
                                     if (SUCCEEDED(a->get_WebMessageAsJson(&j)) && j) { onWebMessage(j, g_wbHwnd); CoTaskMemFree(j); }
                                     return S_OK;
                                 }).Get(), nullptr);
-                            std::wstring url = L"https://app.k-toolz/analyze-werkbank.html";
-                            if (!navFile.empty()) url += L"?file=" + navFile;   // anSafeName-geprueft, keine Sonderzeichen
+                            // Sprache mitgeben wie beim Analyse-OSD - nicht nur auf den localStorage der
+                            // Hauptseite verlassen (bei "auto" ohne Sprachwechsel nie geschrieben)
+                            std::wstring url = L"https://app.k-toolz/analyze-werkbank.html?lang=" + uiLang();
+                            if (!navFile.empty()) url += L"&file=" + navFile;   // anSafeName-geprueft, keine Sonderzeichen
                             g_wbWv->Navigate(url.c_str());
                             return S_OK;
                         }).Get());
@@ -6588,6 +6607,11 @@ static void rebuildKbHotkeys() {
     add(s.value("analyzeHotkey", "Alt+A"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_ANALYZE, 0); });   // Ruckler-Messung an/aus
     add(s.value("osdProfHotkey", "Alt+P"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_PROF, 0); });       // naechstes PlainOSD-Profil
     std::lock_guard<std::mutex> lk(g_kbMx);
+    {   // Das Analyse-OSD nennt genau den Hotkey, der wirklich registriert ist (Pruefbericht M14)
+        std::string acc = s.value("analyzeHotkey", "Alt+A");
+        UINT m = 0, v = 0;
+        g_anHotkeyTxt = (!acc.empty() && parseAccelerator(acc, m, v)) ? acc : std::string();
+    }
     g_kbHotkeys = std::move(list);
 }
 // Stream-Hotkey-Rumpf (laeuft auf dem UI-Thread via WM_HOTKEY_CMD; fg = Vordergrundfenster zum

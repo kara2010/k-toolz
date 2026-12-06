@@ -90,6 +90,8 @@
     display: grid; grid-template-columns: 8px 1fr auto; gap: 3px 8px; align-items: center;
     border-left: 2px solid transparent; }
   .lauf:hover { background: rgba(63,224,200,.04); }
+  .lauf:focus-visible { outline: 1px solid var(--phos); outline-offset: -1px; background: rgba(63,224,200,.06); }
+  .lauf:focus-visible .vgl { opacity: 1; }
   .lauf.aktiv { border-left-color: var(--phos); background: rgba(63,224,200,.05); }
   .lauf .punkt { width: 6px; height: 6px; border-radius: 50%; }
   .lauf .spiel { font-size: 12px; font-weight: 600; color: var(--hell); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -165,10 +167,10 @@
 <div id="app">
   <div id="kopf">
    <div id="kopfZeile">
-    <span class="marke">StutterHunter · Analyse-Werkbank</span>
+    <span class="marke" data-i18n>StutterHunter · Analyse-Werkbank</span>
     <span class="luft"></span>
-    <span class="kopfstat"><b id="kAvg" class="mono">–</b><span>Ø FPS</span></span>
-    <span class="kopfstat"><b id="kLow" class="mono">–</b><span>1%-Low</span></span>
+    <span class="kopfstat"><b id="kAvg" class="mono">–</b><span data-i18n>Ø FPS</span></span>
+    <span class="kopfstat"><b id="kLow" class="mono">–</b><span data-i18n>1%-Low</span></span>
     <span class="kopfstat"><b id="kMed" class="mono">–</b><span data-i18n>Median</span></span>
     <span class="kopfstat"><b id="kSpk" class="mono">–</b><span data-i18n>Ruckler</span></span>
     <span class="kopfstat" id="kLimitWrap" style="display:none"><b id="kLimit" class="mono" style="font-size:15px">–</b><span data-i18n>Limit</span></span>
@@ -237,6 +239,39 @@
     'StutterHunter Analyse-Werkbank': 'StutterHunter Analysis Workbench',
     'StutterHunter · Analyse-Werkbank': 'StutterHunter · Analysis Workbench',
     'Ruckler': 'Stutters',
+    // Urteil/Bericht-Texte aus analyze-report.js (fehlten: Urteil blieb im englischen Kopf deutsch)
+    "Sauberer Lauf – keine Ruckler über der Schwelle. 👍": "Clean run – no stutters above the threshold. 👍",
+    "Hauptverdächtiger: der Treiber ": "Main suspect: the driver ",
+    "„": "\"",
+    "“": "\"",
+    " – auffällig bei ": " – conspicuous in ",
+    "Rucklern": "stutters",
+    "Hauptverdächtiger: das Programm ": "Main suspect: the program ",
+    "Hauptursache: die Grafikkarte drosselt": "Main cause: the GPU is throttling",
+    "Hauptverdacht: Grafikspeicher lief voll – bei ": "Main suspicion: VRAM filled up – in ",
+    "Hauptverdacht: Datenträger-Last – bei ": "Main suspicion: disk load – in ",
+    "Hauptverdacht: Programmstarts im Hintergrund": "Main suspicion: programs starting in the background",
+    "Kein Systemstörer gefunden – die Ruckler kommen vermutlich aus dem Spiel selbst (z. B. Shader/Nachladen).": "No system-level offender found – the stutters likely come from the game itself (e.g. shaders/streaming).",
+    "Dauer": "Duration",
+    "Median ": "median ",
+    "Überwiegend": "Mostly",
+    "der Messzeit": "of the measured time",
+    "Kein klares Limit erkennbar.": "No clear limit detected.",
+    "Flaschenhals": "Bottleneck",
+    "Ermittelt aus GPU-Auslastung, Kernlast und Frametime-Gleichmäßigkeit – eine Einschätzung, keine frame-genaue Messung.": "Derived from GPU utilisation, per-core load and frame time consistency – an assessment, not a frame-exact measurement.",
+    "Treiber ": "Driver ",
+    'Ø FPS': 'Avg FPS',
+    '1%-Low': '1% low',
+    'R/min': 'st/min',
+    'Treiber': 'driver',
+    'Streaming aktiv': 'streaming active',
+    'Windows-Build': 'Windows build',
+    'Urteil:': 'Verdict:',
+    'Flaschenhals:': 'Bottleneck:',
+    '% der Messzeit': '% of measured time',
+    'Verdächtige:': 'Suspects:',
+    '× Hauptverdächtiger': '× main suspect',
+    'Notiz:': 'Note:',
     'Kein Lauf geladen': 'No run loaded',
     'Über den Analyse-Reiter „In der Werkbank öffnen" wählen.': 'Choose "Open in the workbench" from the Analysis tab.',
     'Bericht konnte nicht geladen werden.': 'The report could not be loaded.',
@@ -327,13 +362,36 @@
     'Das schlechteste 1 % der Momente – so fühlt sich der Lauf in seinen schwächsten Sekunden an.': 'The worst 1% of moments – how the run feels in its weakest seconds.',
     'Mittlere Dauer eines Bildes. 16,7 ms entsprechen 60 FPS.': 'Median duration of one frame. 16.7 ms equals 60 FPS.',
     'Anzahl der erkannten Ruckler, daneben Ruckler pro Minute.': 'Number of detected stutters, next to it stutters per minute.',
+  // Analyzer-Belege und Sammelnamen (LumoraReport.evidenceText/suspectName, Pruefbericht M15)
+  "{0}% Kernlast im Ruckler-Fenster (Basis {1}%)": "{0}% core load in the stutter window (baseline {1}%)",
+  "DPC/ISR max {0} µs, Summe {1} µs im Fenster (Basis max {2} µs)": "DPC/ISR max {0} µs, total {1} µs in the window (baseline max {2} µs)",
+  "GPU-Takt {0} MHz (Basis {1} MHz)": "GPU clock {0} MHz (baseline {1} MHz)",
+  "GPU drosselt: {0} (Maske {1})": "GPU throttling: {0} (mask {1})",
+  "VRAM-Sprung auf {0} MB (+{1})": "VRAM jump to {0} MB (+{1})",
+  "{0} MB Datenträger-Zugriffe, max. Latenz {1} ms": "{0} MB disk access, max. latency {1} ms",
+  "Prozess startete {0} s vor dem Ruckler": "Process started {0} s before the stutter",
+  "Kein Systemstörer im Fenster gefunden – vermutlich spielintern (z. B. Shader/Streaming)": "No system-level offender in the window – probably inside the game (e.g. shaders/streaming)",
+  "GPU-Takteinbruch": "GPU clock drop",
+  "VRAM-Anstieg": "VRAM increase",
+  "Datenträger-Last": "Disk load",
+  "Power-Limit": "Power limit",
+  "Temperatur-Limit": "Temperature limit",
+  "Treiber-Limit": "Driver limit",
   }
   let LANG = 'de'
-  try { LANG = (localStorage.getItem('ktoolzLang') || 'de') } catch (e) {}
+  try {
+    const q = new URLSearchParams(location.search).get('lang')   // von der Shell (uiLang)
+    LANG = (q === 'en' || q === 'de') ? q : (localStorage.getItem('ktoolzLang') || ((navigator.language || 'en').toLowerCase().startsWith('de') ? 'de' : 'en'))
+  } catch (e) {}
   const tr = (t) => (LANG === 'en' && I18N_EN[t]) ? I18N_EN[t] : t
   document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = tr(el.textContent) })
   document.querySelectorAll('[title]').forEach((el) => { el.title = tr(el.title) })
   LumoraReport.setTranslator(tr)
+  // Dauer lesbar: unter einer Minute in Sekunden statt "0 min" (Pruefbericht, Anzeige)
+  const fmtDauer = (sek) => { const d = +sek || 0; return d < 59.5 ? Math.round(d) + ' s' : Math.round(d / 60) + ' min' }
+  // Urteil als reiner Text: verdict() liefert HTML-maskiert (Name mit &amp;); fuer
+  // textContent/Export einmal ueber ein inertes <template> zuruecklesen.
+  const urteilText = (r) => { const t = document.createElement('template'); t.innerHTML = LumoraReport.verdict(r); return t.content.textContent }
 
   // --- Fensterknoepfe (rahmenloses Fenster) + Hilfe-Overlay ----------------------
   function wbCtl(was) { ipcRenderer.invoke('wb-ctl', was) }
@@ -357,13 +415,14 @@
   // auch ein Nicht-Techniker versteht. Die technische Evidenz bleibt darunter stehen.
   function klartextSatz(su) {
     const n = su.name || ''
+    const Q1 = tr('„'), Q2 = tr('“')
     switch (su.kind) {
-      case 'driver': return tr('Treiber') + ' „' + n + '" ' + tr('hat den Prozessor genau in diesem Moment ungewöhnlich lange blockiert – das Spiel musste auf ihn warten.')
-      case 'process': return '„' + n + '" ' + tr('war genau in diesem Moment ungewöhnlich aktiv und hat dem Spiel Rechenzeit weggenommen.')
+      case 'driver': return tr('Treiber') + ' ' + Q1 + n + Q2 + ' ' + tr('hat den Prozessor genau in diesem Moment ungewöhnlich lange blockiert – das Spiel musste auf ihn warten.')
+      case 'process': return Q1 + n + Q2 + ' ' + tr('war genau in diesem Moment ungewöhnlich aktiv und hat dem Spiel Rechenzeit weggenommen.')
       case 'gpu-throttle': return tr('Die Grafikkarte hat in diesem Moment ihren Takt gesenkt (Drosselung) – meist wegen Temperatur- oder Leistungslimit.')
       case 'vram': return tr('Der Grafikspeicher lief voll – Windows musste Daten auslagern, das kostet genau solche Aussetzer.')
       case 'disk': return tr('Der Datenträger war in diesem Moment stark beschäftigt – typisch, wenn das Spiel Daten nachlädt.')
-      case 'proc-start': return '„' + n + '" ' + tr('ist genau in diesem Moment gestartet – Programmstarts ziehen kurz spürbar Leistung.')
+      case 'proc-start': return Q1 + n + Q2 + ' ' + tr('ist genau in diesem Moment gestartet – Programmstarts ziehen kurz spürbar Leistung.')
       default: return ''
     }
   }
@@ -401,11 +460,10 @@
 
   function renderKopf() {
     const r = bericht
-    document.getElementById('laufName').textContent = LumoraReport.verdict(r)
+    document.getElementById('laufName').textContent = urteilText(r)
     const spiel = (r.game || '').split(/[\\/]/).pop()
-    const min = Math.round((r.durS || 0) / 60)
     document.getElementById('laufMeta').textContent =
-      (spiel ? spiel + ' · ' : '') + (r.wall || '').replace('T', ' ') + ' · ' + min + ' min'
+      (spiel ? spiel + ' · ' : '') + (r.wall || '').replace('T', ' ') + ' · ' + fmtDauer(r.durS)
     document.getElementById('urteilPunkt').style.background = LumoraReport.verdictColor(r)
     document.getElementById('urteilPunkt').style.color = LumoraReport.verdictColor(r)
     // Grosse duenne Ziffern, Einheiten als kleine <em> (Labor-Look). Werte sind
@@ -423,7 +481,7 @@
       lw.title = tr('Woran der Lauf überwiegend hing – Anteil an der Messzeit. Eine Einschätzung aus GPU-/Kernlast, keine frame-genaue Messung.')
     } else lw.style.display = 'none'
     document.getElementById('exportKnopf').style.display = ''
-    document.title = 'StutterHunter Analyse-Werkbank – ' + (spiel || berichtFile)
+    document.title = tr('StutterHunter Analyse-Werkbank') + ' – ' + (spiel || berichtFile)
   }
 
   // Bericht als Text in die Zwischenablage (aus dem Reiter hierher umgezogen - hier
@@ -432,19 +490,19 @@
     const r = bericht; if (!r) return
     const Z = []
     Z.push('StutterHunter – ' + (r.wall || '').replace('T', ' '))
-    Z.push((r.game || '') + ' · ' + Math.round((r.durS || 0) / 60) + ' min · ' + (r.gpu || '') + (r.gpuDriver ? ' (Treiber ' + r.gpuDriver + ')' : ''))
+    Z.push((r.game || '') + ' · ' + fmtDauer(r.durS) + ' · ' + (r.gpu || '') + (r.gpuDriver ? ' (' + tr('Treiber') + ' ' + r.gpuDriver + ')' : ''))
     const m = r.context || {}
-    Z.push([m.resolution, m.hdr ? 'HDR' : 'SDR', m.streaming ? 'Streaming aktiv' : null, 'Windows-Build ' + (m.winBuild || '?')].filter(Boolean).join(' · '))
+    Z.push([m.resolution, m.hdr ? 'HDR' : 'SDR', m.streaming ? tr('Streaming aktiv') : null, tr('Windows-Build') + ' ' + (m.winBuild || '?')].filter(Boolean).join(' · '))
     Z.push('')
-    Z.push('Ø ' + (r.avgFps || 0).toFixed(0) + ' fps · 1%-Low ' + (r.p1LowFps || 0).toFixed(0) + ' fps · Median ' + (r.medianFtMs || 0).toFixed(1) + ' ms · ' + (r.spikes | 0) + ' Ruckler (' + (r.spikesPerMin || 0).toFixed(1) + '/min)')
-    Z.push('Urteil: ' + LumoraReport.verdict(r).replace(/<[^>]+>/g, ''))
+    Z.push(tr('Ø FPS') + ' ' + (r.avgFps || 0).toFixed(0) + ' · ' + tr('1%-Low') + ' ' + (r.p1LowFps || 0).toFixed(0) + ' fps · ' + tr('Median') + ' ' + (r.medianFtMs || 0).toFixed(1) + ' ms · ' + (r.spikes | 0) + ' ' + tr('Ruckler') + ' (' + (r.spikesPerMin || 0).toFixed(1) + '/min)')
+    Z.push(tr('Urteil:') + ' ' + urteilText(r))
     if (r.limit && r.limit.top && r.limit.top !== 'unknown')
-      Z.push('Flaschenhals: ' + (LumoraReport.LIMIT[r.limit.top] || r.limit.top) + ' (' + (r.limit.topPct | 0) + '% der Messzeit)')
+      Z.push(tr('Flaschenhals:') + ' ' + tr(LumoraReport.LIMIT[r.limit.top] || r.limit.top) + ' (' + (r.limit.topPct | 0) + tr('% der Messzeit') + ')')
     if (r.aggregate && r.aggregate.length) {
-      Z.push(''); Z.push('Verdächtige:')
-      for (const a of r.aggregate) Z.push('  - ' + (LumoraReport.KIND[a.kind] || a.kind) + (a.name ? ' ' + a.name : '') + ': ' + a.hits + '× Hauptverdächtiger')
+      Z.push(''); Z.push(tr('Verdächtige:'))
+      for (const a of r.aggregate) Z.push('  - ' + (LumoraReport.KIND[a.kind] ? tr(LumoraReport.KIND[a.kind]) : a.kind) + (a.name ? ' ' + LumoraReport.suspectName(a.kind, a.name) : '') + ': ' + a.hits + tr('× Hauptverdächtiger'))
     }
-    if (r.note) { Z.push(''); Z.push('Notiz: ' + r.note) }
+    if (r.note) { Z.push(''); Z.push(tr('Notiz:') + ' ' + r.note) }
     try {
       await navigator.clipboard.writeText(Z.join('\n'))
       const b = document.getElementById('exportKnopf')
@@ -490,11 +548,11 @@
     el.innerHTML = laeufe.map((h) => {
       const col = LumoraReport.verdictColor(h)
       const spiel = (h.game || '–').split(/[\\/]/).pop()
-      return '<div class="lauf' + (h.file === berichtFile ? ' aktiv' : '') + '" data-file="' + LumoraReport.esc(h.file) + '">'
+      return '<div class="lauf' + (h.file === berichtFile ? ' aktiv' : '') + '" tabindex="0" data-file="' + LumoraReport.esc(h.file) + '">'
         + '<span class="punkt" style="background:' + col + '"></span>'
         + '<span class="spiel">' + LumoraReport.esc(spiel) + '</span>'
-        + '<span class="kw">' + (h.avgFps || 0).toFixed(0) + ' fps<br>' + (h.spikesPerMin || 0).toFixed(1) + ' R/min</span>'
-        + '<span class="zeit">' + LumoraReport.esc((h.wall || '').replace('T', ' ')) + ' · ' + Math.round((h.durS || 0) / 60) + ' min'
+        + '<span class="kw">' + (h.avgFps || 0).toFixed(0) + ' fps<br>' + (h.spikesPerMin || 0).toFixed(1) + ' ' + tr('R/min') + '</span>'
+        + '<span class="zeit">' + LumoraReport.esc((h.wall || '').replace('T', ' ')) + ' · ' + fmtDauer(h.durS)
         + (h.note ? ' · ' + LumoraReport.esc(h.note) : '') + '</span>'
         + '<span class="vgl' + (vglFile === h.file ? ' an' : '') + '" data-vgl="' + LumoraReport.esc(h.file) + '">'
         + (vglFile === h.file ? tr('Vergleich aktiv') : tr('Vergleichen')) + '</span>'
@@ -521,22 +579,25 @@
     document.getElementById('haupt').classList.add('mit-beweis')
     const inh = document.getElementById('bpInhalt')
     const esc = LumoraReport.esc
-    const m = Math.floor(f.t / 60), s = (f.t - m * 60).toFixed(1)
+    // erst auf Zehntel runden, dann teilen - sonst wird 59,96 s zu "0:60.0" (Pruefbericht, Anzeige)
+    const t10 = Math.max(0, Math.round((+f.t || 0) * 10)), m = Math.floor(t10 / 600), s = ((t10 % 600) / 10).toFixed(1)
     let html = '<div class="bp-zeit">' + m + ':' + (s < 10 ? '0' : '') + s + '</div>'
       + '<div class="bp-ft">' + f.ftMs.toFixed(0) + ' ms · ' + tr('Median davor') + ' ' + f.medianMs.toFixed(1) + ' ms'
       + ' · ' + Math.round(f.ftMs / Math.max(0.1, f.medianMs)) + '×</div>'
-    const sus = f.suspects || []
+    // "spielintern" ist kein Verdaechtiger, sondern das Fehlen eines solchen: dann den
+    // gepflegten Satz zeigen statt "–", 30-%-Balken und Rohtext (Pruefbericht M15)
+    const sus = (f.suspects || []).filter((su) => su && su.kind !== 'game-internal')
     if (sus.length) html += '<div class="vev" style="padding:2px 0 6px;color:var(--dim)">' + tr('Was hier auffällig war:') + '</div>'
     else html += '<div class="verd"><div class="vev" style="font-family:\'Segoe UI\',sans-serif;font-size:12px">'
       + esc(tr('Im System war in diesem Moment nichts Auffälliges – der Ruckler kam sehr wahrscheinlich aus dem Spiel selbst (z. B. Shader-Aufbau oder Nachladen).')) + '</div></div>'
     for (const su of sus) {
       const satz = klartextSatz(su)
       html += '<div class="verd">'
-        + '<div class="vk"><span class="vname">' + esc(su.name || '–') + '</span>'
+        + '<div class="vk"><span class="vname">' + esc(LumoraReport.suspectName(su.kind, su.name) || '–') + '</span>'
         + '<span class="vart">' + esc((LumoraReport.KIND[su.kind] ? tr(LumoraReport.KIND[su.kind]) : su.kind)) + '</span></div>'
         // Erst der Satz fuer Menschen, darunter die technische Evidenz als Beleg.
         + (satz ? '<div class="vev" style="font-family:\'Segoe UI\',sans-serif;font-size:12px;color:var(--text);margin-bottom:5px">' + esc(satz) + '</div>' : '')
-        + '<div class="vev">' + tr('Messwerte:') + ' ' + esc(su.evidence || '') + '</div>'
+        + '<div class="vev">' + tr('Messwerte:') + ' ' + esc(LumoraReport.evidenceText(su.evidence)) + '</div>'
         + '<div class="vbar"><i style="width:' + Math.round((su.score || 0) * 100) + '%"></i></div>'
         + '</div>'
     }
@@ -605,6 +666,38 @@
   addEventListener('resize', () => {
     clearTimeout(resizeT)
     resizeT = setTimeout(() => { if (timeline) timeline.zeichnen() }, 120)
+  })
+
+  // Tastatur (Pruefbericht M13): Esc schliesst Hilfe bzw. Beweis-Panel, ◀/▶ springen
+  // zwischen den Rucklern, ▲/▼ wechseln den Lauf, Enter auf einem Lauf laedt ihn.
+  // In Eingabefeldern bleiben die Tasten beim Feld.
+  addEventListener('keydown', (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return
+    const tag = (e.target && e.target.tagName) || ''
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) return
+    const hilfe = document.getElementById('hilfe')
+    if (e.key === 'Escape') {
+      if (hilfe.classList.contains('an')) { hilfeAn(false); e.preventDefault() }
+      else if (bpFinding) { bpZu(); e.preventDefault() }
+      return
+    }
+    if (hilfe.classList.contains('an')) return
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      if (!bericht || !bericht.findings || !bericht.findings.length) return
+      if (bpFinding) bpSpring(e.key === 'ArrowRight' ? 1 : -1)
+      else zeigeBeweis(bericht.findings[e.key === 'ArrowRight' ? 0 : bericht.findings.length - 1])
+      e.preventDefault()
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!laeufe.length) return
+      let i = laeufe.findIndex((h) => h.file === berichtFile)
+      i = Math.max(0, Math.min(laeufe.length - 1, i < 0 ? 0 : i + (e.key === 'ArrowDown' ? 1 : -1)))
+      if (laeufe[i].file !== berichtFile) ladeLauf(laeufe[i].file)
+      const n = document.querySelectorAll('#laufListe .lauf')[i]
+      if (n) { n.focus({ preventScroll: true }); n.scrollIntoView({ block: 'nearest' }) }
+      e.preventDefault()
+    } else if (e.key === 'Enter' && e.target && e.target.classList && e.target.classList.contains('lauf')) {
+      ladeLauf(e.target.getAttribute('data-file')); e.preventDefault()
+    }
   })
 
   // Lauf-Wechsel aus der Shell (Fenster lebt schon, Nutzer waehlt anderen Lauf im Reiter)

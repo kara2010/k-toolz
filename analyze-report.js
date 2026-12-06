@@ -51,6 +51,43 @@
     return s === 'clean' ? '#3fbf6a' : (s === 'game-internal' ? '#d8a13a' : '#ff6b6b');
   }
 
+  // Beleg-Texte und Sammelnamen kommen fertig (deutsch, ohne Umlaute) aus dem Analyzer
+  // (stutter_analyzer.h, feste sprintf-Formate). Hier in Vorlage + Zahlen zerlegen und
+  // ueber tr() neu formulieren - so werden auch ALTE Berichte uebersetzt (Pruefbericht M15).
+  // Unbekanntes bleibt unveraendert stehen.
+  var EV = [
+    [/^(\d+)% Kernlast im Ruckler-Fenster \(Basis (\d+)%\)$/, '{0}% Kernlast im Ruckler-Fenster (Basis {1}%)'],
+    [/^DPC\/ISR max (\d+)us, Summe (\d+)us im Fenster \(Basis max (\d+)us\)$/, 'DPC/ISR max {0} µs, Summe {1} µs im Fenster (Basis max {2} µs)'],
+    [/^GPU-Takt (\d+) MHz \(Basis (\d+) MHz\)$/, 'GPU-Takt {0} MHz (Basis {1} MHz)'],
+    [/^GPU drosselt: ([A-Za-z-]+) \(Maske (0x[0-9a-fA-F]+)\)$/, 'GPU drosselt: {0} (Maske {1})', true],
+    [/^VRAM-Sprung auf (\d+) MB \(\+(\d+)\)$/, 'VRAM-Sprung auf {0} MB (+{1})'],
+    [/^([\d.]+) MB Disk-I\/O, max\. Latenz (\d+) ms$/, '{0} MB Datenträger-Zugriffe, max. Latenz {1} ms'],
+    [/^Prozess startete ([\d.]+) s vor dem Ruckler$/, 'Prozess startete {0} s vor dem Ruckler'],
+    [/^Kein Systemstoerer im Fenster gefunden/, 'Kein Systemstörer im Fenster gefunden – vermutlich spielintern (z. B. Shader/Streaming)']
+  ];
+  // Sammelnamen nur bei den Arten, deren "Name" kein echter Prozess-/Treibername ist
+  var SAMMEL = { 'GPU-Takteinbruch': 'GPU-Takteinbruch', 'VRAM-Anstieg': 'VRAM-Anstieg',
+    'Datentraeger-Last': 'Datenträger-Last', 'Power-Limit': 'Power-Limit',
+    'Temperatur-Limit': 'Temperatur-Limit', 'Treiber-Limit': 'Treiber-Limit' };
+  function suspectName(kind, name) {
+    if ((kind === 'gpu-throttle' || kind === 'vram' || kind === 'disk') && Object.prototype.hasOwnProperty.call(SAMMEL, name))
+      return tr(SAMMEL[name]);
+    return name || '';
+  }
+  function evidenceText(ev) {
+    var s = String(ev == null ? '' : ev);
+    for (var i = 0; i < EV.length; i++) {
+      var m = s.match(EV[i][0]);
+      if (!m) continue;
+      var nameArg = EV[i][2];
+      return tr(EV[i][1]).replace(/\{(\d)\}/g, function (_, k) {
+        var v = m[+k + 1];
+        return (nameArg && k === '0' && Object.prototype.hasOwnProperty.call(SAMMEL, v)) ? tr(SAMMEL[v]) : v;
+      });
+    }
+    return s;
+  }
+
   // Urteil in Klartext. verdictKey + Zahlen -> Satz; die UI uebersetzt.
   function verdict(r) {
     var n = esc(r.verdictName || ''), h = r.verdictHits | 0, t = r.spikes | 0;
@@ -58,7 +95,7 @@
       case 'clean': return tr('Sauberer Lauf – keine Ruckler über der Schwelle. 👍');
       case 'driver': return tr('Hauptverdächtiger: der Treiber ') + tr('„') + n + tr('“') + tr(' – auffällig bei ') + h + '/' + t + ' ' + tr('Rucklern');
       case 'process': return tr('Hauptverdächtiger: das Programm ') + tr('„') + n + tr('“') + tr(' – auffällig bei ') + h + '/' + t + ' ' + tr('Rucklern');
-      case 'gpu-throttle': return tr('Hauptursache: die Grafikkarte drosselt') + ' (' + n + ') – ' + h + '/' + t;
+      case 'gpu-throttle': return tr('Hauptursache: die Grafikkarte drosselt') + ' (' + esc(suspectName('gpu-throttle', r.verdictName || '')) + ') – ' + h + '/' + t;
       case 'vram': return tr('Hauptverdacht: Grafikspeicher lief voll – bei ') + h + '/' + t + ' ' + tr('Rucklern');
       case 'disk': return tr('Hauptverdacht: Datenträger-Last – bei ') + h + '/' + t + ' ' + tr('Rucklern');
       case 'proc-start': return tr('Hauptverdacht: Programmstarts im Hintergrund') + (n ? ' (' + tr('„') + n + tr('“') + ')' : '') + ' – ' + h + '/' + t;
@@ -169,7 +206,7 @@
     return '<div class="an-agg">' + r.aggregate.map(function (a) {
       var hits = a.hits | 0;
       return '<div class="an-aggrow"><span class="n">' + esc(tr(KIND[a.kind] || a.kind))
-        + (a.name ? ': ' + esc(a.name) : '') + '</span>'
+        + (a.name ? ': ' + esc(suspectName(a.kind, a.name)) : '') + '</span>'
         + '<span class="bar"><i style="width:' + Math.round(hits / mxH * 100) + '%"></i></span>'
         + '<span class="h">' + hits + '×</span></div>';
     }).join('') + '</div>';
@@ -188,6 +225,7 @@
     esc: esc, verdict: verdict, verdictColor: verdictColor,
     drawChart: drawChart, statTiles: statTiles, limitSection: limitSection,
     suspectSection: suspectSection, metaLine: metaLine,
+    suspectName: suspectName, evidenceText: evidenceText,
     KIND: KIND, LIMIT: LIMIT, LIMIT_COL: LIMIT_COL
   };
 })(typeof window !== 'undefined' ? window : this);

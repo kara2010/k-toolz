@@ -2794,6 +2794,8 @@ body.nav-mode .grid-card.nav-focus .grid-cover::after {
   border-radius: 999px; background: rgba(255,255,255,.05);
   border: 1px solid rgba(255,255,255,.12); transition: all .12s; }
 .an-wb-hint::after { content: ' ›'; opacity: .7; }
+button.an-wb-hint { font-family: inherit; cursor: pointer; }
+.an-wb-hint:focus-visible { outline: none; color: #eaf1ff; background: rgba(79,142,247,.22); border-color: rgba(79,142,247,.55); box-shadow: 0 0 0 2px rgba(79,142,247,.35); }
 .an-histrow:hover .an-wb-hint { color: #eaf1ff; background: rgba(79,142,247,.22); border-color: rgba(79,142,247,.55); }
 .an-histrow .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
 .an-hgame { font-weight: 600; flex: 0 0 auto; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
