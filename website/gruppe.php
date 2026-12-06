@@ -10,7 +10,7 @@
 // Selbst hosten: diese Datei auf einen beliebigen PHP-Webspace legen (PHP 7+,
 // curl, Schreibrechte im eigenen Ordner). In StreamToFriend unter Gruppe die URL
 // eintragen - fertig. Es entsteht ein Unterordner "gruppen/" fuer die Raumdaten.
-// Die Raumdateien heissen <CODE>.php und beginnen mit "<?php exit; ?>": ein
+// Die Raumdateien heissen <CODE>.php und beginnen mit einem PHP-exit-Kopf (ROOM_HDR): ein
 // Direktabruf liefert damit auch dann nichts, wenn der Webserver die .htaccess
 // im Datenordner nicht auswertet (nginx, Apache ohne AllowOverride).
 //
