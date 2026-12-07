@@ -17,9 +17,9 @@ $f = isset($_GET['f']) ? (string) $_GET['f'] : '';
 $datei = null; $weg = ''; $ver = '';
 if ($v !== '') {
     if (preg_match('/^\d+\.\d+\.\d+$/', $v) && in_array($f, ['k-toolz.exe', 'lumora-shell.exe'], true)) {
+        // Jeder Client laedt nur die Programmdatei, die sein Manifest nennt (components.json: lumora-shell.exe,
+        // k-toolz-components.json: k-toolz.exe) - ein Update zaehlt so genau einmal, egal was sonst im Ordner liegt
         $datei = "$U/components/$v/$f"; $weg = 'komponenten'; $ver = $v;
-        // Manche Staende (3.2.10) enthalten beide Namen: dann zaehlt nur k-toolz.exe, sonst zaehlte ein Update doppelt
-        if ($f === 'lumora-shell.exe' && is_file("$U/components/$v/k-toolz.exe")) $weg = '';
     }
 } elseif (preg_match('/^[A-Za-z0-9][A-Za-z0-9 ._-]*\.exe$/', $f)) {
     $datei = "$U/$f"; $weg = 'installer';
