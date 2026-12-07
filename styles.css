@@ -2394,6 +2394,8 @@ body:not(.nav-mode) .cover-cell:hover { border-color: #3a3a3a; }
 .update-changelog::-webkit-scrollbar-thumb { background: #2f2f36; border-radius: 3px; }
 
 .changelog-intro { font-size: 13.5px; color: #b6b6c0; line-height: 1.6; margin-bottom: 12px; }
+.changelog-intro.changelog-head { color: #fff; font-weight: 600; font-size: 14px; margin: 20px 0 6px; }   /* Abschnitt je Werkzeug in Release-Notes */
+.changelog-intro.changelog-head:first-child { margin-top: 0; }
 .changelog-list { list-style: none; display: flex; flex-direction: column; gap: 11px; }
 .changelog-list li {
   position: relative;

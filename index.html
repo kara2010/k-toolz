@@ -7038,7 +7038,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           const li = document.createElement('li'); li.textContent = m[1]; ul.appendChild(li)
         } else {
           ul = null
-          const p = document.createElement('p'); p.className = 'changelog-intro'; p.textContent = line; container.appendChild(p)
+          const p = document.createElement('p'); p.className = line.endsWith(':') ? 'changelog-intro changelog-head' : 'changelog-intro'; p.textContent = line; container.appendChild(p)   // "StutterHunter – ...:" = Abschnittsueberschrift
         }
       }
       if (!container.children.length) {
