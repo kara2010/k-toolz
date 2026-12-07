@@ -4088,7 +4088,7 @@ function anSelToggle(file, on) {
   while (anSel.length > 2) anSel.shift()
   anRefreshHistory()
 }
-async function anNote(file, text) { await ipcRenderer.invoke('analyze-note', file, text) }
+async function anNote(file, text) { await ipcRenderer.invoke('analyze-note', file, text); anCmpCache.delete(file) }   // Vergleichskopf zeigt die Notiz
 async function anDelete(file) {
   if (!await lumoraConfirm(window.tr('Diesen Mess-Lauf wirklich löschen?'))) return
   await ipcRenderer.invoke('analyze-delete', file)

@@ -4944,7 +4944,7 @@ static void ensureOsdSetup() {
 // Status/Befunde an UI + Analyse-OSD. Beim Stop wartet sie auf den fertigen Bericht.
 #define TIMER_ANALYZE 119
 static HANDLE g_anShm = nullptr;
-static bool g_anMeasuring = false;
+static std::atomic<bool> g_anMeasuring{ false };   // auch aus dem Slow-Channel-Thread gelesen (analyzeRescueFindings)
 static bool g_anStopping = false;
 static uint64_t g_anTailOff = 0;
 static uint32_t g_anLastFindingPushed = 0;
@@ -5011,7 +5011,7 @@ static void analyzeWriteContext() {
 static void analyzePushStatus() {   // UI-Statuszeile (Reiter) + Analyse-OSD speisen
     uint32_t m[64] = {};
     bool have = anShmRead(m);
-    json st = { {"measuring", g_anMeasuring}, {"stopping", g_anStopping},
+    json st = { {"measuring", g_anMeasuring.load()}, {"stopping", g_anStopping},
                 {"state", have ? (int)m[2] : 0}, {"spikes", have ? (int)m[3] : 0},
                 {"sec", have ? (int)m[12] : 0}, {"avgFps", have ? m[6] / 10.0 : 0},
                 {"medianFt", have ? m[5] / 100.0 : 0}, {"cswPerSec", have ? (int)m[7] : 0},
@@ -5127,7 +5127,7 @@ static void analyzeRescueFindings() {
     { size_t sl = game.find_last_of("\\/"); if (sl != std::string::npos) game = game.substr(sl + 1); }
     json ag = json::array();
     for (size_t i = 0; i < agg.size() && i < 8; ++i) ag.push_back({ {"kind", agg[i].first.first}, {"name", agg[i].first.second}, {"hits", agg[i].second} });
-    json rep = { {"version", 2}, {"incomplete", true}, {"wall", wall}, {"durS", std::round(durS)}, {"pid", 0}, {"frames", 0},
+    json rep = { {"version", 2}, {"incomplete", true}, {"wall", wall}, {"durS", std::ceil(durS)}, {"pid", 0}, {"frames", 0},
                  {"avgFps", 0}, {"p1LowFps", 0}, {"medianFtMs", 0}, {"p99FtMs", 0},
                  {"spikes", (int)fs.size()}, {"spikesPerMin", durS > 0 ? fs.size() * 60.0 / durS : 0.0},
                  {"verdictKey", agg.empty() ? "clean" : agg[0].first.first}, {"verdictHits", agg.empty() ? 0 : agg[0].second},
@@ -7437,7 +7437,11 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "osd-preview-data" && args.size() >= 1 && args[0].is_boolean()) { osdPreviewData(args[0].get<bool>()); return true; }   // PlainOSD-Reiter offen/zu
     if (channel == "analyze-list") {   // Verlauf: alle Berichte mit Kopf-Metadaten (neueste zuerst)
         analyzeRescueFindings();   // liegengebliebene Blackbox zuerst als Bericht sichern (M2)
-        std::lock_guard<std::mutex> lkF(g_anFileMx);   // Slow-Channel: Meta-Cache nie parallel
+        // Eigene Sperre nur fuer den Meta-Cache - NICHT g_anFileMx: das Einlesen vieler Berichte darf den
+        // Messstart im UI-Thread (analyzeRescueFindings) nicht blockieren. Eine gerade geschriebene Datei
+        // parst hoechstens einmal nicht und wird beim naechsten Aufruf nachgeholt (kein Cache-Eintrag).
+        static std::mutex metaMx;
+        std::lock_guard<std::mutex> lkM(metaMx);
         // Meta-Cache je Datei (Groesse+Schreibzeit als Schluessel): v2-Reports sind
         // 1-2 MB gross - ohne Cache parste jede Verlaufs-Anzeige alle Dateien komplett
         // (bei 20 Laeufen spuerbar, bei 100 sekundenlang). Der erste Aufruf nach dem
@@ -7547,6 +7551,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     // Teil-Angaben beim Lauf vermerken (Link + Ruecknahme-Schluessel) - rein lokal.
     if (channel == "analyze-note-share" && args.size() >= 2 && args[1].is_object()) {
         std::wstring fn = anSafeName(args); if (fn.empty()) return false;
+        std::lock_guard<std::mutex> lkF(g_anFileMx);   // wie analyze-note: Lesen-Aendern-Schreiben derselben Datei
         json j = json::parse(readFile(analyzeDirW() + L"\\" + fn), nullptr, false);
         if (!j.is_object()) return false;
         j["share"] = args[1];
@@ -7555,13 +7560,17 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "analyze-unshare" && args.size() >= 1) {
         std::wstring fn = anSafeName(args); if (fn.empty()) return false;
         std::wstring pfad = analyzeDirW() + L"\\" + fn;
-        json j = json::parse(readFile(pfad), nullptr, false);
-        if (!j.is_object() || !j.contains("share")) return false;
-        std::string id = j["share"].value("id", ""), tok = j["share"].value("token", "");
-        if (!id.empty() && !tok.empty())
+        std::string id, tok;
+        {   std::lock_guard<std::mutex> lkF(g_anFileMx);
+            json j = json::parse(readFile(pfad), nullptr, false);
+            if (!j.is_object() || !j.contains("share")) return false;
+            id = j["share"].value("id", ""); tok = j["share"].value("token", ""); }
+        if (!id.empty() && !tok.empty())       // Netz ausserhalb der Dateisperre
             luart::httpGet("https://k-toolz.de/bericht.php?a=del&id=" + id + "&token=" + tok, L"", 15000);
-        j.erase("share");                      // lokal in jedem Fall entfernen: der Nutzer
-        writeFile(pfad, j.dump());             // hat zurueckgezogen, das darf nicht am Netz haengen
+        {   std::lock_guard<std::mutex> lkF(g_anFileMx);   // frisch lesen: eine Notiz von eben bleibt erhalten
+            json j = json::parse(readFile(pfad), nullptr, false);
+            if (j.is_object()) { j.erase("share");     // lokal in jedem Fall entfernen: der Nutzer
+                writeFile(pfad, j.dump()); } }         // hat zurueckgezogen, das darf nicht am Netz haengen
         return true;
     }
     if (channel == "list-gpus") {   // auslesbare GPUs (NVML + ADL), Format {id,label} wie listGpus
@@ -9051,8 +9060,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         {   // Treibertabelle: ohne Rechte liefert Windows meist Basis 0 - dann darf nichts einem
             // Treiber zugeschlagen werden (vorher: alles dem zuletzt sortierten).
             luetw::DriverTable dt; dt.build();
-            const bool okD = dt.size() > 0 ? dt.indexOf(0x10) == -1 : dt.indexOf(0xFFFFF80000001000ull) == -1;
-            char b[160]; sprintf_s(b, "treibertabelle: %zu Eintraege, %zu mit Groesse, Zuordnung ohne Basis %s\n", dt.size(), dt.mitGroesse(), okD ? "ok" : "FEHLER");
+            const bool okD = dt.size() > 0 || dt.indexOf(0xFFFFF80000001000ull) == -1;   // leere Tabelle: nichts zuordnen
+            // Zuordnungslogik mit bekannten Werten: Modul A 0x1000-0x2000 (Groesse bekannt), Modul B ab 0x5000 (Groesse unbekannt)
+            luetw::DriverTable tt; tt.testFuellen({ 0x1000, 0x5000 }, { 0x2000, 0 });
+            const bool okL = tt.indexOf(0x800) == -1 && tt.indexOf(0x1500) == 0 && tt.indexOf(0x1FFF) == 0 && tt.indexOf(0x2000) == -1
+                          && tt.indexOf(0x4FFF) == -1 && tt.indexOf(0x5000) == 1 && tt.indexOf(0x9000) == 1;
+            char b[200]; sprintf_s(b, "treibertabelle: %zu Eintraege, %zu mit Groesse, leere Tabelle %s, Zuordnung/Modulende %s\n", dt.size(), dt.mitGroesse(), okD ? "ok" : "FEHLER", okL ? "ok" : "FEHLER");
             res += b;
         }
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
@@ -9159,7 +9172,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             pruef("Urteil = Hauptverdaechtiger", r.value("verdictKey", "") == "process" && r.value("verdictName", "") == "stoerer.exe" && r.value("verdictHits", 0) == 2,
                   r.value("verdictKey", "") + "/" + r.value("verdictName", "") + "/" + std::to_string(r.value("verdictHits", 0)));
             pruef("Spiel aus context.json", r.value("game", "") == "testspiel.exe", r.value("game", ""));
-            pruef("Dauer = letzter Befund", r.value("durS", 0.0) == 61.0, std::to_string(r.value("durS", 0.0)));
+            pruef("Dauer deckt letzten Befund ab (aufgerundet)", r.value("durS", 0.0) == 62.0, std::to_string(r.value("durS", 0.0)));   // letzter Befund t=61,2 -> Achse bis 62, sonst faellt er hinter das Ende
             pruef("Werkbank-tauglich (ftSeries-Array)", r.contains("ftSeries") && r["ftSeries"].is_array(), "");
         }
         pruef("findings.jsonl danach weg", GetFileAttributesW(jf.c_str()) == INVALID_FILE_ATTRIBUTES, "");

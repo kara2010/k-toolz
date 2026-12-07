@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -169,7 +170,9 @@ public:
         procEv_.reserve(4096); limitsSeries_.reserve(14400);
         SYSTEM_INFO si{}; GetSystemInfo(&si);
         nCores_ = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
-        worker_ = std::thread([this]() {
+        // Abbruch-Handler des Erzeugers erben: unter MSVC gilt std::set_terminate je Thread (M9-Schutz des Brokers)
+        worker_ = std::thread([this, th = std::get_terminate()]() {
+            std::set_terminate(th);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             workerLoop();
         });

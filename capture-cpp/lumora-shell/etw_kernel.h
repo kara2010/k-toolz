@@ -24,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -112,6 +113,10 @@ public:
         if (i >= 0 && i < (int)ends_.size() && ends_[i] && routine >= ends_[i]) return -1;   // hinter dem Modul
         return i;
     }
+    // Nur fuer den Selbsttest: Tabelle mit bekannten Basen/Enden fuellen (aufsteigend sortiert)
+    void testFuellen(const std::vector<uint64_t>& b, const std::vector<uint64_t>& e) {
+        bases_ = b; ends_ = e; names_.assign(b.size(), std::string("test.sys"));
+    }
     size_t mitGroesse() const { size_t n = 0; for (auto e : ends_) if (e) ++n; return n; }
     const std::string& name(int idx) const { static std::string leer = "(unbekannt)"; return (idx >= 0 && idx < (int)names_.size()) ? names_[idx] : leer; }
     size_t size() const { return names_.size(); }
@@ -182,7 +187,9 @@ public:
         consumer_ = OpenTraceW(&lf);
         if (consumer_ == INVALID_PROCESSTRACE_HANDLE) { lastError_ = GetLastError(); stop(); return false; }
 
-        thread_ = std::thread([this]() {
+        // Abbruch-Handler des Erzeugers erben: unter MSVC gilt std::set_terminate je Thread (M9-Schutz des Brokers)
+        thread_ = std::thread([this, th = std::get_terminate()]() {
+            std::set_terminate(th);
             // Konsument bewusst niederprior: ETW puffert kernel-seitig, wir duerfen hinterherlesen
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             ProcessTrace(&consumer_, 1, nullptr, nullptr);

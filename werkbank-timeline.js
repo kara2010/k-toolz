@@ -91,6 +91,11 @@
     this.pyr = s.n > 4096 ? pyramideBauen(s) : [];
     this.tMin = s.n ? s.t[0] : 0;
     this.tMax = s.n ? s.t[s.n - 1] : (r.durS || 1);
+    // Achse nie vor dem letzten Ruckler enden lassen: gerettete Laeufe haben keine Kurve, gedeckelte
+    // (sehr lange) Laeufe eine kuerzere Kurve als die Befunde - die muessen trotzdem sichtbar und klickbar sein
+    var fl = Array.isArray(r.findings) ? r.findings : [];
+    for (var i = 0; i < fl.length; i++) if (typeof fl[i].t === 'number' && fl[i].t > this.tMax) this.tMax = fl[i].t;
+    if (r.ftFull && r.ftFull.truncated) this.tMax = Math.max(this.tMax, r.durS || 0);
     if (this.tMax <= this.tMin) this.tMax = this.tMin + 1;
     this.serieB = null; this.pyrB = null; this.rB = null;
     this.aktiverSpike = null;

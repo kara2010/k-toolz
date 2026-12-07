@@ -348,7 +348,7 @@
     el.className = 'limit ' + String(k).replace('-', '');
     document.getElementById('limitTxt').textContent = txt;
   }
-  let lastSpikes = 0, lastFrameNo = 0, lastDataAt = 0, lastSecSeen = -1;
+  let lastSpikes = 0, lastFrameNo = 0, lastDataAt = -Infinity, lastSecSeen = -1;
   // Neue Messung: Kurve und Zaehler der vorigen leeren (Pruefbericht, Niedrig-Liste). Sonst
   // stand die alte Kurve weiter da, und frameNo begann wieder bei 0 -> keine neuen Punkte,
   // bis der alte Zaehlerstand ueberholt war.

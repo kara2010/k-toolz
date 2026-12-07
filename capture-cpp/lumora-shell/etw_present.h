@@ -10,6 +10,7 @@
 #include <evntcons.h>
 #include <functional>
 #include <string>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -80,7 +81,8 @@ public:
         if (consumer_ == INVALID_PROCESSTRACE_HANDLE) { stop(); return false; }
 
         // ProcessTrace blockiert -> eigener Thread; kehrt zurueck, wenn die Session stoppt.
-        thread_ = std::thread([this]() { ProcessTrace(&consumer_, 1, nullptr, nullptr); });
+        // Abbruch-Handler des Erzeugers erben: unter MSVC gilt std::set_terminate je Thread (M9-Schutz des Brokers)
+        thread_ = std::thread([this, th = std::get_terminate()]() { std::set_terminate(th); ProcessTrace(&consumer_, 1, nullptr, nullptr); });
         return true;
     }
 

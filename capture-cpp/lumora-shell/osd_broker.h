@@ -302,6 +302,7 @@ inline int runAnalyzeBroker() {
     const std::vector<BrokerAdapter> adapters = brokerAdapters();
     std::mutex gpuSelMx; std::string gpuSelName; bool gpuSelNv = true;   // Karte des Spiels fuer den Bericht
     std::thread sensorThr([&]() {
+        std::set_terminate(analyzeTerminate);   // je Thread (MSVC): auch hier verwaiste Sessions beenden
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         LARGE_INTEGER qpf, qpc; QueryPerformanceFrequency(&qpf);
         // PDH-3D-Engine als herstellerunabhaengige GPU-Auslastung (AMD/Intel, und
@@ -455,7 +456,7 @@ inline int runAnalyzeBroker() {
     // ihn fuer tot und meldete den VORIGEN Bericht als Ergebnis.
     mem[2] = 3;
     std::atomic<bool> finRun{ true };
-    std::thread finHb([&]() { while (finRun.load()) { mem[1] = GetTickCount(); Sleep(250); } });
+    std::thread finHb([&]() { std::set_terminate(analyzeTerminate); while (finRun.load()) { mem[1] = GetTickCount(); Sleep(250); } });
     run = false;
     pres.stop(); if (kernelOk) kt.stop(); ana.stop();
     if (sensorThr.joinable()) sensorThr.join();

@@ -453,7 +453,8 @@
     if (!r || typeof r !== 'object' || !Array.isArray(r.ftSeries)) {
       zeigHinweis([tr('Bericht konnte nicht geladen werden.'), file])
       // Kopf und Export nicht beim vorigen Lauf stehen lassen
-      bericht = null; bpZu()
+      bericht = null; berichtFile = null; bpZu()
+      if (vglFile) vglAus()
       document.getElementById('exportKnopf').style.display = 'none'
       document.getElementById('laufName').textContent = tr('Kein Lauf geladen')
       document.getElementById('laufMeta').textContent = ''
@@ -567,7 +568,8 @@
       return '<div class="lauf' + (h.file === berichtFile ? ' aktiv' : '') + '" tabindex="0" data-file="' + LumoraReport.esc(h.file) + '">'
         + '<span class="punkt" style="background:' + col + '"></span>'
         + '<span class="spiel">' + LumoraReport.esc(spiel) + '</span>'
-        + '<span class="kw">' + (h.avgFps || 0).toFixed(0) + ' fps<br>' + (h.spikesPerMin || 0).toFixed(1) + ' ' + tr('R/min') + '</span>'
+        // geretteter Lauf (incomplete): keine Bildrate gemessen - wie im Reiter '–' statt '0 fps'
+        + '<span class="kw">' + (h.incomplete ? '– fps' : (h.avgFps || 0).toFixed(0) + ' fps') + '<br>' + (h.spikesPerMin || 0).toFixed(1) + ' ' + tr('R/min') + '</span>'
         + '<span class="zeit">' + LumoraReport.esc((h.wall || '').replace('T', ' ')) + ' · ' + fmtDauer(h.durS)
         + (h.incomplete ? ' · ⚠ ' + tr('unvollständig') : '')
         + (h.note ? ' · ' + LumoraReport.esc(h.note) : '') + '</span>'
@@ -648,6 +650,7 @@
   let vglFile = null
   async function vglMit(file) {
     if (!/^report-[0-9-]+\.json$/.test(file || '')) return   // wie ladeLauf (Pruefbericht, Niedrig-Liste)
+    if (!bericht) return                          // kein Hauptlauf geladen (z. B. nach Ladefehler): nichts zu vergleichen
     if (file === berichtFile) return              // sich selbst vergleichen ist sinnlos
     if (vglFile === file) { vglAus(); return }    // zweiter Klick schaltet aus
     let rB = null
