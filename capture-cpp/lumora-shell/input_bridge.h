@@ -492,7 +492,11 @@ inline void onRawInput(HRAWINPUT hRaw) {
     std::lock_guard<std::mutex> lk(g_mx);
     if (!deviceMatches(c, g_profile) && !g_monitor.load() && !g_capture.load()) return;
     auto pp = (PHIDP_PREPARSED_DATA)c.prep.data();
-    PCHAR report = (PCHAR)ri->data.hid.bRawData;
+    // Windows kann mehrere Berichte buendeln (dwCount > 1): den NEUESTEN auswerten. Frueher zaehlte nur
+    // der erste, also der aelteste - ein Loslassen hing dann bis zum naechsten Bericht (Pruefbericht 09.12., W9).
+    const DWORD anzahl = ri->data.hid.dwCount;
+    if (!anzahl) return;
+    PCHAR report = (PCHAR)ri->data.hid.bRawData + (size_t)(anzahl - 1) * ri->data.hid.dwSizeHid;
     ULONG repLen = ri->data.hid.dwSizeHid;
     // Achsen (Value-Caps): normalisiert 0..1; Hats (0x39) als Richtungsindex/8, neutral=-1.
     for (auto& vc : c.vcaps) {

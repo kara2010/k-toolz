@@ -114,13 +114,13 @@ inline std::vector<sfs::path> steamLibs() {
     for (auto it = std::sregex_iterator(lib.begin(), lib.end(), pathRe); it != std::sregex_iterator(); ++it) {
         std::string p = (*it)[1]; std::string clean;
         for (size_t i = 0; i < p.size(); ++i) { if (p[i] == '\\' && i + 1 < p.size() && p[i + 1] == '\\') ++i; clean.push_back(p[i]); }
-        libs.push_back(sfs::path(sfs::u8path(clean)) / L"steamapps");
+        try { libs.push_back(sfs::path(sfs::u8path(clean)) / L"steamapps"); } catch (...) {}   // ungueltiges UTF-8 in der vdf: Eintrag auslassen statt werfen (L6)
     }
     return libs;
 }
 
 // AppId zu einer Exe unterhalb steamapps/common/<installdir>/ (acf-Scan wie main.js).
-inline std::string steamAppIdForExe(const std::wstring& exePath) {
+inline std::string steamAppIdForExeRoh(const std::wstring& exePath) {
     std::string p8 = lushell::toUtf8(exePath); for (auto& c : p8) c = (char)tolower((unsigned char)c);
     std::smatch m;
     if (!std::regex_search(p8, m, std::regex(R"(steamapps[\\/]+common[\\/]+([^\\/]+)[\\/])"))) return "";
@@ -141,6 +141,12 @@ inline std::string steamAppIdForExe(const std::wstring& exePath) {
         }
     }
     return "";
+}
+// Nicht werfende Huelle: Verzeichnis-Durchlauf und Pfadumwandlung koennen werfen (Laufwerk weg, kaputte
+// Manifeste). Der Aufrufer bekam dann "Startfehler" bzw. kein Symbol - jetzt gilt das Spiel schlicht als
+// "nicht ueber Steam" (Pruefbericht 09.12., L6).
+inline std::string steamAppIdForExe(const std::wstring& exePath) {
+    try { return steamAppIdForExeRoh(exePath); } catch (...) { return ""; }
 }
 
 // Laeuft das Steam-Spiel laut Steam? (Registry Apps\<id>\Running) 1/0/-1=unbekannt.

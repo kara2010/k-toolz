@@ -828,6 +828,11 @@ static json loadInputProfiles() {
     return j.is_object() ? j : json{ {"profiles", json::object()}, {"gameLinks", json::object()}, {"defaultProfile", nullptr} };
 }
 static std::string g_bridgeAutoGame;   // Spielpfad, der die Bruecke AUTO-aktiviert hat ("" = manuell/aus)
+// Zugriff nur ueber diese beiden: der Merker wird aus UI-Thread, IPC-Worker und Setup-Thread
+// geschrieben/gelesen - als blanke Zeichenkette war das ein Datenrennen (Pruefbericht 09.12., W8).
+static std::mutex g_bridgeAutoMx;
+static void bridgeAutoSet(const std::string& p) { std::lock_guard<std::mutex> lk(g_bridgeAutoMx); g_bridgeAutoGame = p; }
+static bool bridgeAutoIst(const std::string& p) { std::lock_guard<std::mutex> lk(g_bridgeAutoMx); return !g_bridgeAutoGame.empty() && g_bridgeAutoGame == p; }
 // Liefert {id, profile} oder null. Typsicher (lubridge::jStr), weil die Datei von Hand
 // bearbeitet sein kann - der Aufruf laeuft im Spielstart-Timer des UI-Threads.
 static json inputProfileForGame(const std::string& gamePath) {
@@ -853,7 +858,7 @@ static void inputBridgeOnRunning(const std::string& gamePath) {
         if (hit.is_null()) return;
         // requireDevice: bei Spielstart nur aktivieren, wenn das gemappte Lenkrad/Joystick
         // wirklich angeschlossen ist - sonst entstuende grundlos ein zweites XInput-Geraet.
-        if (lubridge::start(hit["profile"], "auto", true, hit["id"].get<std::string>())) g_bridgeAutoGame = gamePath;
+        if (lubridge::start(hit["profile"], "auto", true, hit["id"].get<std::string>())) bridgeAutoSet(gamePath);
     } catch (const std::exception& e) {
         bcLogStream(std::string("input-bridge: Auto-Aktivierung fehlgeschlagen: ") + e.what());
     } catch (...) {
@@ -861,9 +866,9 @@ static void inputBridgeOnRunning(const std::string& gamePath) {
     }
 }
 static void inputBridgeOnEnd(const std::string& gamePath) {
-    if (!g_bridgeAutoGame.empty() && g_bridgeAutoGame == gamePath) {
+    if (bridgeAutoIst(gamePath)) {
         lubridge::stop("spiel-beendet");
-        g_bridgeAutoGame.clear();
+        bridgeAutoSet("");
     }
 }
 
@@ -3196,7 +3201,9 @@ static std::string groupLinkServer(const std::string& text, std::string& linkRel
     linkRelay.clear();
     std::smatch m;
     static const std::regex re("^\\s*(https?)://([A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?)(/(?:[A-Za-z0-9._~-]+/)*)(?:gruppe|stream)\\.php\\?", std::regex::icase);
-    if (!std::regex_search(text, m, re)) return "";
+    // Sehr lange Eingaben (viele Pfadteile) lassen den Regex-Automaten mit error_stack werfen - dann ist
+    // es schlicht kein erkannter Link, keine Ausnahme bis in den Kanal (Pruefbericht 09.12., T6).
+    try { if (!std::regex_search(text, m, re)) return ""; } catch (const std::regex_error&) { return ""; }
     auto lower = [](std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; };
     std::string scheme = lower(m[1]), host = lower(m[2]), path = m[3];
     auto hostOf = [&](const std::string& u) { std::smatch h; static const std::regex rh("^\\s*https?://([^/?#]+)", std::regex::icase); return std::regex_search(u, h, rh) ? lower(h[1]) : std::string(); };
@@ -5429,7 +5436,7 @@ static void ensureVigemSetup() {
         if (ok && g_bridgeStartAfterSetup) {
             json prof; std::string id;
             { std::lock_guard<std::mutex> lk(g_bridgePendingMx); prof = g_bridgePendingProfile; id = g_bridgePendingId; }
-            g_bridgeAutoGame.clear(); aktiviert = lubridge::start(prof, "nach-setup", false, id);
+            bridgeAutoSet(""); aktiviert = lubridge::start(prof, "nach-setup", false, id);
         }
         g_bridgeStartAfterSetup = false;
         // Meldung nach dem TATSAECHLICHEN Ergebnis: frueher hiess es "aktiviert", auch wenn das
@@ -7033,7 +7040,7 @@ static json handleChannel(const std::string& channel, const json& args) {
             if (upd.contains("activeModules")) {   // Name/Icon folgen der Modulwahl; abgeschaltete Module sofort stilllegen
                 applyIdentity(); syncOsdVisibility();
                 if (!moduleActive(s, "stutter")) analyzeStop();
-                if (!moduleActive(s, "wheel")) { g_bridgeAutoGame.clear(); lubridge::stop("modul-aus"); }
+                if (!moduleActive(s, "wheel")) { bridgeAutoSet(""); lubridge::stop("modul-aus"); }
                 sendToUi("app-identity", appIdentityJson());
             }
             // OSD-Einstellung dabei? Overlay-Sichtbarkeit + Konfiguration live nachziehen (wie Electron)
@@ -7774,10 +7781,10 @@ static json handleChannel(const std::string& channel, const json& args) {
         }
         json prof = args.size() >= 1 && args[0].is_object() ? args[0] : json::object();
         std::string id = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
-        g_bridgeAutoGame.clear();                      // manueller Start gehoert dem Nutzer, nicht der Automatik
+        bridgeAutoSet("");                      // manueller Start gehoert dem Nutzer, nicht der Automatik
         return { {"ok", lubridge::start(prof, "manuell", false, id)} };
     }
-    if (channel == "input-bridge-stop") { g_bridgeAutoGame.clear(); lubridge::stop("manuell"); return true; }
+    if (channel == "input-bridge-stop") { bridgeAutoSet(""); lubridge::stop("manuell"); return true; }
     if (channel == "input-bridge-set-profile" && args.size() >= 1 && args[0].is_object()) {
         // Regler-Aenderung live nachziehen - aber nur fuers AKTIVE Profil (args[1] = Profil-ID),
         // sonst bliebe das laufende Pad unangetastet (s. lubridge::setProfile).

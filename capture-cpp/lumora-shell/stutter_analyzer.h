@@ -640,8 +640,17 @@ private:
 // ---- Fensteranalyse: Verdaechtige im +-200-ms-Fenster gegen die 2-s-Baseline ------
 inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
     Finding f; f.id = (uint32_t)findings_.size() + 1; f.t = t; f.ftMs = ftMs; f.medianMs = medMs;
-    const double w0 = t - 0.2, w1 = t + 0.05;          // Fenster: Ursache liegt VOR/IM Spike
-    const double b0 = t - 2.2, b1 = t - 0.2;           // Baseline davor
+    // Fenster: Ursache liegt VOR/IM Spike. t ist das ENDE des langen Bildes, es begann bei t - ftMs.
+    // Das Fenster reicht deshalb bis 0,1 s vor den Beginn (mindestens 0,2 s, hoechstens 2,1 s zurueck).
+    // Frueher fest 0,2 s: bei Haengern ueber 200 ms lag der Beginn - und damit die Ursache (Treiber,
+    // Datentraeger) - ausserhalb und teils sogar in der Vergleichsbasis (Pruefbericht 09.12., S4).
+    // Fuer kurze Ruckler (bis 100 ms) ist alles unveraendert (Fenster 0,25 s).
+    const double spanS = ftMs > 2000.0 ? 2.0 : (ftMs > 0 ? ftMs / 1000.0 : 0.0);
+    const double vorS = spanS + 0.1 > 0.2 ? spanS + 0.1 : 0.2;
+    const double w0 = t - vorS, w1 = t + 0.05;
+    const double b0 = w0 - 2.0, b1 = w0;               // Baseline davor (2 s)
+    const double wDur = w1 - w0, bDur = 2.0;           // Fenster-/Baseline-Laenge (s)
+    const double wFaktor = wDur / 0.25;                // Summen-Schwellen wachsen mit dem Fenster
     char ev[160];
 
     // 1) Prozess-CPU: Bucket-Deltas Fenster vs. Baseline (je PID us aufsummieren)
@@ -657,7 +666,6 @@ inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
         };
         std::vector<std::pair<uint32_t, uint64_t>> wSum, bSum;
         sumBy(wb, wSum); sumBy(bb, bSum);
-        double wDur = 0.25, bDur = 2.0;                  // Fenster-/Baseline-Laenge (s)
         for (auto& [pid, us] : wSum) {
             if (pid == cfg_.targetPid || pid == 4 || pid == 0) continue;   // Spiel/System-Idle nicht verdaechtigen
             uint64_t bUs = 0; for (auto& e : bSum) if (e.first == pid) { bUs = e.second; break; }
@@ -686,10 +694,10 @@ inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
         for (auto& [drv, su] : agg) {
             double bSum = 0, bMax = 0;
             for (auto& d : bd) if (d.driverIdx == drv) { bSum += d.durUs; if (d.durUs > bMax) bMax = d.durUs; }
-            double bScaled = bSum * (0.25 / 2.0);        // Baseline auf Fensterlaenge skaliert
+            double bScaled = bSum * (wDur / bDur);       // Baseline auf Fensterlaenge skaliert
             // Einzel-DPCs unter 1 ms sind Alltag (auch nvlddmkm) - erst ab ~1 ms Einzeldauer
             // oder massiver Fenster-Summe (>3 ms UND 4x Baseline) plausibel rucklerrelevant.
-            if (su.second > 1000.0 || (su.first > 3000.0 && su.first > bScaled * 4)) {
+            if (su.second > 1000.0 || (su.first > 3000.0 * wFaktor && su.first > bScaled * 4)) {
                 std::string nm = cfg_.driverName ? cfg_.driverName(drv) : "(Treiber)";
                 sprintf_s(ev, "DPC/ISR max %.0fus, Summe %.0fus im Fenster (Basis max %.0fus)", su.second, su.first, bMax);
                 f.suspects.push_back({ "driver", nm, ev, (std::min)(1.0, 0.4 + su.second / 1000.0) });
@@ -730,7 +738,7 @@ inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
         disks_.range(w0, w1, wd);
         double bytes = 0, maxLat = 0;
         for (auto& d : wd) { bytes += d.bytes; if (d.latMs > maxLat) maxLat = d.latMs; }
-        if (bytes > 32.0 * 1048576 || maxLat > 50) {
+        if (bytes > 32.0 * 1048576 * wFaktor || maxLat > 50) {
             sprintf_s(ev, "%.1f MB Disk-I/O, max. Latenz %.0f ms", bytes / 1048576, maxLat);
             f.suspects.push_back({ "disk", "Datentraeger-Last", ev, maxLat > 50 ? 0.6 : 0.4 });
         }

@@ -141,7 +141,12 @@ inline bool selfUpdateAt(const std::wstring& self, const std::wstring& quelle, s
     if (src.empty() || mine.empty() || mine == src) return false;
     // Mehrere Broker (FPS, Sensoren, Analyse) koennen gleichzeitig starten: einer tauscht.
     HANDLE mx = CreateMutexW(nullptr, FALSE, L"Local\\KToolzBrokerUpdate");
-    if (mx) WaitForSingleObject(mx, 15000);
+    // Sperre wirklich BESITZEN: frueher wurde das Ergebnis des Wartens ignoriert - nach 15 s liefen zwei
+    // Tausche ungeschuetzt nebeneinander, und ReleaseMutex wurde ohne Besitz gerufen (Pruefbericht 09.12., P9).
+    if (mx) {
+        DWORD w = WaitForSingleObject(mx, 15000);
+        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(mx); log = "Kopie: anderer Tausch laeuft noch - diesmal nicht getauscht"; return false; }
+    }
     bool started = false;
     std::wstring neu = dir + L"\\k-toolz.neu.exe";
     if (fileSha256(self) != src) {   // evtl. hat ein anderer Broker schon getauscht
