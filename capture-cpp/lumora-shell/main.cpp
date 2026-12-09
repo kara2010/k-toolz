@@ -539,7 +539,7 @@ static json fileIconDataUrl(const std::wstring& path) {
 #define TIMER_EXTWATCH 101
 static std::mutex g_launchMx;
 static std::vector<lulaunch::LaunchSession> g_launches;
-static bool g_hdrByLauncher = false;                       // wer HDR gerade verwaltet (Eigen- ODER Fremdstart)
+static std::atomic<bool> g_hdrByLauncher{ false };                       // wer HDR gerade verwaltet (Eigen- ODER Fremdstart)
 static std::vector<std::string> g_activeLaunchExes;        // exe(lower) der Eigenstart-Monitore
 struct ExtSession { std::string gamePath, name; ULONGLONG startTs; int absent; bool hdrOn;
                     HANDLE hProc = nullptr, hWait = nullptr; };   // Exit-Wait wie bei Eigenstarts (sofortige Ende-Erkennung)
@@ -1009,8 +1009,8 @@ static bool istSpielAktiv() {
     {
         std::lock_guard<std::mutex> lk(g_launchMx);
         for (auto& s : g_launches) if (!s.done && s.started) return true;
+        return !g_extSessions.empty();   // unter derselben Sperre lesen (L5)
     }
-    return !g_extSessions.empty();
 }
 static int g_spielAktivGemeldet = -1;   // -1 = noch nie gemeldet -> erster Tick sendet immer
 static void spielAktivPush() {
@@ -1076,7 +1076,7 @@ static void launchEndSession(lulaunch::LaunchSession& s, bool credit) {
     launchDetachHandle(s);
     std::string exeLow = narrow(s.exeName); for (auto& c : exeLow) c = (char)tolower((unsigned char)c);
     g_activeLaunchExes.erase(std::remove(g_activeLaunchExes.begin(), g_activeLaunchExes.end(), exeLow), g_activeLaunchExes.end());   // Watcher darf wieder uebernehmen
-    if (s.useHdr) { lulaunch::setHDR(false); g_hdrByLauncher = false; sendToUi("hdr-status", false); }
+    if (s.useHdr && g_hdrByLauncher) { lulaunch::setHDR(false);   /* nur wenn der Launcher HDR noch verwaltet (nach der 30-s-Freigabe gehoert es wieder dem Nutzer) */ g_hdrByLauncher = false; sendToUi("hdr-status", false); }
     inputBridgeOnEnd(narrow(s.gamePath));
     if (credit && s.startTs) {
         sendToUi("play-session", { {"gamePath", narrow(s.gamePath)}, {"durationMs", (long long)(GetTickCount64() - s.startTs)} });
@@ -1455,11 +1455,15 @@ static bool stunQuery(SOCKET s, const char* host, int port, StunResult& out) {
     unsigned char buf[512];
     int n = recv(s, (char*)buf, sizeof(buf), 0);
     if (n < 24) return false;
+    // Nur die Antwort auf DIESE Anfrage annehmen: Binding Success (0x0101), gleicher Magic Cookie,
+    // gleiche Transaktionskennung - sonst koennte ein fremdes Paket eine falsche Adresse liefern (T7).
+    if (buf[0] != 0x01 || buf[1] != 0x01 || memcmp(buf + 4, req + 4, 16) != 0) return false;
     int off = 20;
     while (off + 4 <= n) {   // XOR-MAPPED-ADDRESS (0x0020) bzw. MAPPED-ADDRESS (0x0001)
         int type = (buf[off] << 8) | buf[off + 1], len = (buf[off + 2] << 8) | buf[off + 3];
         const unsigned char* v = buf + off + 4;
-        if ((type == 0x0020 || type == 0x0001) && len >= 8) {
+        if (off + 4 + len > n) return false;   // Attribut ragt ueber das Paket hinaus: frueher bis zu 8 Byte dahinter gelesen (T7)
+        if ((type == 0x0020 || type == 0x0001) && len >= 8 && v[1] == 0x01) {   // nur IPv4-Familie
             bool x = type == 0x0020;
             out.port = ((v[2] << 8) | v[3]) ^ (x ? 0x2112 : 0);
             unsigned char b[4] = { v[4], v[5], v[6], v[7] };
@@ -2155,7 +2159,7 @@ static std::wstring tempPath(const wchar_t* name) {
 }
 static void bcWriteBitrateControl(int kbit) { writeFile(tempPath(L"k-toolz-bitrate.txt"), std::to_string((std::max)(500, kbit))); }
 static void bcWriteSourceControl(const json& cfg) {
-    writeFile(tempPath(L"k-toolz-source.txt"), (jv(cfg, "mode", "") == "window" && jv(cfg, "hwnd", 0) != 0) ? ("hwnd " + std::to_string(jv(cfg, "hwnd", 0))) : ("monitor " + std::to_string(jv(cfg, "outputIdx", 0))));
+    writeFile(tempPath(L"k-toolz-source.txt"), (jv(cfg, "mode", "") == "window" && jv(cfg, "hwnd", 0LL) != 0) ? ("hwnd " + std::to_string(jv(cfg, "hwnd", 0LL)))   /* 64 Bit wie Startargument - als int kam bei Kennungen ueber 2^31 ein anderer Wert an (T3) */ : ("monitor " + std::to_string(jv(cfg, "outputIdx", 0))));
 }
 static void bcWriteHdrControl() {
     json s = loadSettings();
@@ -4674,8 +4678,9 @@ static json readSenseCpu() {   // CPU-Temp/-Watt vom PawnIO-Broker
     shmWriteApp(g_senseShm, 1);
     SenseShmFull s{};
     bool frisch = shmRead(g_senseShm, s) && s.magic == SENSE_MAGIC && (uint32_t)(now - s.brokerTick) <= 3000;
-    if (frisch && s.tempX10 > 0)
-        return { {"temp", s.tempX10 / 10.0}, {"power", s.powerX10 > 0 ? json(s.powerX10 / 10.0) : json(nullptr)} };
+    // Jeder Wert fuer sich: frueher verwarf eine fehlende Temperatur auch einen gueltigen Verbrauch (P7).
+    if (frisch && (s.tempX10 > 0 || s.powerX10 > 0))
+        return { {"temp", s.tempX10 > 0 ? json(s.tempX10 / 10.0) : json(nullptr)}, {"power", s.powerX10 > 0 ? json(s.powerX10 / 10.0) : json(nullptr)} };
     // Broker weg (beendet/abgestuerzt) waehrend das OSD laeuft: wieder anstossen - vorher geschah
     // das nur ueber den FPS-Pfad und nie, solange FPS ankamen (gedrosselt, siehe brokerSpawnDue)
     if (!frisch) senseEnsure();
@@ -5036,7 +5041,7 @@ static void analyzeWriteContext() {
     DEVMODEW dm{}; dm.dmSize = sizeof(dm);
     if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm))
         ctx["resolution"] = std::to_string(dm.dmPelsWidth) + "x" + std::to_string(dm.dmPelsHeight) + "@" + std::to_string(dm.dmDisplayFrequency);
-    ctx["hdr"] = g_hdrByLauncher;
+    ctx["hdr"] = lulaunch::hdrState().enabled;   // tatsaechlicher Zustand - vorher nur "vom Launcher geschaltet" (S5)
     ctx["streaming"] = g_streamSrvUp;
     RTL_OSVERSIONINFOW vi{ sizeof(vi) };
     { auto f = (LONG(WINAPI*)(RTL_OSVERSIONINFOW*))GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
@@ -5176,6 +5181,7 @@ static void analyzeRescueFindings() {
     DeleteFileW(jf.c_str());
     bcLogStream("analyze: Blackbox einer abgebrochenen Messung gerettet (" + std::to_string(fs.size()) + " Befunde)");
 }
+static uint32_t g_anDeadSince = 0;   // Totmann: seit wann der Broker-Herzschlag fehlt (0 = lebt)
 static void analyzeStartMeasurement() {
     if (g_anMeasuring) return;
     analyzeRescueFindings();   // VOR dem neuen Kontext: context.json gehoert noch zur abgebrochenen Messung
@@ -5188,7 +5194,7 @@ static void analyzeStartMeasurement() {
     { uint32_t n = GetTickCount() | 1; if (n == g_anSid) n += 2; g_anSid = n; }   // neue Sitzung
     anShmWriteApp(1, 0, 0);
     g_anMeasuring = true; g_anStopping = false; g_anErr = 0;
-    g_anSeenAlive = false; g_anStartTick = GetTickCount();   // Totmann erst scharf, wenn der Broker einmal lebte
+    g_anSeenAlive = false; g_anDeadSince = 0; g_anStartTick = GetTickCount();   // Totmann erst scharf, wenn der Broker einmal lebte
     showAnalyzeOsd(true);   // eigenes Analyse-Overlay einblenden (nur waehrend der Messung)
     applyAnalyzeOsdConfig();   // Groesse/Deckkraft/Ecke aus den Settings anwenden
     SetTimer(g_hwnd, TIMER_ANALYZE, 100, nullptr);   // 100ms = Takt des Broker-SHM-Schriebs; 200ms liess jeden 2. Schrieb aus -> ruckelige Kurve
@@ -5318,16 +5324,16 @@ static void analyzeTick() {   // TIMER_ANALYZE (100 ms): Heartbeat, Tail, Status
         // Totmann: Broker lebte, Herzschlag seit 10 s weg (auch waehrend der Auswertung gibt
         // er jetzt Herzschlag, state 3) -> ehrlich ohne Bericht beenden, keinen alten zeigen.
         // Erst SCHARF, wenn der Broker einmal gelebt hat (langsamer Aufgabenstart).
-        static uint32_t deadSince = 0;
+        // g_anDeadSince: je Messung zurueckgesetzt (analyzeStartMeasurement) - als function-static blieb der Stand der vorigen Messung stehen (S6)
         if (g_anSeenAlive && !brokerAlive) {
-            if (!deadSince) deadSince = now;
-            if (now - deadSince > 10000) {
-                deadSince = 0;
+            if (!g_anDeadSince) g_anDeadSince = now;
+            if (now - g_anDeadSince > 10000) {
+                g_anDeadSince = 0;
                 bcLogStream("analyze: Broker-Heartbeat weg - beende Messung (Absturz?)");
                 analyzeFinish(L"", 2);
                 return;
             }
-        } else deadSince = 0;
+        } else g_anDeadSince = 0;
         if (!g_anStopping && !g_anSeenAlive && (uint32_t)(now - g_anStartTick) > 30000) {
             bcLogStream("analyze: Broker kam nicht hoch (30s) - Messung beendet (Aufgabe eingerichtet? schtasks langsam?)");
             analyzeFinish(L"", 1);
@@ -5779,14 +5785,14 @@ static void sendToOsd(const std::string& channel, const json& payload) {   // th
     // Daten/Config an BEIDE Instanzen (Anzeige-Overlay + Edit-Fenster). Das 'osd-edit'-Signal
     // geht NIE hier durch (nur gezielt ans Edit-Fenster) - sonst haengt das Anzeige-Overlay
     // im Edit-Zustand fest (real passiert: Editbar im kleinen Panel, keine Werte mehr).
-    std::string d = m.dump();
+    std::string d = jdump(m);
     postWStr(g_osdHwnd, WM_SHELL_OSDMSG, d);
     postWStr(g_osdEditHwnd, WM_SHELL_OSDMSG, d);
 }
 static void sendToOsdEdit(const std::string& channel, const json& payload) {   // NUR ans Edit-Fenster
     if (!g_osdEditHwnd) return;
     json m = { {"channel", channel}, {"payload", payload} };
-    postWStr(g_osdEditHwnd, WM_SHELL_OSDMSG, m.dump());
+    postWStr(g_osdEditHwnd, WM_SHELL_OSDMSG, jdump(m));
 }
 static void applyOsdConfig() {
     if (!g_osdWv && !g_osdEditWv) return;
@@ -5985,7 +5991,8 @@ static bool g_anHavePanel = false;
 static void sendToAnalyzeOsd(const std::string& channel, const json& payload) {
     if (!g_anOsdHwnd) return;
     json m = { {"channel", channel}, {"payload", payload} };
-    PostMessageW(g_anOsdHwnd, WM_SHELL_OSDMSG, 0, (LPARAM)new std::wstring(widen(m.dump())));
+    auto* w = new std::wstring(widen(m.dump(-1, ' ', false, json::error_handler_t::replace)));
+    if (!PostMessageW(g_anOsdHwnd, WM_SHELL_OSDMSG, 0, (LPARAM)w)) delete w;   // Fenster weg: Text nicht verlieren (S6)
 }
 static void anMakeChildrenClickThrough() {
     if (!g_anOsdHwnd) return;
@@ -6396,7 +6403,8 @@ static ComPtr<ICoreWebView2> g_wbWv;
 static void sendToWerkbank(const std::string& channel, const json& payload) {
     if (!g_wbHwnd) return;
     json m = { {"channel", channel}, {"payload", payload} };
-    PostMessageW(g_wbHwnd, WM_SHELL_OSDMSG, 0, (LPARAM)new std::wstring(widen(m.dump())));
+    auto* w = new std::wstring(widen(m.dump(-1, ' ', false, json::error_handler_t::replace)));
+    if (!PostMessageW(g_wbHwnd, WM_SHELL_OSDMSG, 0, (LPARAM)w)) delete w;   // Fenster weg: Text nicht verlieren (S6)
 }
 static LRESULT CALLBACK wbWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {

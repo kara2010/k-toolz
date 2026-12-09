@@ -850,6 +850,7 @@ inline int runFpsBroker(const std::wstring& binDir) {
     }
     if (netAn) net.stop();
     trace.stop();
+    mem[1] = 0;   // Herzschlag loeschen: ein sofortiger Neustart hielt diesen beendeten Broker sonst noch 2,5 s fuer lebendig und endete selbst (P8)
     UnmapViewOfFile(mem); CloseHandle(shm);
     return 0;
 }
@@ -1009,6 +1010,7 @@ inline int runSensorBroker(const std::wstring& binDir) {
         mem[4] = GetCurrentProcessId(); mem[5] = 0;
     }
     pioClose(h);
+    mem[1] = 0;   // Herzschlag loeschen (wie FPS-Broker): sofortiger Neustart darf nicht an der eigenen Vorgaenger-Spur scheitern (P8)
     UnmapViewOfFile(mem); CloseHandle(shm);
     return 0;
 }

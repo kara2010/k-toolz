@@ -175,6 +175,9 @@ inline Profile parseProfile(const json& p) {
         if (!a.is_object()) continue;
         AxisMap m; m.usagePage = jUsage(a, "usagePage", 1); m.usage = jUsage(a, "usage", 0);
         m.target = tgtFromStr(jStr(a, "target")); m.deadzone = jNum(a, "deadzone", 0.0);
+        // Bereich wie der Regler der Oberflaeche (0..0,9): ein negativer Wert aus einer von Hand
+        // bearbeiteten Datei verschob die Ruhelage (Trigger/Stick standen in Ruhe auf 33 %), 1,0 teilte durch 0 (W10).
+        m.deadzone = m.deadzone < 0 ? 0 : m.deadzone > 0.9 ? 0.9 : m.deadzone;
         m.curve = jNum(a, "curve", 1.0); m.invert = jBool(a, "invert", false);
         readDevTag(a, m.vid, m.pid);
         auto mn = a.find("min"), mx = a.find("max");
@@ -710,17 +713,20 @@ inline bool profileDevicePresent(const Profile& p) {
 // requireDevice=true (automatische Aktivierung): nur mit angeschlossenem Quellgeraet.
 // Der manuelle Weg aus der UI bleibt ohne diese Huerde (Einrichten/Testen).
 inline bool start(const json& profile, const std::string& reason, bool requireDevice = false, const std::string& id = "") {
-    {
-        std::lock_guard<std::mutex> lk(g_mx);
-        g_profile = parseProfile(profile);
-        g_activeId = id;
-    }
+    // Erst pruefen, DANN uebernehmen: frueher wurden Profil und aktive Kennung schon vor der
+    // Geraetepruefung ueberschrieben und beim Abbruch nicht zurueckgenommen - die Vorschau im offenen
+    // Reiter rechnete danach mit dem Spielprofil statt dem angezeigten (W5).
+    Profile neu = parseProfile(profile);
     if (requireDevice) {
-        Profile snap; { std::lock_guard<std::mutex> lk(g_mx); snap = g_profile; }
-        if (!profileDevicePresent(snap)) {
+        if (!profileDevicePresent(neu)) {
             if (g_push) g_push("input-bridge-active", { {"active", false}, {"reason", "quellgeraet-fehlt"} });
             return false;
         }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_profile = std::move(neu);
+        g_activeId = id;
     }
     ensureThread();
     bool ok = vigemStart();

@@ -3531,6 +3531,11 @@ function ibNormalize(pr) {
     const p = out.profiles[id]
     if (!p || typeof p !== 'object') { delete out.profiles[id]; continue }
     for (const k of ['axes', 'buttons', 'axisToButton', 'buttonToAxis']) if (!Array.isArray(p[k])) p[k] = []
+    // Auch die EINTRAEGE pruefen: ein null-Eintrag oder eine Zuordnung ohne Zahl als usage liess
+    // die Tabelle beim Zeichnen abbrechen - der Reiter blieb leer (Pruefbericht 09.12., W10).
+    for (const k of ['axes', 'buttons', 'axisToButton', 'buttonToAxis'])
+      p[k] = p[k].filter(e => e && typeof e === 'object' && !Array.isArray(e) && Number.isFinite(Number(e.usage)))
+    for (const e of p.axisToButton) if (!Number.isFinite(Number(e.threshold))) e.threshold = 0.5
     if (p.device && (typeof p.device !== 'object' || !p.device.vid)) p.device = null
   }
   return out
@@ -7991,11 +7996,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       //    native XInput-Poll im Hauptprozess (funktioniert auch minimiert). Hier
       //    ermitteln wir die Kombi nur noch, um die Navigation nicht auszulösen,
       //    während der Hotkey gedrückt wird.
-      const cMain = appSettingsCache.gamepadHotkey, cOsd = appSettingsCache.gamepadOsdHotkey, cAn = appSettingsCache.gamepadAnalyzeHotkey, cAb = appSettingsCache.gamepadAbHotkey
-      const comboDown = (cMain && cMain.length && cMain.every(i => b[i] && b[i].pressed)) ||
-                        (cOsd && cOsd.length && cOsd.every(i => b[i] && b[i].pressed)) ||
-                        (cAn && cAn.length && cAn.every(i => b[i] && b[i].pressed)) ||
-                        (cAb && cAb.length && cAb.every(i => b[i] && b[i].pressed))
+      // ALLE Gamepad-Hotkeys aus GP_SLOTS (eine Quelle): frueher standen hier vier Namen von Hand,
+      // der spaeter dazugekommene Profil-Hotkey fehlte - seine Knoepfe loesten bei fokussiertem
+      // Fenster zusaetzlich ihre Einzelaktion aus (Pruefbericht 09.12., P4).
+      const gpKombis = Object.values(GP_SLOTS).map(s => appSettingsCache[s.key]).filter(c => Array.isArray(c) && c.length)
+      const comboDown = gpKombis.some(c => c.every(i => b[i] && b[i].pressed))
 
       // 2b) LB/RB = Reiter blättern. Läuft VOR dem Kombi-Guard, damit auch die Loslass-Flanke
       //     erkannt wird. Geschaltet wird beim Loslassen und nur, wenn währenddessen keine Kombi
@@ -8017,11 +8022,10 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       //     Vorgabe ist leer, weshalb es beim Testen nie auffiel.
       //     Muss VOR dem Kombi-Guard stehen: solange die Kombi gedrückt ist, kehrt die
       //     Funktion unten um, und die Loslass-Flanke käme nie hier an.
-      const hkAlle = new Set([...(cMain || []), ...(cOsd || []), ...(cAn || []), ...(cAb || [])])
+      const hkAlle = new Set(gpKombis.flat())
       // Ein Hotkey aus EINEM Knopf ist der Knopf selbst - der darf nie zusätzlich
       // seine Einzelaktion auslösen.
-      const nurHotkey = new Set(
-        [cMain, cOsd, cAn].filter(c => Array.isArray(c) && c.length === 1).map(c => c[0]))
+      const nurHotkey = new Set(gpKombis.filter(c => c.length === 1).map(c => c[0]))
       if (document.hasFocus()) {
         for (const [idx, nm, fn] of GP_TAPS) {
           if (!hkAlle.has(idx)) continue
