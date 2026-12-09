@@ -39,6 +39,7 @@
 #include <sstream>
 #include "WebView2.h"
 #include "json.hpp"
+#include "json_safe.h"
 #include "scan_games.h"
 #include "artwork.h"
 #include "launch_game.h"
@@ -132,6 +133,16 @@ static std::string readFileZustand(const std::wstring& p, int& zustand) {
     }
 }
 static void bcLogStream(const std::string& msg);       // Definition beim Streaming-Modul
+// Thread mit Fangnetz: eine C++-Ausnahme, die aus einem std::thread entweicht, beendet den
+// ganzen Prozess (std::terminate). Alle Hintergrund-Threads der Shell starten deshalb hierueber;
+// die Ausnahme wird protokolliert, der Thread endet, die App laeuft weiter.
+template <class F> static std::thread fadenStart(F f) {
+    return std::thread([f = std::move(f)]() mutable {
+        try { f(); }
+        catch (const std::exception& ex) { bcLogStream(std::string("thread: Ausnahme abgefangen: ") + ex.what()); }
+        catch (...) { bcLogStream("thread: unbekannte Ausnahme abgefangen"); }
+    });
+}
 static std::string narrow(const std::wstring& w);      // Definition weiter unten
 // Zielordner sicherstellen. GRUNDFEHLER seit dem nativen Umbau: dataDir() liefert nur
 // einen Pfad - ANGELEGT hat %APPDATA%\lumora niemand. Die Electron-Version tat das
@@ -336,7 +347,7 @@ static HICON appIcon(const json& s, int cx) {
 // 'language' (de/en/auto); bei auto die Windows-Anzeigesprache - wie lumoraLangEffective()
 // in index.html, nur ohne localStorage.
 static std::wstring uiLang() {
-    std::string l = loadSettings().value("language", "auto");
+    std::string l = jv(loadSettings(), "language", "auto");
     if (l == "de" || l == "en") return widen(l);
     return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN ? L"de" : L"en";
 }
@@ -349,7 +360,7 @@ static json appIdentityJson() {
     return { {"name", narrow(appDisplayName(s))}, {"suite", narrow(kSuiteName)}, {"modules", activeModules(s)},
              {"sole", d ? d->key : ""}, {"icon", d ? d->iconPng : "k-toolz"}, {"version", shellVersion()},
              {"startMode", g_startMode},
-             {"welcome", s.value("ktoolzWelcomePending", false) && !s.value("ktoolzWelcomeShown", false)} };
+             {"welcome", jv(s, "ktoolzWelcomePending", false) && !jv(s, "ktoolzWelcomeShown", false)} };
 }
 // Installer -> Shell: Modulwahl aus HKCU\Software\K-Toolz uebernehmen. "InstallModules"
 // (Erstinstallation; greift nur, solange activeModules noch fehlt) und "AddModules"
@@ -746,7 +757,7 @@ static json opFuerUi(const json& p) {
 static void opMelden(const json& p) { sendToUi("osd-profiles", opFuerUi(p)); }
 static std::string opAktivName() {
     json p = g_opCache.is_object() ? g_opCache : opLaden(); std::string a = osdprof::str(p, "aktiv");
-    return osdprof::hat(p, a) ? p["profile"][a].value("name", a) : std::string();
+    return osdprof::hat(p, a) ? jv(p["profile"][a], "name", a) : std::string();
 }
 // Arbeitskopie -> aktives Profil. Nach JEDER Aenderung an den osd*-Darstellungsschluesseln.
 static void opSync() {
@@ -771,13 +782,13 @@ static void opWechsel(const std::string& id, bool vonHand, bool sichern, bool hi
     applyOsdConfig();
     sendToUi("osd-settings-changed", nullptr);
     opMelden(p);
-    if (hinweis) sendToOsd("osd-toast", p["profile"][id].value("name", id));
+    if (hinweis) sendToOsd("osd-toast", jv(p["profile"][id], "name", id));
 }
 static void opNaechstes(int dir, bool perHotkey) {
     json p = opLaden(); std::string a = osdprof::str(p, "aktiv");
     std::string n = osdprof::schritt(p, a, dir);
     if (n != a) opWechsel(n, true, true, perHotkey);
-    else if (perHotkey) sendToOsd("osd-toast", p["profile"][a].value("name", a));
+    else if (perHotkey) sendToOsd("osd-toast", jv(p["profile"][a], "name", a));
     if (perHotkey) opOverlayKurzZeigen();   // Overlay aus? Dann kurz zeigen - sonst sieht man nach dem Hotkey nichts
 }
 // Automatik: haengt am 2-s-Fremdstart-Takt (extWatchTick), kein eigener Takt. Ein verknuepftes
@@ -791,7 +802,7 @@ static void opAutomatikTick(const std::set<std::string>& running) {
     json e = osdprof::automatik(p, running, g_opVorher, aktivExe);
     g_opVorher = running;
     if (e.is_null() || !moduleActive(loadSettings(), "osd")) return;
-    std::string exe = e.value("exe", ""), id = e.value("id", "");
+    std::string exe = jv(e, "exe", ""), id = jv(e, "id", "");
     if (exe.empty()) { g_opAuto.clear(); opWechsel(osdprof::str(p, "grund"), false, true, false); }
     else { g_opAuto = "exe:" + exe; opWechsel(id, false, true, true); }
 }
@@ -823,7 +834,7 @@ static void inputBridgeOnRunning(const std::string& gamePath) {
     // Laeuft aus WM_TIMER (launchTick/extWatchTick) ohne umgebendes try/catch: eine Ausnahme
     // (kaputte Profildatei, Speicher) darf hier nicht die App beenden.
     try {
-        { json s = loadSettings(); if (!moduleActive(s, "wheel") || !s.value("inputBridgeAutoActivate", true)) return; }   // Modul WheelToPad aus = nie automatisch
+        { json s = loadSettings(); if (!moduleActive(s, "wheel") || !jv(s, "inputBridgeAutoActivate", true)) return; }   // Modul WheelToPad aus = nie automatisch
         if (lubridge::g_feeding.load()) return;        // manuell/anderes Spiel aktiv -> nicht anfassen
         if (!lubridge::busInstalled()) return;         // Setup nie automatisch anstossen (kein UAC ohne Klick)
         json hit = inputProfileForGame(gamePath);
@@ -916,7 +927,7 @@ static void extWatchTick() {
     if (running.empty()) return;                      // Scan-Aussetzer -> nichts beenden
     // 1) Neue fremd gestartete Bibliotheksspiele erkennen
     for (auto& g : readLibraryGames()) {
-        std::string p = g.value("path", ""); if (p.empty()) continue;
+        std::string p = jv(g, "path", ""); if (p.empty()) continue;
         std::string exe; std::string plow = p; for (auto& c : plow) c = (char)tolower((unsigned char)c);
         if (plow.size() > 4 && plow.rfind(".exe") == plow.size() - 4) { size_t sl = p.find_last_of("\\/"); exe = plow.substr(sl == std::string::npos ? 0 : sl + 1); }
         else if (plow.size() > 4 && plow.rfind(".lnk") == plow.size() - 4) {
@@ -938,10 +949,10 @@ static void extWatchTick() {
             std::wstring wp = widen(p); size_t sl = wp.find_last_of(L"\\/");
             if (sl != std::wstring::npos && !lulaunch::processFromFolder(widen(exe), wp.substr(0, sl))) continue;
         }
-        ExtSession s{ p, g.value("name", ""), GetTickCount64(), 0, false };
-        lulaunch::playLog(dataDir(), "EXTERN erkannt: " + exe + " (" + s.name + ") hdr=" + (g.value("hdr", false) ? "true" : "false"));
+        ExtSession s{ p, jv(g, "name", ""), GetTickCount64(), 0, false };
+        lulaunch::playLog(dataDir(), "EXTERN erkannt: " + exe + " (" + s.name + ") hdr=" + (jv(g, "hdr", false) ? "true" : "false"));
         // HDR wie beim Eigenstart - nur wenn nicht schon eine andere Session HDR verwaltet
-        if (g.value("hdr", false) && !g_hdrByLauncher && !lulaunch::hdrState().enabled) {   // schon an -> Nutzer-Zustand, nicht verwalten
+        if (jv(g, "hdr", false) && !g_hdrByLauncher && !lulaunch::hdrState().enabled) {   // schon an -> Nutzer-Zustand, nicht verwalten
             lulaunch::setHDR(true); g_hdrByLauncher = true; s.hdrOn = true;
             sendToUi("hdr-status", true);
         }
@@ -1145,7 +1156,7 @@ static json launchGame(const json& args) {
         for (auto& s : g_launches) if (!s.done && (s.started || !s.reenabled)) { runningPath = narrow(s.gamePath); break; }
         if (runningPath.empty()) for (auto& [k, es] : g_extSessions) { runningPath = es.gamePath; break; }
         if (!runningPath.empty()) {
-            std::string nm; for (auto& g : readLibraryGames()) if (g.value("path", "") == runningPath) { nm = g.value("name", ""); break; }
+            std::string nm; for (auto& g : readLibraryGames()) if (jv(g, "path", "") == runningPath) { nm = jv(g, "name", ""); break; }
             lulaunch::playLog(dataDir(), "LAUNCH abgelehnt - es laeuft bereits: " + runningPath);
             return { {"success", false}, {"error", "\"" + (nm.empty() ? runningPath : nm) + "\" laeuft bereits - bitte zuerst beenden."} };
         }
@@ -1292,7 +1303,7 @@ static bool bcActive() { return bcBool("active", false); }
 // Schreibt nur, wenn die Sitzung noch dieselbe ist (Router-Phase/IP-Waechter nach Stopp+Start).
 static bool bcSetIfGen(unsigned gen, const json& patch) {
     BC_LOCK;
-    if (g_bcGen.load() != gen || !g_bcState.value("active", false)) return false;
+    if (g_bcGen.load() != gen || !jv(g_bcState, "active", false)) return false;
     for (auto& [k, v] : patch.items()) g_bcState[k] = v;
     return true;
 }
@@ -1509,15 +1520,15 @@ static bool bcIsDead(const std::string& ip);   // tote Kandidaten (Definition be
 static json runConnectivityTest() {
     json steps = json::array();
     json nat = detectNat();
-    if (!nat.value("ok", false)) {
+    if (!jv(nat, "ok", false)) {
         steps.push_back({ {"key","ip"},{"state","error"},{"label","\xC3\x96""ffentliche Adresse"},{"detail","Keine Antwort vom STUN-Server \xE2\x80\x93 ausgehendes UDP scheint blockiert (Firewall/Netzwerk). Streaming ist so nicht m\xC3\xB6glich."} });
         return { {"verdict","error"}, {"steps", steps} };
     }
-    std::string ip = nat.value("ip", "");
+    std::string ip = jv(nat, "ip", "");
     // Carrier-NAT sieht man NICHT an der STUN-Adresse (die ist immer oeffentlich), sondern daran, dass
     // der Router eine andere WAN-Adresse meldet (meist 100.64.0.0/10) als das Internet sieht.
     std::string routerIp = luupnp::getExternalIp();
-    bool cgn = nat.value("cgn", false) || nat.value("priv", false) || bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != ip);
+    bool cgn = jv(nat, "cgn", false) || jv(nat, "priv", false) || bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != ip);
     std::string v6 = luupnp::publicIPv6();
     bool v6Ok = false;
     // Laeuft gerade ein Stream, belegt er dieselben Ports: eine Probe-Freigabe mit anschliessendem
@@ -1525,14 +1536,14 @@ static json runConnectivityTest() {
     // Freigaben des Streams. Dann gilt das Ergebnis des laufenden Streams statt einer Probe.
     bool streamLaeuft = false, streamV4 = false, streamV6 = false;
     { BC_LOCK;
-      streamLaeuft = g_bcState.value("active", false); streamV4 = g_bcV4Mapped; streamV6 = !g_bcPinholeIds.empty(); }
+      streamLaeuft = jv(g_bcState, "active", false); streamV4 = g_bcV4Mapped; streamV6 = !g_bcPinholeIds.empty(); }
     if (streamLaeuft) v6Ok = !v6.empty() && streamV6;
     else if (!v6.empty()) { std::string id = luupnp::addPinhole(v6, MTX_ICE_UDP, "UDP"); if (!id.empty()) { v6Ok = true; luupnp::deletePinhole(id); } }
     if (cgn) {
         if (v6Ok) steps.push_back({ {"key","ip"},{"state","warn"},{"label","\xC3\x96""ffentliche IPv4"},{"detail","Kein eigenes \xC3\xB6""ffentliches IPv4 (DS-Lite / Carrier-NAT: Router " + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + "). Das ist aber ok \xE2\x80\x93 \xC3\xBC""ber IPv6 (siehe unten) bist du trotzdem direkt erreichbar."} });
         else steps.push_back({ {"key","ip"},{"state","error"},{"label","\xC3\x96""ffentliche IPv4"},{"detail","Dein Anschluss hat keine eigene \xC3\xB6""ffentliche IPv4 (DS-Lite / Carrier-NAT: Router " + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + ") und auch kein nutzbares IPv6. Direktes Streaming ist so nicht m\xC3\xB6glich \xE2\x80\x93 ein Relay-Server w\xC3\xA4re n\xC3\xB6tig, oder beim Provider echtes IPv4 anfragen (oft kostenlos)."} });
     } else steps.push_back({ {"key","ip"},{"state","ok"},{"label","\xC3\x96""ffentliche IPv4"},{"detail", ip} });
-    if (nat.value("symmetric", false))
+    if (jv(nat, "symmetric", false))
         steps.push_back({ {"key","nat"},{"state","warn"},{"label","NAT-Typ"},{"detail","Symmetrisches NAT \xE2\x80\x93 manche Zuschauer erreichen dich evtl. nur \xC3\xBC""ber eine feste Portfreigabe oder einen Relay."} });
     else steps.push_back({ {"key","nat"},{"state","ok"},{"label","NAT-Typ"},{"detail","Cone-NAT \xE2\x80\x93 direkte Verbindung m\xC3\xB6glich."} });
     bool tcpOk = false, udpOk = false;
@@ -1554,7 +1565,7 @@ static json runConnectivityTest() {
         steps.push_back({ {"key","ipv6"},{"state","warn"},{"label","IPv6-Direktweg"},{"detail","Globales IPv6 ist da, aber die Firewall l\xC3\xA4sst sich nicht automatisch \xC3\xB6""ffnen. " + (luupnp::routerName().empty() ? "" : ("Router: " + luupnp::routerName() + ". ")) + "Erlaube im Router die selbstst\xC3\xA4ndigen (IPv6-)Freigaben f\xC3\xBCr diesen PC."} });
     else steps.push_back({ {"key","ipv6"},{"state","warn"},{"label","IPv6-Direktweg"},{"detail","Kein globales IPv6 an diesem Anschluss \xE2\x80\x93 dieser Weg steht nicht zur Verf\xC3\xBC""gung."} });
     bool hasError = false, hasWarn = false;
-    for (auto& st : steps) { if (st.value("state", "") == "error") hasError = true; if (st.value("state", "") == "warn") hasWarn = true; }
+    for (auto& st : steps) { if (jv(st, "state", "") == "error") hasError = true; if (jv(st, "state", "") == "warn") hasWarn = true; }
     return { {"verdict", hasError ? "error" : hasWarn ? "warn" : "ok"}, {"publicIp", ip}, {"steps", steps} };
 }
 
@@ -1743,8 +1754,8 @@ static void bcSyncDoorman() {   // pending-Anfragen ans Freigabefenster; zeigen 
 static std::string bcApproveGate(const std::string& vid, const std::string& nameRaw) {
     if (!vidGueltig(vid)) return "denied";   // nur [a-zA-Z0-9]{1,32} - landet in Einstellungen und UI-Listen
     json s = loadSettings();
-    if (s.value("streamBanned", json::object()).contains(vid)) return "banned";     // dauerhaft gesperrt
-    if (s.value("streamRegulars", json::object()).contains(vid)) return "granted";  // Stammgast
+    if (jv(s, "streamBanned", json::object()).contains(vid)) return "banned";     // dauerhaft gesperrt
+    if (jv(s, "streamRegulars", json::object()).contains(vid)) return "granted";  // Stammgast
     std::lock_guard<std::mutex> lk(g_doorMx);
     auto it = g_knocks.find(vid);
     if (it != g_knocks.end() && it->second.status == "granted") return "granted";
@@ -1772,8 +1783,8 @@ static std::string bcApproveGate(const std::string& vid, const std::string& name
 // (rtc::IceServer wirft, HTTP 500), mehrzeilige/gequotete Eingaben brachen das YAML.
 // Rueckgabe "" = TURN aus oder Eingabe unbrauchbar (dann wird gar kein TURN-Server gemeldet).
 static std::string bcTurnUrl(const json& s) {
-    std::string u = s.value("streamTurnUrl", "");
-    if (!s.value("streamTurnEnabled", false)) return "";
+    std::string u = jv(s, "streamTurnUrl", "");
+    if (!jv(s, "streamTurnEnabled", false)) return "";
     while (!u.empty() && isspace((unsigned char)u.back())) u.pop_back();
     while (!u.empty() && isspace((unsigned char)u.front())) u.erase(u.begin());
     if (u.empty()) return "";
@@ -1858,14 +1869,14 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
         // Zugangsdaten des eigenen TURN-Servers bei eingeschaltetem Tuersteher nur an Quellen, die ihn
         // bestanden haben (bzw. lokal) - vorher bekam sie jeder, der 8787 erreichte.
         bool turnErlaubt = !turl.empty();
-        if (turnErlaubt && !loopSrc && s.value("streamDoorman", false)) { BC_LOCK; turnErlaubt = g_grantedIps.count(rq.clientIp) > 0; }
+        if (turnErlaubt && !loopSrc && jv(s, "streamDoorman", false)) { BC_LOCK; turnErlaubt = g_grantedIps.count(rq.clientIp) > 0; }
         if (turnErlaubt) {   // WebRTC verlangt bei turn: IMMER username+credential (Platzhalter bei auth-los)
-            std::string tu = s.value("streamTurnUser", ""), tp = s.value("streamTurnPass", "");
+            std::string tu = jv(s, "streamTurnUser", ""), tp = jv(s, "streamTurnPass", "");
             ice.push_back({ {"urls", turl}, {"username", tu.empty() ? "k-toolz" : tu}, {"credential", tp.empty() ? "k-toolz" : tp} });
         }
         json reach = bcReachInfo(); reach["turn"] = turnErlaubt;
-        json cfg = { {"buffer", (std::max)(0, s.value("streamBufferMs", 120))}, {"iceServers", ice},
-                     {"forceRelay", turnErlaubt && s.value("streamTurnForce", false)},
+        json cfg = { {"buffer", (std::max)(0, jv(s, "streamBufferMs", 120))}, {"iceServers", ice},
+                     {"forceRelay", turnErlaubt && jv(s, "streamTurnForce", false)},
                      // Erreichbarkeit des Streamers (gemessen, s. Router-Phase): der Player erklaert damit einem
                      // Zuschauer ohne IPv6 ehrlich, warum nichts kommt, statt endlos "Verbinde..." zu zeigen.
                      {"reach", reach} };
@@ -1899,7 +1910,7 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
             if (!vid.empty()) { BC_LOCK; if (g_blockedVids.count(vid)) { rs.status = 403; rs.body = "blocked"; return rs; } }
         }
         // Tuersteher: POST braucht HMAC-Nachweis der Vermittlung (?sig2=&ts=) + individuelle Freigabe (?vid=).
-        if (isOffer && !local && loadSettings().value("streamDoorman", false)) {
+        if (isOffer && !local && jv(loadSettings(), "streamDoorman", false)) {
             if (!bcVerifyDoormanSig(rq.body, queryRaw(rq.query, "sig2"), queryRaw(rq.query, "ts"), vid, nameDec)) { rs.status = 401; rs.body = "unauthorized"; return rs; }
             std::string gate = bcApproveGate(vid, nameDec);
             if (gate != "granted") { rs.status = 403; rs.body = gate; return rs; }
@@ -1908,7 +1919,7 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
         if (isOffer && !local) {   // Diagnose: welche Adressfamilien bietet der Zuschauer an?
             bool hasV4 = false, hasV6 = false;
             std::string sum = bcSdpCandidateSummary(rq.body, hasV4, hasV6);
-            json ri = bcReachInfo(); bool onlyV6 = ri.value("v6", false) && !ri.value("v4", false);
+            json ri = bcReachInfo(); bool onlyV6 = jv(ri, "v6", false) && !jv(ri, "v4", false);
             bcLogStream("whep: zuschauer " + rq.clientIp + " (" + bcUaShort(rq.headers.count("user-agent") ? rq.headers.at("user-agent") : "") + ") kandidaten " + sum
                 + ((onlyV6 && !hasV6 && bcTurnUrl(loadSettings()).empty()) ? " -> KEIN GEMEINSAMER WEG: Streamer nur per IPv6 erreichbar, Zuschauer ohne IPv6-Kandidat" : ""));
         }
@@ -1989,8 +2000,8 @@ static const int BC_ADAPT_F[] = { 100, 70, 50, 35, 24, 16 };   // Stufen-Faktore
 // Gemessene Erreichbarkeit des Streamers fuer /cfg und das Zuschauer-Protokoll (Router-Phase setzt sie).
 static json bcReachInfo() {
     BC_LOCK;
-    return { {"known", !g_bcState.value("opening", true)}, {"v4", g_bcState.value("reachV4", false)},
-             {"v6", g_bcState.value("reachV6", false)}, {"cgn", g_bcState.value("cgn", false)} };
+    return { {"known", !jv(g_bcState, "opening", true)}, {"v4", jv(g_bcState, "reachV4", false)},
+             {"v6", jv(g_bcState, "reachV6", false)}, {"cgn", jv(g_bcState, "cgn", false)} };
 }
 // serial: eindeutige Nummer je Start. Watch-Threads arbeiten mit einem EIGENEN Duplikat des
 // Prozess-Handles (DuplicateHandle) und erkennen "ihren" Prozess an serial - vorher schlossen
@@ -2075,7 +2086,7 @@ static bool bcAddPinholes(const std::string& primary, std::vector<std::string>& 
 // ueberlebte, im Router stehen). Netzaufrufe ausserhalb der Sperre.
 static bool bcAdoptPinholes(unsigned gen, const std::vector<std::string>& ids, bool setAt) {
     bool ok;
-    { BC_LOCK; ok = g_bcGen.load() == gen && g_bcState.value("active", false);
+    { BC_LOCK; ok = g_bcGen.load() == gen && jv(g_bcState, "active", false);
       if (ok) { g_bcPinholeIds.insert(g_bcPinholeIds.end(), ids.begin(), ids.end()); if (setAt) g_bcPinholeSetAt = GetTickCount64(); } }
     if (!ok) for (auto& id : ids) luupnp::deletePinhole(id);
     return ok;
@@ -2089,7 +2100,7 @@ static void bcMapV4(unsigned gen, bool& tcpOk, bool& udpOk) {
     tudp.join();
     if (!tcpOk && !udpOk) return;
     bool ok;
-    { BC_LOCK; ok = g_bcGen.load() == gen && g_bcState.value("active", false); if (ok) { g_bcV4Mapped = true; g_bcV4MappedAt = GetTickCount64(); } }
+    { BC_LOCK; ok = g_bcGen.load() == gen && jv(g_bcState, "active", false); if (ok) { g_bcV4Mapped = true; g_bcV4MappedAt = GetTickCount64(); } }
     if (!ok) { luupnp::unmapPort(BROADCAST_PORT, "TCP"); luupnp::unmapPort(MTX_ICE_UDP, "UDP"); }
 }
 #define TIMER_IPWATCH 109   // IP-Wechsel-Watcher (5 min): Zwangstrennung/IP-Wechsel nachziehen + Lease-Erneuerung
@@ -2129,12 +2140,12 @@ static std::wstring tempPath(const wchar_t* name) {
 }
 static void bcWriteBitrateControl(int kbit) { writeFile(tempPath(L"k-toolz-bitrate.txt"), std::to_string((std::max)(500, kbit))); }
 static void bcWriteSourceControl(const json& cfg) {
-    writeFile(tempPath(L"k-toolz-source.txt"), (cfg.value("mode", "") == "window" && cfg.value("hwnd", 0) != 0) ? ("hwnd " + std::to_string(cfg.value("hwnd", 0))) : ("monitor " + std::to_string(cfg.value("outputIdx", 0))));
+    writeFile(tempPath(L"k-toolz-source.txt"), (jv(cfg, "mode", "") == "window" && jv(cfg, "hwnd", 0) != 0) ? ("hwnd " + std::to_string(jv(cfg, "hwnd", 0))) : ("monitor " + std::to_string(jv(cfg, "outputIdx", 0))));
 }
 static void bcWriteHdrControl() {
     json s = loadSettings();
-    int mode = (std::max)(0, (std::min)(3, s.value("streamHdrMode", 0)));
-    double exp = (std::max)(0.05, (std::min)(3.0, s.value("streamHdrExposure", 0.3937)));
+    int mode = (std::max)(0, (std::min)(3, jv(s, "streamHdrMode", 0)));
+    double exp = (std::max)(0.05, (std::min)(3.0, jv(s, "streamHdrExposure", 0.3937)));
     char buf[32]; sprintf_s(buf, "%d %.4f", mode, exp);
     writeFile(tempPath(L"k-toolz-hdr.txt"), buf);
 }
@@ -2233,7 +2244,7 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
     childJobAdd(pi.hProcess);   // stirbt mit der Shell - auch bei Absturz/Task-Manager (s. childJobEnsure)
     cp.proc = pi.hProcess; cp.outRd = rd; cp.pid = pi.dwProcessId; cp.intentional = false; cp.serial = ++g_childSerial;
     std::string pfx = logPrefix;
-    std::thread([rd, pfx]() {   // Ausgaben zeilenweise ins Log (wie die on-data-Handler)
+    fadenStart([rd, pfx]() {   // Ausgaben zeilenweise ins Log (wie die on-data-Handler)
         try {
             std::string acc; char buf[2048]; DWORD got = 0;
             while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got) {
@@ -2246,11 +2257,11 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
                     if (!line.empty()) bcLogStream(pfx + line);
                     // Quelle liefert kein Bild (Fenster minimiert) / wieder da: Hinweis im Stream-Tab (s. index.html sourceIdle)
                     if (pfx == "nat: " && line.rfind("SOURCE: kein Bild", 0) == 0) {
-                        { BC_LOCK; if (!g_bcState.value("active", false)) continue; g_bcState["sourceIdle"] = true; g_bcState["sourceMinimized"] = line.find("minimiert") != std::string::npos; }
+                        { BC_LOCK; if (!jv(g_bcState, "active", false)) continue; g_bcState["sourceIdle"] = true; g_bcState["sourceMinimized"] = line.find("minimiert") != std::string::npos; }
                         bcPushState();
                     }
                     if (pfx == "nat: " && line.rfind("SOURCE: Bild wieder da", 0) == 0) {
-                        { BC_LOCK; if (!g_bcState.value("active", false)) continue; g_bcState["sourceIdle"] = false; }
+                        { BC_LOCK; if (!jv(g_bcState, "active", false)) continue; g_bcState["sourceIdle"] = false; }
                         bcPushState();
                     }
                     // Faehigkeitsmeldung des Capture-Helfers abgreifen (s. g_capAv1 oben).
@@ -2324,8 +2335,8 @@ static std::wstring bcWriteMtxConfig(const std::vector<std::string>& hosts) {
     std::string turl = bcTurnUrl(s);
     if (!turl.empty()) {
         y += "webrtcICEServers2:\n  - url: " + yamlQ(turl) + "\n";
-        if (!s.value("streamTurnUser", "").empty()) y += "    username: " + yamlQ(s.value("streamTurnUser", "")) + "\n";
-        if (!s.value("streamTurnPass", "").empty()) y += "    password: " + yamlQ(s.value("streamTurnPass", "")) + "\n";
+        if (!jv(s, "streamTurnUser", "").empty()) y += "    username: " + yamlQ(jv(s, "streamTurnUser", "")) + "\n";
+        if (!jv(s, "streamTurnPass", "").empty()) y += "    password: " + yamlQ(jv(s, "streamTurnPass", "")) + "\n";
     }
     y += "paths:\n  "; y += MTX_PATH; y += ":\n";
     y += "    source: udp+mpegts://127.0.0.1:" + std::to_string(MTX_TS_UDP) + "\n";   // nativer Helfer publisht per UDP/MPEG-TS
@@ -2337,7 +2348,7 @@ static std::wstring bcWriteMtxConfig(const std::vector<std::string>& hosts) {
 // Eigener nativer Relay (lumora-relay) statt mediamtx? Standard: ja, sobald das Exe da ist.
 // Einstellung useLegacyRelay=true erzwingt mediamtx (Uebergangs-Fallback, ein Release lang).
 static bool bcNativeRelay() {
-    if (loadSettings().value("useLegacyRelay", false)) return false;
+    if (jv(loadSettings(), "useLegacyRelay", false)) return false;
     return GetFileAttributesW((binDir() + L"\\k-toolz-relay.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 // Kontroll-API des Relays (127.0.0.1:9997): Anfragen mit Content-Type application/json (der Relay
@@ -2352,8 +2363,8 @@ static void bcPushIceConfig(const std::vector<std::string>& hosts) {
     body["additionalHosts"] = ah;
     json servers = json::array();
     std::string turl = bcTurnUrl(s);
-    if (!turl.empty()) servers.push_back({ {"url", turl}, {"user", s.value("streamTurnUser", "")}, {"pass", s.value("streamTurnPass", "")} });
-    else if (s.value("streamTurnEnabled", false) && !s.value("streamTurnUrl", "").empty()) bcLogStream("ice-push: TURN-Adresse ungueltig -> ohne TURN");
+    if (!turl.empty()) servers.push_back({ {"url", turl}, {"user", jv(s, "streamTurnUser", "")}, {"pass", jv(s, "streamTurnPass", "")} });
+    else if (jv(s, "streamTurnEnabled", false) && !jv(s, "streamTurnUrl", "").empty()) bcLogStream("ice-push: TURN-Adresse ungueltig -> ohne TURN");
     body["iceServers"] = servers;
     auto r = luart::httpPost("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/config/ice", jdump(body), 2000);   // httpPost setzt application/json
     std::string hl; for (auto& h : hosts) hl += (hl.empty() ? "" : " ") + h;   // bis 4.0.1 verschluckt: ob der Relay die Adressen je bekam, war nicht nachvollziehbar
@@ -2374,8 +2385,8 @@ static void bcPushIceConfig(const std::vector<std::string>& hosts) {
 static std::string bcEffectiveCodecMode() {
     json st = loadSettings();
     bool cap;
-    { BC_LOCK; if (!g_capAv1Loaded) { g_capAv1Loaded = true; g_capAv1 = st.value("capAv1", false); } cap = g_capAv1; }   // persistierte Faehigkeit (s. g_capAv1)
-    return cap ? st.value("streamCodec", "auto") : "h264";
+    { BC_LOCK; if (!g_capAv1Loaded) { g_capAv1Loaded = true; g_capAv1 = jv(st, "capAv1", false); } cap = g_capAv1; }   // persistierte Faehigkeit (s. g_capAv1)
+    return cap ? jv(st, "streamCodec", "auto") : "h264";
 }
 static void bcPushCodecConfig() {
     std::string mode = bcEffectiveCodecMode();
@@ -2415,7 +2426,7 @@ static void bcStopFromWorker(const std::string& grund);
 // dup = eigenes Handle-Duplikat (dieser Thread schliesst es), serial = welcher Start.
 static void bcMtxExitWatch(HANDLE dup, unsigned serial, unsigned gen, ULONGLONG startedAt) {
     if (!dup) return;
-    std::thread([dup, serial, gen, startedAt]() {
+    fadenStart([dup, serial, gen, startedAt]() {
         WaitForSingleObject(dup, INFINITE);
         CloseHandle(dup);
         bool mine;
@@ -2459,7 +2470,7 @@ static bool bcStartMtx(const std::wstring& cfgPath, unsigned gen) {
         if (tcpProbe(readyPort, 100)) {
             if (native) {   // initiale ICE-Hosts/TURN pushen (Cache; Router-Phase pusht spaeter frisch)
                 std::vector<std::string> hosts;
-                for (auto& h : loadSettings().value("streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
+                for (auto& h : jv(loadSettings(), "streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
                 bcPushIceConfig(hosts);
                 bcPushCodecConfig();   // Codec-Modus (auto|av1|h264) an den Relay
             }
@@ -2474,12 +2485,12 @@ static bool bcStartMtx(const std::wstring& cfgPath, unsigned gen) {
 // Stream-Konfiguration aus den Einstellungen (bcStreamCfg 1:1; native Monitorhoehe via Win32).
 static json bcStreamCfg(const std::string& encoder) {
     json s = loadSettings();
-    std::string q = s.value("streamQuality", "1080");
+    std::string q = jv(s, "streamQuality", "1080");
     int scaleH = q == "720" ? 720 : q == "1080" ? 1080 : q == "1440" ? 1440 : q == "2160" ? 0 : 0;   // 4K = nativ
-    int base = (std::max)(1000, s.value("streamUploadKbit", 8000));
+    int base = (std::max)(1000, jv(s, "streamUploadKbit", 8000));
     int kbit = base;
-    if (g_adaptLevel > 0 && s.value("streamAdaptive", true)) kbit = (std::max)(3000, (int)(base * BC_ADAPT_F[g_adaptLevel] / 100.0 / 100.0 + 0.5) * 100);
-    std::string src = s.value("streamSource", "");
+    if (g_adaptLevel > 0 && jv(s, "streamAdaptive", true)) kbit = (std::max)(3000, (int)(base * BC_ADAPT_F[g_adaptLevel] / 100.0 / 100.0 + 0.5) * 100);
+    std::string src = jv(s, "streamSource", "");
     std::string mode = "monitor"; int outputIdx = 0; long long hwnd = 0;
     if (src.rfind("window:", 0) == 0) { hwnd = atoll(src.c_str() + 7); if (hwnd) mode = "window"; }
     else if (src.rfind("screen:", 0) == 0) outputIdx = atoi(src.c_str() + 7);
@@ -2491,30 +2502,30 @@ static json bcStreamCfg(const std::string& encoder) {
         if (!mp.h) { HMONITOR hm = MonitorFromPoint({ 0,0 }, MONITOR_DEFAULTTOPRIMARY); MONITORINFO mi{ sizeof(mi) }; if (GetMonitorInfoW(hm, &mi)) mp.h = mi.rcMonitor.bottom - mi.rcMonitor.top; }
         if (mp.h && scaleH >= mp.h) scaleH = 0;
     }
-    return { {"encoder", encoder}, {"fps", s.value("streamFps", 60)}, {"kbit", kbit}, {"scaleH", scaleH},
+    return { {"encoder", encoder}, {"fps", jv(s, "streamFps", 60)}, {"kbit", kbit}, {"scaleH", scaleH},
              {"mode", mode}, {"outputIdx", outputIdx}, {"hwnd", hwnd} };
 }
 // Quellen-Schluessel: Fenster ODER Bildschirm-Index. Vorher stand nur das hwnd im Schluessel (0 fuer
 // jeden Monitor) - ein Wechsel zwischen zwei Bildschirmen wurde live nie an den Helfer gemeldet.
 static std::string bcSrcKey(const json& cfg) {
-    return cfg.value("mode", "") == "window" ? "w" + std::to_string(cfg.value("hwnd", 0ll)) : "m" + std::to_string(cfg.value("outputIdx", 0));
+    return jv(cfg, "mode", "") == "window" ? "w" + std::to_string(jv(cfg, "hwnd", 0ll)) : "m" + std::to_string(jv(cfg, "outputIdx", 0));
 }
 // Teile, die nur ein Neustart des Helfers aendern kann: fps, Skalierung und Encoder (der Encoder-
 // Wechsel wirkte bis 05.12.2026 erst beim naechsten Stream - ohne Hinweis).
 static std::string bcHardKey(const json& cfg) {
-    return std::to_string(cfg.value("fps", 60)) + "|" + std::to_string(cfg.value("scaleH", 0)) + "|" + cfg.value("encoder", "");
+    return std::to_string(jv(cfg, "fps", 60)) + "|" + std::to_string(jv(cfg, "scaleH", 0)) + "|" + jv(cfg, "encoder", "");
 }
 static std::string bcQualityLabel(const json& cfg) {
-    std::string h = cfg.value("scaleH", 0) ? std::to_string(cfg.value("scaleH", 0)) + "p" : "nativ";
-    std::string enc = cfg.value("encoder", ""); size_t us = enc.find('_'); if (us != std::string::npos) enc = enc.substr(us + 1);
+    std::string h = jv(cfg, "scaleH", 0) ? std::to_string(jv(cfg, "scaleH", 0)) + "p" : "nativ";
+    std::string enc = jv(cfg, "encoder", ""); size_t us = enc.find('_'); if (us != std::string::npos) enc = enc.substr(us + 1);
     for (auto& c : enc) c = (char)toupper((unsigned char)c);
     // Mbit mit einer Nachkommastelle (17500 kbit -> "17,5", 17000 -> "17,0"; vorher abgeschnitten "17").
-    int kbit = cfg.value("kbit", 8000);
+    int kbit = jv(cfg, "kbit", 8000);
     int zehntel = (kbit + 50) / 100;
     std::string mbit = std::to_string(zehntel / 10) + "," + std::to_string(zehntel % 10);
     // Eingestellte Bitrate gilt fuer BEIDE Codecs unveraendert (frueher lief AV1 mit der
     // Haelfte - "50 eingestellt, 25 kommt an" war fuer niemanden nachvollziehbar).
-    return h + " \xC2\xB7 " + std::to_string(cfg.value("fps", 60)) + " fps \xC2\xB7 "
+    return h + " \xC2\xB7 " + std::to_string(jv(cfg, "fps", 60)) + " fps \xC2\xB7 "
          + mbit + " Mbit" + (g_wantAv1 ? " AV1" : "") + " \xC2\xB7 " + enc;
 }
 // Nativen Capture-Helfer starten (Args + Steuerdateien + Exit-Watch mit Auto-Neustart).
@@ -2526,7 +2537,7 @@ static bool bcStartNative(const json& cfg, unsigned gen);
 // Ein gewolltes Ende (killChild setzt intentional/serial VOR TerminateProcess) zaehlt nie.
 static void bcNativeExitWatch(HANDLE dup, unsigned serial, ULONGLONG startedAt, unsigned gen) {
     if (!dup) return;
-    std::thread([dup, serial, startedAt, gen]() {
+    fadenStart([dup, serial, startedAt, gen]() {
         WaitForSingleObject(dup, INFINITE);
         DWORD code = 0; GetExitCodeProcess(dup, &code);
         CloseHandle(dup);   // NUR das eigene Duplikat - g_cap.proc gehoert g_cap
@@ -2553,20 +2564,20 @@ static bool bcStartNative(const json& cfg, unsigned gen) {
     if (g_bcGen.load() != gen) return false;
     DeleteFileW(tempPath(L"k-toolz-preview.jpg").c_str());   // kein Standbild der VORIGEN Sitzung in der neuen Vorschau
     static const std::map<std::string, std::wstring> encMap = { {"h264_nvenc", L"nvenc"}, {"h264_amf", L"amf"}, {"h264_qsv", L"qsv"} };
-    auto em = encMap.find(cfg.value("encoder", ""));
+    auto em = encMap.find(jv(cfg, "encoder", ""));
     std::wstring args = L"--encoder " + (em != encMap.end() ? em->second : L"auto") +
-        L" --fps " + std::to_wstring(cfg.value("fps", 60)) +
-        L" --bitrate " + std::to_wstring((std::max)(1, (int)(cfg.value("kbit", 8000) / 1000.0 + 0.5))) +
+        L" --fps " + std::to_wstring(jv(cfg, "fps", 60)) +
+        L" --bitrate " + std::to_wstring((std::max)(1, (int)(jv(cfg, "kbit", 8000) / 1000.0 + 0.5))) +
         L" --mtx-host 127.0.0.1 --mtx-port " + std::to_wstring(MTX_TS_UDP) + L" --audio";
-    if (cfg.value("scaleH", 0)) args += L" --scale " + std::to_wstring(cfg.value("scaleH", 0));
-    { std::string cm = loadSettings().value("streamCodec", "auto"); args += L" --codec " + std::wstring(cm.begin(), cm.end()); }
-    if (cfg.value("mode", "") == "window" && cfg.value("hwnd", 0ll)) args += L" --window --hwnd " + std::to_wstring(cfg.value("hwnd", 0ll));
-    else args += L" --monitor " + std::to_wstring(cfg.value("outputIdx", 0));   // gewaehlter Bildschirm
+    if (jv(cfg, "scaleH", 0)) args += L" --scale " + std::to_wstring(jv(cfg, "scaleH", 0));
+    { std::string cm = jv(loadSettings(), "streamCodec", "auto"); args += L" --codec " + std::wstring(cm.begin(), cm.end()); }
+    if (jv(cfg, "mode", "") == "window" && jv(cfg, "hwnd", 0ll)) args += L" --window --hwnd " + std::to_wstring(jv(cfg, "hwnd", 0ll));
+    else args += L" --monitor " + std::to_wstring(jv(cfg, "outputIdx", 0));   // gewaehlter Bildschirm
     bcWriteHdrControl();
     bcResetCodecDemand();               // Bedarfs-Zustand des VORIGEN Streams verwerfen
     bcWriteCodecControl(true, false);   // Warm-Default H.264 vor Capture-Start (bcViewerTick zieht bei Bedarf AV1 nach)
-    { BC_LOCK; g_bcCapKey = bcSrcKey(cfg) + "#" + bcHardKey(cfg); g_bcNatKbit = cfg.value("kbit", 8000); }
-    bcWriteBitrateControl(cfg.value("kbit", 8000));
+    { BC_LOCK; g_bcCapKey = bcSrcKey(cfg) + "#" + bcHardKey(cfg); g_bcNatKbit = jv(cfg, "kbit", 8000); }
+    bcWriteBitrateControl(jv(cfg, "kbit", 8000));
     bcWriteSourceControl(cfg);
     // Nie einen lebenden Capture ueberschreiben (sonst zwei Helfer auf demselben UDP-Port).
     { std::lock_guard<std::mutex> lk(g_childMx); if (g_cap.proc) killChild(g_cap); }
@@ -2634,7 +2645,7 @@ static void bcViewerWork(unsigned gen) {
     // als function-static ueberlebte er das Stream-Ende und log damit gegen die Steuerdatei:
     // Shell glaubte "av1", Datei sagte "h264" -> Vorschau bekam AV1, Capture lieferte nur
     // H.264 -> dauerhaft schwarzes Bild.
-    std::string mode = loadSettings().value("streamCodec", "auto");
+    std::string mode = jv(loadSettings(), "streamCodec", "auto");
     auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/paths/get/live", RELAY_API_HDR, 1500);
     json j = json::parse(r.body, nullptr, false);
     bool needH264 = j.is_object() && j.contains("needH264") && j["needH264"].is_boolean() && j["needH264"].get<bool>();
@@ -2643,7 +2654,7 @@ static void bcViewerWork(unsigned gen) {
     int prev = 0; bool viewersChanged = false, codecChanged = false, wH = true, wA = false; std::string cur;
     {
         BC_LOCK;
-        if (g_bcGen.load() != gen || !g_bcState.value("active", false)) return;
+        if (g_bcGen.load() != gen || !jv(g_bcState, "active", false)) return;
         if (n > g_bcPeakViewers) g_bcPeakViewers = n;
         long long nowMs = (long long)time(nullptr) * 1000;
         std::set<std::string> ids;
@@ -2652,7 +2663,7 @@ static void bcViewerWork(unsigned gen) {
             if (!g_viewerSince.count(id)) g_viewerSince[id] = nowMs;   // erster Sichtzeitpunkt (list-viewers 'since')
         }
         for (auto it = g_viewerSince.begin(); it != g_viewerSince.end();) it = ids.count(it->first) ? std::next(it) : g_viewerSince.erase(it);
-        prev = g_bcState.value("viewers", 0);
+        prev = jv(g_bcState, "viewers", 0);
         if (n != prev) { g_bcState["viewers"] = n; viewersChanged = true; }
         // H.264 ist Warm-Default (immer mindestens einer). AV1 folgt dem Bedarf mit Hysterese.
         if (needH264 || mode == "h264") { g_wantH264 = true; g_h264GoneAt = 0; }
@@ -2679,7 +2690,7 @@ static void bcViewerWork(unsigned gen) {
 static void bcViewerTick() {
     if (!bcActive() || g_viewerBusy.exchange(true)) return;
     unsigned gen = g_bcGen.load();
-    std::thread([gen]() { try { bcViewerWork(gen); } catch (...) {} g_viewerBusy = false; }).detach();
+    fadenStart([gen]() { try { bcViewerWork(gen); } catch (...) {} g_viewerBusy = false; }).detach();
 }
 // Live-Umstellung (bcDoRestartFfmpeg-Kern): Bitrate + Quelle ueber die Steuerdateien,
 // Vollneustart des Helfers nur bei fps/scaleH/Encoder-Aenderung.
@@ -2695,13 +2706,13 @@ static void bcApplyCfg(const json& cfg) {
         if (srcNew != srcOld) {   // Fenster <-> Bildschirm und Bildschirm <-> Bildschirm live (Steuerdatei)
             bcWriteSourceControl(cfg);
             { BC_LOCK; g_bcCapKey = srcNew + "#" + hardNew; }
-            bcLogStream("nat: Quelle live -> " + (cfg.value("mode", "") == "window" ? "Fenster " + std::to_string(cfg.value("hwnd", 0ll)) : "Monitor " + std::to_string(cfg.value("outputIdx", 0))) + " (kein Neustart)");
+            bcLogStream("nat: Quelle live -> " + (jv(cfg, "mode", "") == "window" ? "Fenster " + std::to_string(jv(cfg, "hwnd", 0ll)) : "Monitor " + std::to_string(jv(cfg, "outputIdx", 0))) + " (kein Neustart)");
         }
-        bcWriteBitrateControl(cfg.value("kbit", 8000));
-        if (cfg.value("kbit", 8000) != natKbit) {
-            { BC_LOCK; g_bcNatKbit = cfg.value("kbit", 8000); }
-            bcBroadcastSwitch("bitrate", cfg.value("kbit", 8000));
-            bcLogStream("nat: Bitrate live -> " + std::to_string(cfg.value("kbit", 8000)) + " kbit (kein Neustart)");
+        bcWriteBitrateControl(jv(cfg, "kbit", 8000));
+        if (jv(cfg, "kbit", 8000) != natKbit) {
+            { BC_LOCK; g_bcNatKbit = jv(cfg, "kbit", 8000); }
+            bcBroadcastSwitch("bitrate", jv(cfg, "kbit", 8000));
+            bcLogStream("nat: Bitrate live -> " + std::to_string(jv(cfg, "kbit", 8000)) + " kbit (kein Neustart)");
         }
         bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
         bcPushCodecConfig();   // evtl. geaenderter Codec-Modus -> Relay (bcViewerTick zieht das Encoding nach)
@@ -2711,7 +2722,7 @@ static void bcApplyCfg(const json& cfg) {
     // Vollneustart (fps/scaleH/Encoder geaendert): Zuschauer einfrieren, Helfer neu.
     g_bcSwitches++;
     sendToUi("switch-freeze", { {"kind", "full"} });   // EIGENE Vorschau friert das letzte Bild ein (wie externe Zuschauer per SSE)
-    bcBroadcastSwitch("full", cfg.value("kbit", 8000));
+    bcBroadcastSwitch("full", jv(cfg, "kbit", 8000));
     { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); }
     if (!bcStartNative(cfg, gen)) { bcStopFromWorker("Die Bildaufnahme startet mit den neuen Einstellungen nicht. Stream beendet."); return; }
     bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
@@ -2722,7 +2733,7 @@ static void bcApplyCfg(const json& cfg) {
 static void bcAdaptTick() {
     if (!bcActive()) return;
     json s = loadSettings();
-    if (!s.value("streamAdaptive", true)) return;
+    if (!jv(s, "streamAdaptive", true)) return;
     ULONGLONG now = GetTickCount64();
     bool bad = false; double worstLoss = 0;
     {
@@ -2743,7 +2754,7 @@ static void bcAdaptTick() {
         }
     }
     const int maxLevel = (int)(sizeof(BC_ADAPT_F) / sizeof(int)) - 1;
-    int base = (std::max)(1000, s.value("streamUploadKbit", 8000));
+    int base = (std::max)(1000, jv(s, "streamUploadKbit", 8000));
     auto lvKbit = [&](int lv) { return lv <= 0 ? base : (std::max)(3000, (int)(base * BC_ADAPT_F[lv] / 100.0 / 100.0 + 0.5) * 100); };
     if (worstLoss >= 0.12 && g_adaptLevel < maxLevel && now - g_adaptLastChange >= 6000) {   // NOTABSTIEG
         int target = (std::min)(maxLevel, g_adaptLevel + (worstLoss >= 0.30 ? 3 : 2));
@@ -2789,7 +2800,7 @@ static void bcAdaptTick() {
 // Encoder-Vendor fuer die Shell (immer nativer Helfer; ohne ffmpeg-Abfrage).
 static std::string bcShellEncoder() {
     json s = loadSettings();
-    std::string ov = s.value("streamEncoder", "auto");
+    std::string ov = jv(s, "streamEncoder", "auto");
     if (ov == "nvenc" || ov == "amf" || ov == "qsv") return "h264_" + ov;
     // Vendor via DXGI (wie der Helfer selbst: NVIDIA > AMD > Intel)
     ComPtr<IDXGIFactory1> fac; CreateDXGIFactory1(IID_PPV_ARGS(&fac));
@@ -2835,7 +2846,7 @@ static json startBroadcast() {
     // PHASE 1 - LOKAL, SOFORT (gecachte oeffentliche Hosts der letzten Session als ICE-Hosts)
     json s = loadSettings();
     std::vector<std::string> hosts;
-    for (auto& h : s.value("streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
+    for (auto& h : jv(s, "streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
     std::wstring cfgPath = bcWriteMtxConfig(hosts);
     if (!bcStartMtx(cfgPath, gen))
         return fehlstart("Stream-Start fehlgeschlagen: Relay startet nicht. Läuft die App doppelt oder streamt noch eine ältere Version?",
@@ -2853,18 +2864,18 @@ static json startBroadcast() {
     uiTimer(TIMER_VIEWER, 2000);
     uiTimer(TIMER_ADAPT, 5000);
     uiTimer(TIMER_IPWATCH, 300000);   // 5min: IP-Wechsel, Lease- und Pinhole-Erneuerung
-    if (s.value("streamTurnEnabled", false) && !s.value("streamTurnUrl", "").empty() && bcTurnUrl(s).empty())
+    if (jv(s, "streamTurnEnabled", false) && !jv(s, "streamTurnUrl", "").empty() && bcTurnUrl(s).empty())
         sendToUi("stream-error", "TURN-Adresse ungültig (nur DNS-Name oder IPv4, kein IPv6) – Stream läuft ohne TURN.");
     bcLogStream("start: nativ " + enc + " " + bcQualityLabel(cfg) + " " + lanLink);
     // PHASE 2 - ROUTER, PARALLEL (1:1 aus main.js): oeffentliche IPs + Portfreigaben +
     // IPv6-Pinholes; erst danach steht der oeffentliche Link fest -> opening=false.
-    std::thread([hosts, gen]() { try { bcRouterPhase(hosts, gen); } catch (...) { bcLogStream("router-phase: Ausnahme abgefangen"); } }).detach();
+    fadenStart([hosts, gen]() { try { bcRouterPhase(hosts, gen); } catch (...) { bcLogStream("router-phase: Ausnahme abgefangen"); } }).detach();
     return bcSnapshot();
 }
 static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
     ULONGLONG t0 = GetTickCount64();
     json s = loadSettings();
-    bool forceV6 = s.value("streamForceIPv6", false);
+    bool forceV6 = jv(s, "streamForceIPv6", false);
     auto lebt = [&]() { return g_bcGen.load() == gen && bcActive(); };
     // BESCHLEUNIGT (vorher 4-7s, alles sequenziell): der IPv6-Zweig (eigene Adresse +
     // 2 Firewall-Pinholes, eigene IGDv2-Discovery) ist vom IPv4-Zweig (externe IP +
@@ -2980,7 +2991,7 @@ static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
     if (lulan::validCode(v4Group) && !groupIsActive() && lebt()) {
         bcLogStream("gruppe: Auto-Join in Raum " + v4Group + " (andere eigene Instanz im Netz)");
         json st = groupJoinCode(v4Group);
-        if (st.is_object() && st.value("active", false)) sendToUi("group-autojoin", json::object());
+        if (st.is_object() && jv(st, "active", false)) sendToUi("group-autojoin", json::object());
         else bcLogStream("gruppe: Auto-Join fehlgeschlagen: " + jdump(st));
     }
 }
@@ -2990,7 +3001,7 @@ static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
 static void bcRouterTeardown(const std::vector<std::string>& pins, bool unmap, bool synchron, DWORD limitMs) {
     if (!unmap && pins.empty()) return;
     auto fertig = std::make_shared<std::atomic<bool>>(false);
-    std::thread([pins, unmap, fertig]() {
+    fadenStart([pins, unmap, fertig]() {
         if (unmap) { luupnp::unmapPort(BROADCAST_PORT, "TCP"); luupnp::unmapPort(MTX_ICE_UDP, "UDP"); }
         for (auto& id : pins) luupnp::deletePinhole(id);
         *fertig = true;
@@ -3020,7 +3031,7 @@ static json bcStopCore(bool appEnde) {
         avgMbit = std::round(avgMbit * 10.0) / 10.0;   // UI zeigt den Wert unformatiert an
         sendToUi("stream-summary", { {"durMs", durMs}, {"peakViewers", peak},
             {"totalViewers", total}, {"bytes", bytes}, {"avgMbit", avgMbit}, {"switches", switches},
-            {"quality", s.value("streamQuality", "1080")}, {"fps", s.value("streamFps", 60)}, {"kbit", s.value("streamUploadKbit", 8000)} });   // Standard wie bcStreamCfg/Reiter
+            {"quality", jv(s, "streamQuality", "1080")}, {"fps", jv(s, "streamFps", 60)}, {"kbit", jv(s, "streamUploadKbit", 8000)} });   // Standard wie bcStreamCfg/Reiter
     }
     g_bcStopping = true;
     ++g_bcGen;   // alte Router-Phase, IP-Waechter und Watchdogs ab jetzt wirkungslos
@@ -3056,7 +3067,7 @@ static void bcStopFromWorker(const std::string& grund) {
     unsigned gen = g_bcGen.load();
     bcLogStream("stop: " + grund);
     sendToUi("stream-error", grund);
-    std::thread([gen]() {
+    fadenStart([gen]() {
         std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);
         if (g_bcGen.load() != gen || !bcActive()) return;   // inzwischen schon gestoppt/neu gestartet
         bcSetCopyPending(""); bcStopCore(false);
@@ -3119,7 +3130,7 @@ static void srcWatchTick() {
     bool first = (g_srcFp == 0); g_srcFp = fp;
     if (first) return;   // Erstlauf: nur Referenz merken, kein Push
     g_srcEnumBusy = true;
-    std::thread([]() { sendToUi("sources-updated", enumSources()); g_srcEnumBusy = false; }).detach();
+    fadenStart([]() { sendToUi("sources-updated", enumSources()); g_srcEnumBusy = false; }).detach();
 }
 
 // --- Modul: Gruppe + Vermittlung + Teilen-URL (1:1 aus main.js) ------------------
@@ -3284,7 +3295,7 @@ static std::string groupLastCodeSetting() {   // typgeprueft (value() wirft bei 
     return (it != s.end() && it->is_string()) ? it->get<std::string>() : std::string();
 }
 static bool groupIsActive() { GROUP_LOCK; return !g_group.is_null(); }
-static std::string groupCode() { GROUP_LOCK; return g_group.is_null() ? std::string() : g_group.value("code", ""); }
+static std::string groupCode() { GROUP_LOCK; return g_group.is_null() ? std::string() : jv(g_group, "code", ""); }
 static json groupPublicState() {
     json g; { GROUP_LOCK; g = g_group; }
     if (g.is_null()) return { {"active", false}, {"lastCode", groupLastCodeSetting()}, {"lastCodeAlive", g_lastCodeAlive.load()} };
@@ -3297,10 +3308,10 @@ static json groupPublicState() {
             bool streaming = !m.contains("streaming") || !m["streaming"].is_boolean() || m["streaming"].get<bool>();
             members.push_back({ {"id", sv("id")}, {"name", utf8Kuerzen(sv("name"), 24)}, {"isSelf", sv("id") == self}, {"streaming", streaming} });
         }
-    return { {"active", true}, {"code", g.value("code", "")},
-             {"link", groupRelayUrl() + "?code=" + g.value("code", "")},
-             {"members", members}, {"relayUnreachable", g.value("relayFails", 0) > 0},
-             {"keyError", g.value("keyError", false)} };   // bad-key: der Server erkennt unseren Mitgliedsschluessel nicht
+    return { {"active", true}, {"code", jv(g, "code", "")},
+             {"link", groupRelayUrl() + "?code=" + jv(g, "code", "")},
+             {"members", members}, {"relayUnreachable", jv(g, "relayFails", 0) > 0},
+             {"keyError", jv(g, "keyError", false)} };   // bad-key: der Server erkennt unseren Mitgliedsschluessel nicht
 }
 static void groupPushState() { sendToUi("group-status", groupPublicState()); }
 static std::string bcShareUrl() {
@@ -3331,7 +3342,7 @@ static json groupJoinCode(const std::string& code) {
     json self = groupSelfEntry();
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!relayOk(r)) return { {"active", false}, {"error", relayErr(r)} };   // u.a. bad-key, rate-limit, no-room, room-full
-    return groupAdopt(code, r.value("members", json::array()));
+    return groupAdopt(code, jv(r, "members", json::array()));
 }
 // Gruppe gruenden (Stream ggf. mit hochziehen, Router-Phase abwarten). g_group wird erst gesetzt,
 // wenn alles steht - vorher konnte eine Ausnahme (dump) die Shell halb "in der Gruppe" lassen.
@@ -3350,7 +3361,7 @@ static json groupStart() {
     json self = groupSelfEntry();
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!relayOk(r)) return { {"active", false}, {"error", relayErr(r)} };
-    return groupAdopt(code, r.value("members", json::array()));
+    return groupAdopt(code, jv(r, "members", json::array()));
 }
 // Heartbeat (nur ueber groupTickGuarded - nie doppelt, auch nicht vom IP-Waechter an der Sperre vorbei).
 static void groupTickOnce() {
@@ -3363,30 +3374,30 @@ static void groupTickOnce() {
         GROUP_LOCK;
         // Gruppe inzwischen verlassen/gewechselt: Antwort verwerfen. Vorher machte g_group["relayFails"]=0
         // aus dem null-Wert ein Objekt ohne Code ("auferstandene" Gruppe, Beitritt dann already-in-group).
-        if (g_group.is_null() || g_group.value("code", "") != code) return;
+        if (g_group.is_null() || jv(g_group, "code", "") != code) return;
         std::string err = relayErr(r);
-        if (relayOk(r)) { g_group["relayFails"] = 0; g_group["keyError"] = false; g_group["members"] = r.value("members", json::array()); }
+        if (relayOk(r)) { g_group["relayFails"] = 0; g_group["keyError"] = false; g_group["members"] = jv(r, "members", json::array()); }
         else if (r.is_object() && err == "no-room") { g_group = nullptr; ende = true; }   // TTL abgelaufen -> lokal beenden
         else if (r.is_object() && err == "bad-key") g_group["keyError"] = true;           // Fehler melden, Gruppe NICHT beenden
         else if (r.is_object() && err == "rate-limit") return;                            // spaeter erneut (naechster Takt), kein Zaehler
-        else g_group["relayFails"] = g_group.value("relayFails", 0) + 1;
+        else g_group["relayFails"] = jv(g_group, "relayFails", 0) + 1;
     }
     if (ende) { uiTimer(TIMER_GROUP, 0); lulan::beaconStop(); }   // LAN-Beacon einstellen (weiter lauschen)
     groupPushState();
 }
 static void groupTickGuarded() {
     if (g_groupTickBusy.exchange(true)) return;
-    std::thread([]() { try { groupTickOnce(); } catch (...) {} g_groupTickBusy = false; }).detach();
+    fadenStart([]() { try { groupTickOnce(); } catch (...) {} g_groupTickBusy = false; }).detach();
 }
 // Gruppe verlassen. synchron (App-Ende): leave mit kurzem Zeitlimit abwarten - der abgekoppelte
 // Thread wurde vorher vom Prozessende abgeschnitten, die Raumdatei blieb bis zur Server-TTL stehen.
 static json groupLeave(bool synchron, DWORD limitMs) {
     std::string code;
-    { GROUP_LOCK; if (g_group.is_null()) return groupPublicState(); code = g_group.value("code", ""); g_group = nullptr; }
+    { GROUP_LOCK; if (g_group.is_null()) return groupPublicState(); code = jv(g_group, "code", ""); g_group = nullptr; }
     uiTimer(TIMER_GROUP, 0); lulan::beaconStop();   // LAN-Beacon einstellen (weiter lauschen)
     json leave = groupLeaveBody();
     auto fertig = std::make_shared<std::atomic<bool>>(false);
-    std::thread([code, leave, fertig]() { groupRelay("leave", { {"code", code} }, &leave); *fertig = true; }).detach();
+    fadenStart([code, leave, fertig]() { groupRelay("leave", { {"code", code} }, &leave); *fertig = true; }).detach();
     if (synchron) { ULONGLONG t0 = GetTickCount64(); while (!*fertig && GetTickCount64() - t0 < limitMs) Sleep(25); }
     else { ULONGLONG t0 = GetTickCount64(); while (!*fertig && GetTickCount64() - t0 < 8500) Sleep(25); }   // Worker-Kanal: wie vorher auf die Antwort warten
     groupPushState();
@@ -3410,7 +3421,7 @@ static void bcRegisterWatchLink() {
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!relayOk(r)) { bcLogStream("watch-link: Registrierung fehlgeschlagen (" + relayErr(r) + ") -> IP-Link bleibt"); return; }
     bool ok;
-    { BC_LOCK; ok = g_bcGen.load() == gen && g_bcState.value("active", false); if (ok) { g_watchCode = code; g_bcState["link"] = streamShareUrl() + "?s=" + code; } }
+    { BC_LOCK; ok = g_bcGen.load() == gen && jv(g_bcState, "active", false); if (ok) { g_watchCode = code; g_bcState["link"] = streamShareUrl() + "?s=" + code; } }
     if (!ok) { json leave = groupLeaveBody(); groupRelay("leave", { {"code", code} }, &leave); return; }
     bcLogStream("watch-link: " + bcStr("link"));
     uiTimer(TIMER_WATCH, 20000);
@@ -3439,7 +3450,7 @@ static void bcProbeOutside(int& p4, int& p6) {
 // /instanz-Identitaet + Tuersteher-Schluessel (Vorwaertsdeklarationen; nicht-static wegen extern)
 std::string instanzId() { return groupMemberId(); }
 std::string instanzGroup() { return groupCode(); }
-std::string doormanAccessKey() { BC_LOCK; if (g_accessKey.empty() && g_bcState.value("active", false)) g_accessKey = randHex(16); return g_accessKey; }
+std::string doormanAccessKey() { BC_LOCK; if (g_accessKey.empty() && jv(g_bcState, "active", false)) g_accessKey = randHex(16); return g_accessKey; }
 static void bcUnregisterWatchLink(bool synchron) {
     std::string code;
     {
@@ -3451,7 +3462,7 @@ static void bcUnregisterWatchLink(bool synchron) {
     if (code.empty()) return;
     json leave = groupLeaveBody();
     auto fertig = std::make_shared<std::atomic<bool>>(false);
-    std::thread([code, leave, fertig]() { groupRelay("leave", { {"code", code} }, &leave); *fertig = true; }).detach();
+    fadenStart([code, leave, fertig]() { groupRelay("leave", { {"code", code} }, &leave); *fertig = true; }).detach();
     if (synchron) { ULONGLONG t0 = GetTickCount64(); while (!*fertig && GetTickCount64() - t0 < 2000) Sleep(25); }
 }
 // Einmal beim Start (Worker): existiert der gemerkte Gruppencode beim Server noch? (UI fuellt das
@@ -3459,7 +3470,7 @@ static void bcUnregisterWatchLink(bool synchron) {
 static void groupCheckLastCodeAsync() {
     std::string code = groupLastCodeSetting();
     if (!lulan::validCode(code)) return;
-    std::thread([code]() {
+    fadenStart([code]() {
         json r = groupRelay("list", { {"code", code} }, nullptr);
         g_lastCodeAlive = relayOk(r);
         if (!groupIsActive()) groupPushState();
@@ -3754,7 +3765,7 @@ static std::string stripExeSuffix(std::string n) {
 }
 static bool hotkeysPausedFor(std::string fgExeLow, const json& settings) {
     if (fgExeLow.empty()) return false;
-    std::string liste = settings.value("hotkeyPauseExes", std::string());
+    std::string liste = jv(settings, "hotkeyPauseExes", std::string());
     if (liste.empty()) return false;
     // Klein schreiben statt vom Aufrufer zu verlangen - foregroundExeNameLow liefert zwar
     // immer schon Kleinbuchstaben, aber die Funktion soll auch robust bleiben, wenn sie
@@ -3796,19 +3807,19 @@ static void xinputTick() {   // 125 Hz; Flanke = einmal ausloesen pro Druck
     if (fgNow != s_hkFgWnd) { s_hkFgWnd = fgNow; s_hkFgExe = foregroundExeNameLow(fgNow); }
     const bool hkPaused = hotkeysPausedFor(s_hkFgExe, s);
     // 1) Gamepad-Kombis (XInput) mit Release-Debounce gegen Read-Aussetzer.
-    bool rawM = gamepadComboDown(s.value("gamepadHotkey", json::array()));
+    bool rawM = gamepadComboDown(jv(s, "gamepadHotkey", json::array()));
     if (rawM) g_gpMainSeen = now;
     bool m = rawM || (g_gpMainSeen && now - g_gpMainSeen < GP_RELEASE_MS);
-    bool rawO = gamepadComboDown(s.value("gamepadOsdHotkey", json::array()));
+    bool rawO = gamepadComboDown(jv(s, "gamepadOsdHotkey", json::array()));
     if (rawO) g_gpOsdSeen = now;
     bool o = rawO || (g_gpOsdSeen && now - g_gpOsdSeen < GP_RELEASE_MS);
-    bool rawA = gamepadComboDown(s.value("gamepadAnalyzeHotkey", json::array()));
+    bool rawA = gamepadComboDown(jv(s, "gamepadAnalyzeHotkey", json::array()));
     if (rawA) g_gpAnalyzeSeen = now;
     bool a = rawA || (g_gpAnalyzeSeen && now - g_gpAnalyzeSeen < GP_RELEASE_MS);
-    bool rawB = gamepadComboDown(s.value("gamepadAbHotkey", json::array()));   // Afterburner-OSD (RTSS) ein/aus
+    bool rawB = gamepadComboDown(jv(s, "gamepadAbHotkey", json::array()));   // Afterburner-OSD (RTSS) ein/aus
     if (rawB) g_gpAbSeen = now;
     bool ab = rawB || (g_gpAbSeen && now - g_gpAbSeen < GP_RELEASE_MS);
-    bool rawP = gamepadComboDown(s.value("gamepadOsdProfHotkey", json::array()));   // naechstes PlainOSD-Profil
+    bool rawP = gamepadComboDown(jv(s, "gamepadOsdProfHotkey", json::array()));   // naechstes PlainOSD-Profil
     if (rawP) g_gpProfSeen = now;
     bool pr = rawP || (g_gpProfSeen && now - g_gpProfSeen < GP_RELEASE_MS);
     // Zustand IMMER nachziehen, auch waehrend pausiert ist (g_gpMainWas etc.) - sonst
@@ -3875,7 +3886,7 @@ static void startHotkeyPollThread() {
     // (danach loest nur noch WM_DEVICECHANGE einen weiteren Einzel-Durchlauf aus).
     g_padProbeAt = GetTickCount64();
     g_padProbesLeft = 1;
-    g_hotkeyThread = std::thread([]() {
+    g_hotkeyThread = fadenStart([]() {
         while (g_hotkeyRun.load()) { xinputTick(); Sleep(8); }
     });
 }
@@ -3900,7 +3911,7 @@ static void bcIpWatchWork(unsigned gen) {
     std::string ip6 = luupnp::publicIPv6();
     if (ip.empty() && ip6.empty()) return;   // gerade kein Netz -> nichts anfassen
     json s = loadSettings();
-    bool forceV6 = s.value("streamForceIPv6", false);
+    bool forceV6 = jv(s, "streamForceIPv6", false);
     std::string lastV4, lastV6; ULONGLONG pinAt = 0, v4At = 0; bool v4Mapped = false;
     { BC_LOCK; if (g_bcGen.load() != gen) return; lastV4 = g_bcLastRawV4; lastV6 = g_bcLastRawV6; pinAt = g_bcPinholeSetAt; v4At = g_bcV4MappedAt; v4Mapped = g_bcV4Mapped; }
     ULONGLONG now = GetTickCount64();
@@ -3982,7 +3993,7 @@ static void bcIpWatchTick() {
     if (!bcActive() || bcBool("opening", true)) return;
     if (g_ipWatchBusy.exchange(true)) return;
     unsigned gen = g_bcGen.load();
-    std::thread([gen]() {
+    fadenStart([gen]() {
         try { bcIpWatchWork(gen); } catch (...) { bcLogStream("ipwatch: Ausnahme abgefangen"); }
         g_ipWatchBusy = false;
     }).detach();
@@ -4173,9 +4184,9 @@ static void applyAutostart() {
     json s = loadSettings();
     HKEY h;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, run, 0, KEY_SET_VALUE, &h) == ERROR_SUCCESS) {
-        if (s.value("autostart", false)) {
+        if (jv(s, "autostart", false)) {
             wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-            std::wstring cmd = std::wstring(L"\"") + exe + L"\"" + (s.value("startMinimized", true) ? L" --minimized" : L"");
+            std::wstring cmd = std::wstring(L"\"") + exe + L"\"" + (jv(s, "startMinimized", true) ? L" --minimized" : L"");
             RegSetValueExW(h, L"K-Toolz", 0, REG_SZ, (const BYTE*)cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
         } else RegDeleteValueW(h, L"K-Toolz");
         RegCloseKey(h);
@@ -4258,9 +4269,9 @@ static OsdSensorSet osdSensorSettings() {
     ULONGLONG now = GetTickCount64();
     if (!g_osdSetAt || now - g_osdSetAt > 500) {
         json s = loadSettings();
-        g_osdSet.declined = s.value("osdSetupDeclined", false);
-        g_osdSet.fpsSrc = s.value("osdFpsSource", std::string("auto"));
-        g_osdSet.gpuSel = s.value("osdGpu", std::string("auto"));
+        g_osdSet.declined = jv(s, "osdSetupDeclined", false);
+        g_osdSet.fpsSrc = jv(s, "osdFpsSource", std::string("auto"));
+        g_osdSet.gpuSel = jv(s, "osdGpu", std::string("auto"));
         g_osdSetAt = now;
     }
     return g_osdSet;
@@ -4455,7 +4466,7 @@ static json netStatSnapshot() {   // {an, inBytes, outBytes} - an=false, wenn de
 // 1-Hz-Tick (UI-Thread, wie extWatchTick): laeuft ein Spiel und ist die Statistik an,
 // Ziel-PID melden + Broker am Leben halten - auch OHNE eingeschaltetes OSD.
 static void netStatTick() {
-    bool an = loadSettings().value("netStats", false);
+    bool an = jv(loadSettings(), "netStats", false);
     std::string path, exe; uint32_t pid = 0;
     if (an) {
         {
@@ -4488,13 +4499,13 @@ static void netStatTick() {
     netPidLast = pid;
     if (!fpsBrokerAlive() && GetTickCount64() - g_netSpawnAt > 8000) {
         g_netSpawnAt = GetTickCount64();
-        std::thread([]() { runTask(L"K-Toolz-FPS"); }).detach();
+        fadenStart([]() { runTask(L"K-Toolz-FPS"); }).detach();
     }
 }
 static void netSessionFinish(const std::string& gamePath) {
     if (g_netGamePath.empty() || g_netGamePath != gamePath) return;
     json s = netStatSnapshot();
-    if (!s.is_null() && s.value("an", false))
+    if (!s.is_null() && jv(s, "an", false))
         sendToUi("net-session", { {"gamePath", gamePath}, {"inBytes", s["inBytes"]}, {"outBytes", s["outBytes"]} });
     shmPoke(g_fpsShm, 8, 0);
     g_netGamePath.clear();
@@ -4640,7 +4651,7 @@ static void senseEnsure() {
     if (!lubroker::cpuSensorModule() || !pawnioInstalled()) return;   // Broker koennte nichts liefern
     json m = readMahm();
     if (m.is_object() && m.contains("cpuTemp")) return;              // Afterburner liefert bereits
-    if (brokerSpawnDue(g_senseSpawn, senseBrokerAlive())) std::thread([]() { runTask(L"K-Toolz-Sensors"); }).detach();
+    if (brokerSpawnDue(g_senseSpawn, senseBrokerAlive())) fadenStart([]() { runTask(L"K-Toolz-Sensors"); }).detach();
 }
 static json readSenseCpu() {   // CPU-Temp/-Watt vom PawnIO-Broker
     if (!shmOpen(g_senseShm, "Local\\KToolzOSDSense")) return nullptr;
@@ -4662,7 +4673,7 @@ static void brokersEnsure() {   // Broker anstossen, die nicht laufen (idempoten
     // Task-Start schreiben - der Broker prueft das Flag beim Hochkommen und beendet sich sonst sofort.
     shmOpen(g_fpsShm, "Local\\KToolzOSDFps"); shmWriteApp(g_fpsShm, 1);
     shmOpen(g_senseShm, "Local\\KToolzOSDSense"); shmWriteApp(g_senseShm, 1);
-    if (brokerSpawnDue(g_fpsSpawn, fpsBrokerAlive())) std::thread([]() { runTask(L"K-Toolz-FPS"); }).detach();
+    if (brokerSpawnDue(g_fpsSpawn, fpsBrokerAlive())) fadenStart([]() { runTask(L"K-Toolz-FPS"); }).detach();
     senseEnsure();
 }
 
@@ -4735,7 +4746,7 @@ static bool schtaskPresentUi(const wchar_t* task) {
         if (it != g_schtaskCache.end()) return it->second;
     }
     std::wstring t = task;
-    std::thread([t]() { schtaskPresent(t.c_str()); }).detach();
+    fadenStart([t]() { schtaskPresent(t.c_str()); }).detach();
     return false;
 }
 static bool fpsTaskPresent()   { return schtaskPresent(L"K-Toolz-FPS"); }
@@ -4777,14 +4788,14 @@ static std::wstring psBrokerAction(const wchar_t* var, const wchar_t* mode) {
     return std::wstring(L"$") + var + L"=New-ScheduledTaskAction -Execute $kx -Argument ('" + mode + L" --quelle \"' + $kq + '\"'); ";
 }
 static void migrateLegacyTasks() {
-    std::thread([]() {
+    fadenStart([]() {
         for (const wchar_t* alt : { L"LumoraOSD-FPS", L"LumoraOSD-Sensors", L"LumoraOSD-Analyze" })
             if (schtaskPresent(alt)) bcLogStream("aufgaben: alte Aufgabe " + narrow(alt) + " vorhanden - wird bei der naechsten Einrichtung (erhoeht) ersetzt");
     }).detach();
 }
 static bool senseTaskPresent() { return schtaskPresent(L"K-Toolz-Sensors"); }
 static bool fpsNeedsSetup() {
-    std::string src = loadSettings().value("osdFpsSource", std::string("auto"));
+    std::string src = jv(loadSettings(), "osdFpsSource", std::string("auto"));
     bool useRtss = (src == "rtss");   // RTSS-Weg (Task #24) braucht keinen FPS-Task
     return !useRtss && !fpsTaskPresent();
 }
@@ -4800,7 +4811,7 @@ static bool sensorsNeedSetup() {
 static void netEnsureTask() {
     static std::atomic<bool> laeuft{ false };
     if (laeuft.exchange(true)) return;
-    std::thread([]() {
+    fadenStart([]() {
         if (fpsTaskPresent()) { laeuft = false; return; }
         std::wstring dlg = L"Für die Netzwerk-Statistik richtet " + appDisplayName() + L" einmalig einen Hintergrunddienst ein\n"
             L"(Windows-Leistungsdaten lesen: Netzwerk-Bytes des Spielprozesses).\n\n"
@@ -4838,9 +4849,9 @@ static void ensureOsdSetup() {
     // und blockierten den UI-Thread bei JEDEM Toggle. Jetzt komplett im Hintergrund + pro Sitzung nur
     // einmal (g_osdSetupChecked). Der Sicht-Pfad bleibt so blitzschnell wie beim Hauptfenster.
     if (g_osdSetupRunning.load() || g_osdSetupChecked.load()) return;
-    if (loadSettings().value("osdSetupDeclined", false)) return;
+    if (jv(loadSettings(), "osdSetupDeclined", false)) return;
     g_osdSetupRunning = true;
-    std::thread([]() {
+    fadenStart([]() {
         bool needFps = fpsNeedsSetup();          // teure Checks JETZT im Hintergrund
         bool sensorGap = sensorsNeedSetup();
         bool needPawnio = sensorGap && !pawnioInstalled();
@@ -5102,7 +5113,7 @@ static void analyzeRescueFindings() {
     while (a < raw.size() && fs.size() < 5000) {
         size_t e = raw.find('\n', a); if (e == std::string::npos) e = raw.size();
         json f = json::parse(raw.substr(a, e - a), nullptr, false);   // letzte Zeile evtl. abgeschnitten -> verworfen
-        if (f.is_object() && f.contains("suspects") && f["suspects"].is_array() && f.value("t", -1.0) >= 0) fs.push_back(std::move(f));
+        if (f.is_object() && f.contains("suspects") && f["suspects"].is_array() && jv(f, "t", -1.0) >= 0) fs.push_back(std::move(f));
         a = e + 1;
     }
     if (fs.empty()) { DeleteFileW(jf.c_str()); return; }
@@ -5114,16 +5125,16 @@ static void analyzeRescueFindings() {
     double durS = 0;
     std::vector<std::pair<std::pair<std::string, std::string>, int>> agg;   // je Befund nur der Hauptverdaechtige (wie der Broker)
     for (auto& f : fs) {
-        durS = (std::max)(durS, f.value("t", 0.0));
+        durS = (std::max)(durS, jv(f, "t", 0.0));
         if (f["suspects"].empty() || !f["suspects"][0].is_object()) continue;
-        auto key = std::make_pair(f["suspects"][0].value("kind", ""), f["suspects"][0].value("name", ""));
+        auto key = std::make_pair(jv(f["suspects"][0], "kind", ""), jv(f["suspects"][0], "name", ""));
         bool da = false; for (auto& x : agg) if (x.first == key) { x.second++; da = true; break; }
         if (!da) agg.push_back({ key, 1 });
     }
     std::stable_sort(agg.begin(), agg.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
     json ctx = json::parse(readFile(cur + L"\\context.json"), nullptr, false);
     if (!ctx.is_object()) ctx = json::object();
-    std::string game = ctx.value("game", "");
+    std::string game = jv(ctx, "game", "");
     { size_t sl = game.find_last_of("\\/"); if (sl != std::string::npos) game = game.substr(sl + 1); }
     json ag = json::array();
     for (size_t i = 0; i < agg.size() && i < 8; ++i) ag.push_back({ {"kind", agg[i].first.first}, {"name", agg[i].first.second}, {"hits", agg[i].second} });
@@ -5146,7 +5157,7 @@ static void analyzeStartMeasurement() {
     DeleteFileW((analyzeDirW() + L"\\current\\findings.jsonl").c_str());
     uint32_t target = 0;
     { std::lock_guard<std::mutex> lk(g_launchMx); (void)target; }   // Ziel-PID waehlt der Broker (aktivster Praesentierer)
-    g_anSense = loadSettings().value("analyzeSense", 1);   // Empfindlichkeits-Regler -> SHM-Bits
+    g_anSense = jv(loadSettings(), "analyzeSense", 1);   // Empfindlichkeits-Regler -> SHM-Bits
     { uint32_t n = GetTickCount() | 1; if (n == g_anSid) n += 2; g_anSid = n; }   // neue Sitzung
     anShmWriteApp(1, 0, 0);
     g_anMeasuring = true; g_anStopping = false; g_anErr = 0;
@@ -5154,7 +5165,7 @@ static void analyzeStartMeasurement() {
     showAnalyzeOsd(true);   // eigenes Analyse-Overlay einblenden (nur waehrend der Messung)
     applyAnalyzeOsdConfig();   // Groesse/Deckkraft/Ecke aus den Settings anwenden
     SetTimer(g_hwnd, TIMER_ANALYZE, 100, nullptr);   // 100ms = Takt des Broker-SHM-Schriebs; 200ms liess jeden 2. Schrieb aus -> ruckelige Kurve
-    std::thread([]() { runTask(L"K-Toolz-Analyze"); }).detach();
+    fadenStart([]() { runTask(L"K-Toolz-Analyze"); }).detach();
     bcLogStream("analyze: Messung gestartet");
     analyzePushStatus();
 }
@@ -5163,7 +5174,7 @@ static void analyzeStartMeasurement() {
 static void analyzeEnsureReadyCheck() {
     static std::atomic<bool> running{ false };
     if (g_anReady.load() != -1 || running.exchange(true)) return;
-    std::thread([]() {
+    fadenStart([]() {
         g_anReady = analyzeTaskPresent() ? 1 : 0;
         running = false;   // wiederholbar (nach "Broker kam nicht hoch" wird neu geprueft)
         analyzePushStatus();
@@ -5175,7 +5186,7 @@ static void analyzeEnsureReadyCheck() {
 static void ensureAnalyzeSetup() {
     if (g_anSetupRunning.exchange(true)) return;
     analyzePushStatus();
-    std::thread([]() {
+    fadenStart([]() {
         if (analyzeTaskPresent()) {
             g_anReady = 1; g_anSetupRunning = false; analyzePushStatus(); return;
         }
@@ -5310,9 +5321,9 @@ static std::string g_bridgePendingId;           // dessen Profil-ID
 static std::atomic<bool> g_bridgeStartAfterSetup{ false };   // true, wenn der Nutzer "Aktivieren" geklickt hat (nicht nur Setup)
 static void ensureVigemSetup() {
     if (g_vigemSetupRunning.load() || lubridge::busInstalled()) return;
-    if (loadSettings().value("inputBridgeSetupDeclined", false)) return;
+    if (jv(loadSettings(), "inputBridgeSetupDeclined", false)) return;
     g_vigemSetupRunning = true;
-    std::thread([]() {
+    fadenStart([]() {
         auto q = [](std::wstring s) { size_t p = 0; while ((p = s.find(L'\'', p)) != std::wstring::npos) { s.insert(p, 1, L'\''); p += 2; } return s; };
         auto status     = [](const std::string& m) { sendToUiMulti("input-bridge-setup-status", json::array({ m, false })); };
         auto statusDone = [](const std::string& m) { sendToUiMulti("input-bridge-setup-status", json::array({ m, true })); };
@@ -5621,9 +5632,9 @@ static json readGpuNative() {
         std::string nm = m.contains("gpuName") && m["gpuName"].is_string()
             ? cleanNvidiaName(cleanAmdName(m["gpuName"].get<std::string>())) : gpuNameFirst();
         return { {"brand", "GPU"}, {"name", nm},
-                 {"load", m.value("gpuLoad", json(nullptr))}, {"temp", m["gpuTemp"]},
-                 {"power", m.value("gpuPower", json(nullptr))}, {"clock", m.value("gpuClock", json(nullptr))},
-                 {"vram", m.value("gpuVram", json(nullptr))} };
+                 {"load", jv(m, "gpuLoad", json(nullptr))}, {"temp", m["gpuTemp"]},
+                 {"power", jv(m, "gpuPower", json(nullptr))}, {"clock", jv(m, "gpuClock", json(nullptr))},
+                 {"vram", jv(m, "gpuVram", json(nullptr))} };
     }
     return readGpuPdh();
 }
@@ -5682,8 +5693,8 @@ static void osdDataTick() {
         static double rateIn = 0, rateOut = 0;
         json net = nullptr;
         json ns = netStatSnapshot();
-        if (!ns.is_null() && ns.value("an", false)) {
-            uint64_t in = (uint64_t)ns.value("inBytes", 0.0), out = (uint64_t)ns.value("outBytes", 0.0);
+        if (!ns.is_null() && jv(ns, "an", false)) {
+            uint64_t in = (uint64_t)jv(ns, "inBytes", 0.0), out = (uint64_t)jv(ns, "outBytes", 0.0);
             ULONGLONG now = GetTickCount64();
             if (in < lastIn || out < lastOut) { lastIn = in; lastOut = out; lastAt = now; rateIn = rateOut = 0; }   // neue Sitzung: Zaehler sprang zurueck
             if (lastAt && now - lastAt >= 1000) {
@@ -5749,17 +5760,17 @@ static void sendToOsdEdit(const std::string& channel, const json& payload) {   /
 static void applyOsdConfig() {
     if (!g_osdWv && !g_osdEditWv) return;
     json s = loadSettings();
-    double z = (std::max)(0.4, (std::min)(3.0, s.value("osdScale", 1.0)));
+    double z = (std::max)(0.4, (std::min)(3.0, jv(s, "osdScale", 1.0)));
     if (g_osdCtrl) g_osdCtrl->put_ZoomFactor(z);
     if (g_osdEditCtrl) g_osdEditCtrl->put_ZoomFactor(z);   // Mausrad-Groesse wirkt live auch im Edit-Fenster
-    sendToOsd("osd-config", { {"corner", s.value("osdCorner", "tl")}, {"opacity", s.value("osdOpacity", 0.55)},
-                              {"theme", s.value("osdTheme", "bar")}, {"fields", s.value("osdFields", json())},
-                              {"order", s.value("osdOrder", json())},   // freie Gruppen-Reihenfolge
-                              {"accent", s.value("osdAccent", "#74e857")},
+    sendToOsd("osd-config", { {"corner", jv(s, "osdCorner", "tl")}, {"opacity", jv(s, "osdOpacity", 0.55)},
+                              {"theme", jv(s, "osdTheme", "bar")}, {"fields", jv(s, "osdFields", json())},
+                              {"order", jv(s, "osdOrder", json())},   // freie Gruppen-Reihenfolge
+                              {"accent", jv(s, "osdAccent", "#74e857")},
                               // Paket 1 (Designvielfalt): Palette, eigene Farben, Grenzwerte, Layout-Baukasten
-                              {"palette", s.value("osdPalette", "standard")}, {"colors", s.value("osdColors", json())},
-                              {"limits", s.value("osdLimits", json())}, {"layout", s.value("osdLayout", json())},
-                              {"font", s.value("osdFont", "")},     // Schriftart ('' = Standard)
+                              {"palette", jv(s, "osdPalette", "standard")}, {"colors", jv(s, "osdColors", json())},
+                              {"limits", jv(s, "osdLimits", json())}, {"layout", jv(s, "osdLayout", json())},
+                              {"font", jv(s, "osdFont", "")},     // Schriftart ('' = Standard)
                               {"profil", opAktivName()},          // Name des aktiven PlainOSD-Profils (Editor-Leiste)
                               {"uiLang", narrow(uiLang())} });     // Sprache fuer Editorleiste/Farbwaehler/Profil-Hinweis im Overlay
 }
@@ -5974,7 +5985,7 @@ static void applyAnalyzeOsdGeometry() {   // Fenster auf die gemeldete Panel-Fla
     int wantW = g_anHavePanel && g_anW > 0 ? g_anW : 520;
     int wantH = g_anHavePanel && g_anH > 0 ? g_anH : 300;
     int w = wantW > monW ? monW : wantW, hh = wantH > monH ? monH : wantH;
-    std::string corner = loadSettings().value("analyzeOsdCorner", std::string("tr"));   // Default oben RECHTS (Gaming-OSD sitzt links)
+    std::string corner = jv(loadSettings(), "analyzeOsdCorner", std::string("tr"));   // Default oben RECHTS (Gaming-OSD sitzt links)
     bool right = corner.size() > 1 && corner[1] == 'r';
     bool bottom = !corner.empty() && corner[0] == 'b';
     int x = right ? monW - w : 0, y = bottom ? monH - hh : 0;
@@ -6031,7 +6042,7 @@ static void createAnalyzeOsdWindow() {
                             RECT rc; GetClientRect(g_anOsdHwnd, &rc); g_anOsdCtrl->put_Bounds(rc);
                             g_anOsdCtrl->put_IsVisible(TRUE);
                             { json s = loadSettings();
-                              double z = (std::max)(0.5, (std::min)(2.5, s.value("analyzeOsdScale", 1.0)));
+                              double z = (std::max)(0.5, (std::min)(2.5, jv(s, "analyzeOsdScale", 1.0)));
                               g_anOsdCtrl->put_ZoomFactor(z); }
                             ComPtr<ICoreWebView2_3> wv3; g_anOsdWv.As(&wv3);
                             if (wv3) wv3->SetVirtualHostNameToFolderMapping(L"app.k-toolz", g_appDir.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
@@ -6092,7 +6103,7 @@ static void showAnalyzeOsd(bool on) {
 static void applyAnalyzeOsdConfig() {
     json s = loadSettings();
     if (g_anOsdCtrl) {
-        double z = (std::max)(0.5, (std::min)(2.5, s.value("analyzeOsdScale", 1.0)));
+        double z = (std::max)(0.5, (std::min)(2.5, jv(s, "analyzeOsdScale", 1.0)));
         g_anOsdCtrl->put_ZoomFactor(z);
     }
     {
@@ -6100,7 +6111,7 @@ static void applyAnalyzeOsdConfig() {
         // scheitert auf unserem v1-DComp-Device mit E_NOINTERFACE (Log-Beweis 0x80004002 -
         // Visual3 braeuchte DCompositionCreateDevice3). Bei per-pixel-transparentem
         // Composition-WebView ist CSS-Opacity optisch identisch und garantiert wirksam.
-        double op = (std::max)(0.25, (std::min)(1.0, s.value("analyzeOsdOpacity", 1.0)));
+        double op = (std::max)(0.25, (std::min)(1.0, jv(s, "analyzeOsdOpacity", 1.0)));
         sendToAnalyzeOsd("an-opacity", op);
     }
     applyAnalyzeOsdGeometry();
@@ -6272,7 +6283,7 @@ static bool g_osdEditCapturing = false;
 static void createOsdEditWindow() {
     if (g_osdEditHwnd || g_osdEditCapturing) return;
     g_osdEditCapturing = true;
-    std::thread([]() {
+    fadenStart([]() {
         captureDesktopBmp(dataDir() + L"\\osd-edit-bg.bmp");
         PostMessageW(g_hwnd, WM_SHELL_OSDEDITBG, 0, 0);
     }).detach();
@@ -6307,7 +6318,7 @@ static void createOsdEditWindowJetzt() {
                             if (!g_osdEditWv) { bcLogStream("osd-edit: get_CoreWebView2 leer"); PostMessageW(g_hwnd, WM_SHELL_OSDEDITGONE, 0, 0); return E_NOINTERFACE; }
                             RECT rc; GetClientRect(g_osdEditHwnd, &rc); g_osdEditCtrl->put_Bounds(rc);
                             { json s = loadSettings();
-                              double z = (std::max)(0.4, (std::min)(3.0, s.value("osdScale", 1.0)));
+                              double z = (std::max)(0.4, (std::min)(3.0, jv(s, "osdScale", 1.0)));
                               g_osdEditCtrl->put_ZoomFactor(z); }
                             ComPtr<ICoreWebView2_3> wv3; g_osdEditWv.As(&wv3);
                             if (wv3) {
@@ -6547,7 +6558,7 @@ static void osdEnsureVisible() {
     // Funktion - die vorher NUR osdEnabled pruefte und bei ausgeschaltetem OSD sofort
     // zurueckkehrte. Die Vorschau lief damit vollstaendig durch und wurde erst hier
     // verworfen: sichtbar passierte nichts (User-Befund "da passiert leider nichts").
-    bool en = loadSettings().value("osdEnabled", false) || g_osdPreview;
+    bool en = jv(loadSettings(), "osdEnabled", false) || g_osdPreview;
     if (!g_osdHwnd || !en || !g_osdHavePanel) return;
     KillTimer(g_hwnd, TIMER_OSDHIDE);   // ein evtl. laufendes Ausblenden abbrechen (schnelles aus->an)
     applyOsdWindowGeometry();
@@ -6565,7 +6576,7 @@ static void showOsd() {
     // Regler-Vorschau: ensureOsdSetup() kann einen Erklaer-Dialog samt Administrator-
     // Abfrage oeffnen - das darf ein blosser Regler-Zug bei ausgeschaltetem OSD nicht
     // ausloesen. brokersEnsure() ist dagegen dialogfrei und liefert echte Werte.
-    { json s0 = loadSettings(); if (s0.value("osdEnabled", false) && moduleActive(s0, "osd")) ensureOsdSetup(); }
+    { json s0 = loadSettings(); if (jv(s0, "osdEnabled", false) && moduleActive(s0, "osd")) ensureOsdSetup(); }
     brokersEnsure();
 }
 static void hideOsd() {
@@ -6581,7 +6592,7 @@ static void hideOsd() {
     }
 }
 // Modul PlainOSD aus = kein Overlay, egal was osdEnabled sagt (Einstellung bleibt erhalten).
-static void syncOsdVisibility() { json s = loadSettings(); if (!moduleActive(s, "osd")) { hideOsd(); return; } if (s.value("osdEnabled", false) || g_osdPreview) showOsd(); else hideOsd(); }
+static void syncOsdVisibility() { json s = loadSettings(); if (!moduleActive(s, "osd")) { hideOsd(); return; } if (jv(s, "osdEnabled", false) || g_osdPreview) showOsd(); else hideOsd(); }
 // Vorschau beim Ziehen der Overlay-Regler (Groesse/Deckkraft/Ecke): das OSD wird
 // kurz gezeigt, auch wenn es aus ist - beim Loslassen wieder versteckt, ausser es
 // war ohnehin eingeschaltet (dann bleibt es stehen).
@@ -6593,7 +6604,7 @@ static void osdPreviewData(bool on) {
     g_osdPrevData = on;
     if (on) { SetTimer(g_hwnd, TIMER_OSDDATA, 200, nullptr); SetTimer(g_hwnd, TIMER_OSDFPS, 33, nullptr); sensorsInit(); brokersEnsure(); return; }
     json s = loadSettings();
-    if (!(moduleActive(s, "osd") && s.value("osdEnabled", false)) && !g_osdPreview && !g_osdEdit) {
+    if (!(moduleActive(s, "osd") && jv(s, "osdEnabled", false)) && !g_osdPreview && !g_osdEdit) {
         KillTimer(g_hwnd, TIMER_OSDDATA); KillTimer(g_hwnd, TIMER_OSDFPS);
         shmWriteApp(g_fpsShm, 0); shmWriteApp(g_senseShm, 0);
     }
@@ -6608,7 +6619,7 @@ static void osdPreviewMode(bool on) {
 }
 static void opOverlayKurzZeigen() {
     json st = loadSettings();
-    if (!moduleActive(st, "osd") || st.value("osdEnabled", false) || g_osdEdit) return;
+    if (!moduleActive(st, "osd") || jv(st, "osdEnabled", false) || g_osdEdit) return;
     osdPreviewMode(true);
     SetTimer(g_hwnd, TIMER_OSDPROFZEIGEN, 2500, nullptr);
 }
@@ -6620,7 +6631,7 @@ static void setOsdEditMode(bool on) {
         if (g_osdEditHwnd) return;   // laeuft bereits
         { std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
           json s = loadSettings();
-          if (!s.value("osdEnabled", false)) { s["osdEnabled"] = true; writeFile(settingsPath(), s.dump(2)); sendToUi("osd-config", nullptr); } }
+          if (!jv(s, "osdEnabled", false)) { s["osdEnabled"] = true; writeFile(settingsPath(), s.dump(2)); sendToUi("osd-config", nullptr); } }
         g_osdEdit = true;
         // Anzeige-Overlay SOFORT verstecken (VOR dem Desktop-Schnappschuss - sonst ist das
         // Overlay selbst im Hintergrundbild), Datenquellen weiterlaufen lassen.
@@ -6644,7 +6655,7 @@ static void toggleOsdSetting() {   // wie Electrons toggleOverlay (Hotkey/Gamepa
     // + DComp-Fade); die teure Einrichtung (ensureOsdSetup mit PowerShell-Checks) laeuft im
     // Hintergrund und nur einmal. Keine Buendelung mehr noetig -> reagiert unmittelbar auf die Eingabe.
     std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
-    json s = loadSettings(); bool newOn = !s.value("osdEnabled", false); s["osdEnabled"] = newOn;
+    json s = loadSettings(); bool newOn = !jv(s, "osdEnabled", false); s["osdEnabled"] = newOn;
     writeFile(settingsPath(), s.dump(2));
     sendToUi("osd-config", nullptr);   // UI-Checkbox darf sofort nachziehen (liest Settings neu)
     syncOsdVisibility();
@@ -6663,16 +6674,16 @@ static void rebuildKbHotkeys() {
     // Aktionen POSTEN nur an den UI-Thread (der Poll laeuft im eigenen Thread) - die eigentliche
     // (teure) Arbeit passiert dann in WndProc/WM_HOTKEY_CMD auf dem UI-Thread. Fuer den Stream-Hotkey
     // wird das Vordergrundfenster JETZT (zum Druckzeitpunkt) gelesen und mitgegeben.
-    add(s.value("toggleHotkey", "Alt+L"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_MAIN, 0); });
-    add(s.value("osdHotkey", "Alt+O"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_OSD, 0); });
-    add(s.value("osdEditHotkey", "Alt+Shift+O"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_OSDEDIT, 0); });
-    add(s.value("osdAbHotkey", "Alt+B"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_AB, 0); });
-    add(s.value("streamHotkey", ""), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_STREAM, (LPARAM)GetForegroundWindow()); });
-    add(s.value("analyzeHotkey", "Alt+A"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_ANALYZE, 0); });   // Ruckler-Messung an/aus
-    add(s.value("osdProfHotkey", "Alt+P"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_PROF, 0); });       // naechstes PlainOSD-Profil
+    add(jv(s, "toggleHotkey", "Alt+L"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_MAIN, 0); });
+    add(jv(s, "osdHotkey", "Alt+O"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_OSD, 0); });
+    add(jv(s, "osdEditHotkey", "Alt+Shift+O"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_OSDEDIT, 0); });
+    add(jv(s, "osdAbHotkey", "Alt+B"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_AB, 0); });
+    add(jv(s, "streamHotkey", ""), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_STREAM, (LPARAM)GetForegroundWindow()); });
+    add(jv(s, "analyzeHotkey", "Alt+A"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_ANALYZE, 0); });   // Ruckler-Messung an/aus
+    add(jv(s, "osdProfHotkey", "Alt+P"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_PROF, 0); });       // naechstes PlainOSD-Profil
     std::lock_guard<std::mutex> lk(g_kbMx);
     {   // Das Analyse-OSD nennt genau den Hotkey, der wirklich registriert ist (Pruefbericht M14)
-        std::string acc = s.value("analyzeHotkey", "Alt+A");
+        std::string acc = jv(s, "analyzeHotkey", "Alt+A");
         UINT m = 0, v = 0;
         g_anHotkeyTxt = (!acc.empty() && parseAccelerator(acc, m, v)) ? acc : std::string();
     }
@@ -6682,7 +6693,7 @@ static void rebuildKbHotkeys() {
 // Druckzeitpunkt). Das gerade gespielte SPIEL wird die Stream-Quelle (1:1 Electron-Verhalten).
 static void doStreamHotkey(HWND fg) {
     if (!fg || fg == g_hwnd || fg == g_osdHwnd) fg = g_prevGameHwnd;
-    std::thread([fg]() {
+    fadenStart([fg]() {
         bool wasActive = bcActive();
         if (wasActive) { bcSetCopyPending(""); stopBroadcast(); }
         else {
@@ -6722,20 +6733,20 @@ static int cmpVer(const std::string& a, const std::string& b) {
 // Dateiversion) faelschlich zusaetzlich der volle Installer angeboten.
 static std::string effectiveVersion() {
     std::string v = shellVersion();
-    std::string cv = loadSettings().value("componentsVersion", "");
+    std::string cv = jv(loadSettings(), "componentsVersion", "");
     return (!cv.empty() && cmpVer(v, cv) < 0) ? cv : v;
 }
 static void checkForUpdates(bool manual) {
-    std::thread([manual]() {
-        std::string feed = loadSettings().value("updateFeed", std::string(UPDATE_FEED_DEFAULT));
+    fadenStart([manual]() {
+        std::string feed = jv(loadSettings(), "updateFeed", std::string(UPDATE_FEED_DEFAULT));
         luart::HttpResp r = luart::httpGet(feed);
         if (r.status != 200) { if (manual) sendToUi("update-error", { {"message", "Update-Server nicht erreichbar"} }); return; }
         json j = json::parse(r.body, nullptr, false);
-        std::string ver = j.is_object() ? j.value("version", "") : "";
+        std::string ver = j.is_object() ? jv(j, "version", "") : "";
         if (ver.empty()) { if (manual) sendToUi("update-none", nullptr); return; }
         if (cmpVer(effectiveVersion(), ver) < 0) {
-            g_updUrl = j.value("url", "");
-            json payload = { {"version", ver}, {"notes", j.value("notes", "")}, {"notesEn", j.value("notesEn", "")} };
+            g_updUrl = jv(j, "url", "");
+            json payload = { {"version", ver}, {"notes", jv(j, "notes", "")}, {"notesEn", jv(j, "notesEn", "")} };
             sendToUi("update-available", payload);
             bool hidden = g_hwnd && (!IsWindowVisible(g_hwnd) || IsIconic(g_hwnd));
             bcLogStream("update: " + ver + " verfuegbar (installiert " + effectiveVersion() + "), Fenster " + (hidden ? "versteckt -> Tray-Balloon" : "sichtbar -> Dialog direkt"));
@@ -6790,7 +6801,7 @@ static void componentUpdateOnce() {
     }
 }
 static void setupAutoUpdate() {
-    std::thread([]() {
+    fadenStart([]() {
         luupd::cleanupOldFiles(exeDir());   // .old-Reste des letzten Swaps (jetzt entsperrbar)
         // Reinstallations-/Downgrade-Erkennung: componentsVersion behauptet einen Stand, den die
         // EXE auf der Platte nicht traegt (z.B. aeltere Version zum Testen DRUEBER installiert).
@@ -6801,7 +6812,7 @@ static void setupAutoUpdate() {
         {
             std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings();
-            std::string cv = s.value("componentsVersion", "");
+            std::string cv = jv(s, "componentsVersion", "");
             if (!cv.empty() && cmpVer(shellVersion(), cv) != 0) {
                 lulaunch::playLog(dataDir(), "comp-update: componentsVersion " + cv + " passt nicht zur exe " + shellVersion() + " (Neuinstallation?) -> zurueckgesetzt");
                 s["componentsVersion"] = shellVersion(); writeFile(settingsPath(), s.dump(2));
@@ -6809,7 +6820,7 @@ static void setupAutoUpdate() {
         }
         Sleep(4000);
         for (;;) {
-            std::string ch = loadSettings().value("updateChannel", "auto");
+            std::string ch = jv(loadSettings(), "updateChannel", "auto");
             if (ch == "store" || ch == "off") return;         // Store/abgeschaltet: kein Selbst-Update
             if (ch != "installer") componentUpdateOnce();      // 1) Komponenten (atomar)
             checkForUpdates(false);                            // 2) voller Installer (Fallback/Sprung)
@@ -6847,7 +6858,7 @@ static json auswahl(const json& doc, const std::string& zuletzt, const std::stri
         bool passt = zuletzt.empty() ? !neuer(v, aktuell) && !neuer(aktuell, v)
                                      : neuer(v, zuletzt) && !neuer(v, aktuell);
         if (!passt) continue;
-        out.push_back({ {"version", v}, {"de", e.value("de", "")}, {"en", e.value("en", "")} });
+        out.push_back({ {"version", v}, {"de", jv(e, "de", "")}, {"en", jv(e, "en", "")} });
     }
     std::sort(out.begin(), out.end(), [](const json& a, const json& b) { return neuer(a["version"].get<std::string>(), b["version"].get<std::string>()); });
     return out;
@@ -6881,7 +6892,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "download-update") {
         if (g_updBusy.load() || g_updUrl.empty()) return false;
         g_updBusy = true;
-        std::thread([]() {
+        fadenStart([]() {
             luart::HttpResp r = luart::httpGet(g_updUrl, L"", 180000);   // Installer ist klein (~13 MB)
             if (r.status != 200 || r.body.empty()) { sendToUi("update-error", { {"message", "Download fehlgeschlagen"} }); g_updBusy = false; return; }
             wchar_t tmp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tmp);
@@ -6973,13 +6984,13 @@ static json handleChannel(const std::string& channel, const json& args) {
                 "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman" };
             bool touch = false;
             for (auto& [k, v] : upd.items()) if (k.rfind("stream", 0) == 0 && !noRestart.count(k)) touch = true;
-            if (upd.value("streamAdaptive", true) == false && g_adaptLevel > 0 && bcActive()) {
+            if (jv(upd, "streamAdaptive", true) == false && g_adaptLevel > 0 && bcActive()) {
                 g_adaptLevel = 0; g_adaptUpAt = 0; g_adaptUpHold = 0; touch = true;   // zurueck zur vollen Bitrate
             }
             if (touch && bcActive()) SetTimer(g_hwnd, TIMER_BCAPPLY, 500, nullptr);   // debounced
             // Systemseitige Einstellungen sofort anwenden (wie der Electron-Handler)
             if (upd.contains("autostart") || upd.contains("startMinimized")) applyAutostart();
-            if (upd.contains("minimizeToTray")) { if (upd.value("minimizeToTray", false)) createTray(); else destroyTray(); }
+            if (upd.contains("minimizeToTray")) { if (jv(upd, "minimizeToTray", false)) createTray(); else destroyTray(); }
             if (upd.contains("activeModules")) {   // Name/Icon folgen der Modulwahl; abgeschaltete Module sofort stilllegen
                 applyIdentity(); syncOsdVisibility();
                 if (!moduleActive(s, "stutter")) analyzeStop();
@@ -6991,10 +7002,10 @@ static json handleChannel(const std::string& channel, const json& args) {
             // Darstellung geaendert -> ins aktive PlainOSD-Profil zurueckspiegeln
             for (auto& [k, v] : upd.items()) if (osdprof::istProfilSchluessel(k)) { opSync(); break; }
             // Netzwerk-Statistik frisch eingeschaltet: Messdienst ggf. einmalig einrichten
-            if (upd.value("netStats", false)) netEnsureTask();
+            if (jv(upd, "netStats", false)) netEnsureTask();
             // Analyse-Einstellungen live nachziehen: Regler wirken sofort (auch in der Vorschau)
             for (auto& [k, v] : upd.items()) if (k.rfind("analyze", 0) == 0) {
-                g_anSense = loadSettings().value("analyzeSense", 1);
+                g_anSense = jv(loadSettings(), "analyzeSense", 1);
                 applyAnalyzeOsdConfig();
                 break;
             }
@@ -7038,12 +7049,12 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "osd-profile-windows") {   // laufende Programme mit Fenster: {label, icon, exe} (Fensterliste wie die Stream-Quellen)
         json out = json::array(); std::set<std::string> gesehen;
         for (auto& q : enumSources()) {
-            if (q.value("kind", "") != "window") continue;
-            std::string v = q.value("value", ""); if (v.rfind("window:", 0) != 0) continue;
+            if (jv(q, "kind", "") != "window") continue;
+            std::string v = jv(q, "value", ""); if (v.rfind("window:", 0) != 0) continue;
             DWORD pid = 0; GetWindowThreadProcessId((HWND)(intptr_t)_strtoi64(v.c_str() + 7, nullptr, 10), &pid);
             std::string exe = osdprof::exeNorm(pid ? luetw::pidExeName(pid) : ""); if (exe.empty()) continue;
             if (exe == "explorer.exe" || exe == "applicationframehost.exe" || exe == "textinputhost.exe") continue;   // Windows-Huellen, keine Programme
-            out.push_back({ {"label", q.value("label", "")}, {"icon", q.value("icon", "")}, {"exe", exe} });
+            out.push_back({ {"label", jv(q, "label", "")}, {"icon", jv(q, "icon", "")}, {"exe", exe} });
         }
         return out;
     }
@@ -7052,10 +7063,10 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "osd-profile-library") {   // Bibliothek: {name, exe} - nur Eintraege mit aufloesbarer exe
         json out = json::array();
         for (auto& g : readLibraryGames()) {
-            std::string p = g.value("path", ""); std::string pl = p; for (auto& c : pl) c = (char)tolower((unsigned char)c);
+            std::string p = jv(g, "path", ""); std::string pl = p; for (auto& c : pl) c = (char)tolower((unsigned char)c);
             bool ok = pl.size() > 4 && (pl.rfind(".exe") == pl.size() - 4 || pl.rfind(".lnk") == pl.size() - 4);
             std::string exe = ok ? osdprof::exeNorm(narrow(lulaunch::resolveProcessName(widen(p)))) : "";
-            if (!exe.empty()) out.push_back({ {"name", g.value("name", "")}, {"exe", exe}, {"icon", g.value("icon", "")} });
+            if (!exe.empty()) out.push_back({ {"name", jv(g, "name", "")}, {"exe", exe}, {"icon", jv(g, "icon", "")} });
         }
         return out;
     }
@@ -7217,13 +7228,13 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (args.size() >= 1 && args[0].is_object()) {
             std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings(); json u;
-            if (args[0].contains("mode")) u["streamHdrMode"] = (std::max)(0, (std::min)(3, args[0].value("mode", 0)));
-            if (args[0].contains("exposure")) u["streamHdrExposure"] = (std::max)(0.05, (std::min)(3.0, args[0].value("exposure", 0.3937)));
+            if (args[0].contains("mode")) u["streamHdrMode"] = (std::max)(0, (std::min)(3, jv(args[0], "mode", 0)));
+            if (args[0].contains("exposure")) u["streamHdrExposure"] = (std::max)(0.05, (std::min)(3.0, jv(args[0], "exposure", 0.3937)));
             s.update(u); writeFile(settingsPath(), s.dump(2));
             bcWriteHdrControl();
         }
         json s2 = loadSettings();
-        return { {"mode", s2.value("streamHdrMode", 0)}, {"exposure", s2.value("streamHdrExposure", 0.3937)} };
+        return { {"mode", jv(s2, "streamHdrMode", 0)}, {"exposure", jv(s2, "streamHdrExposure", 0.3937)} };
     }
     if (channel == "list-sources") return enumSources();
     if (channel == "r-log") { if (args.size() >= 1 && args[0].is_string()) bcLogStream("ui: " + args[0].get<std::string>()); return nullptr; }
@@ -7300,7 +7311,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         return luart::searchMsArt(args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "");
     }
     if (channel == "search-sgdb") {
-        std::string key = loadSettings().value("steamGridDbKey", "");
+        std::string key = jv(loadSettings(), "steamGridDbKey", "");
         if (key.empty()) return json::array();
         return luart::sgdbArtwork(args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "",
                                   (args.size() >= 2 && args[1].is_string() && args[1] == "hero") ? "hero" : "cover", key);
@@ -7308,7 +7319,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "store-media" && args.size() >= 1 && args[0].is_object()) {
         // {id, kind, dataUrl:"data:image/x;base64,..."} -> Datei im media-Ordner, alte Varianten weg,
         // eindeutiger Stempel-Name gegen Browser-Cache (wie main.js). Rueckgabe: absoluter Pfad.
-        std::string id = args[0].value("id", ""), kind = args[0].value("kind", ""), durl = args[0].value("dataUrl", "");
+        std::string id = jv(args[0], "id", ""), kind = jv(args[0], "kind", ""), durl = jv(args[0], "dataUrl", "");
         size_t c = durl.find(";base64,");
         if (id.empty() || kind.empty() || durl.rfind("data:image/", 0) != 0 || c == std::string::npos) return nullptr;
         std::string ext = durl.substr(11, c - 11);
@@ -7416,7 +7427,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     // Das Analyse-OSD meldet seine Panelgroesse wie osd.html -> Fenster darauf verkleinern
     // (nur so kann es NIE Klicks ausserhalb des Panels blockieren).
     if (channel == "an-bounds" && args.size() >= 1 && args[0].is_object()) {
-        int w = (int)args[0].value("w", 0.0), h = (int)args[0].value("h", 0.0);
+        int w = (int)jv(args[0], "w", 0.0), h = (int)jv(args[0], "h", 0.0);
         if (w > 0 && h > 0 && (w != g_anW || h != g_anH || !g_anHavePanel)) {
             bool firstReal = !g_anHavePanel;
             g_anW = w; g_anH = h; g_anHavePanel = true;
@@ -7476,12 +7487,12 @@ static json handleChannel(const std::string& channel, const json& args) {
                 if (it != metaCache.end() && it->second.first == stempel) { out.push_back(it->second.second); continue; }
                 json j = json::parse(readFile(analyzeDirW() + L"\\" + fn), nullptr, false);
                 if (!j.is_object()) continue;
-                json m = { {"file", narrow(fn)}, {"wall", j.value("wall", "")}, {"game", j.value("game", "")},
-                           {"durS", j.value("durS", 0.0)}, {"spikes", j.value("spikes", 0)},
-                           {"avgFps", j.value("avgFps", 0.0)}, {"p1LowFps", j.value("p1LowFps", 0.0)},
-                           {"spikesPerMin", j.value("spikesPerMin", 0.0)},
-                           {"verdictKey", j.value("verdictKey", "")}, {"verdictName", j.value("verdictName", "")},
-                           {"note", j.value("note", "")}, {"incomplete", j.value("incomplete", false)},
+                json m = { {"file", narrow(fn)}, {"wall", jv(j, "wall", "")}, {"game", jv(j, "game", "")},
+                           {"durS", jv(j, "durS", 0.0)}, {"spikes", jv(j, "spikes", 0)},
+                           {"avgFps", jv(j, "avgFps", 0.0)}, {"p1LowFps", jv(j, "p1LowFps", 0.0)},
+                           {"spikesPerMin", jv(j, "spikesPerMin", 0.0)},
+                           {"verdictKey", jv(j, "verdictKey", "")}, {"verdictName", jv(j, "verdictName", "")},
+                           {"note", jv(j, "note", "")}, {"incomplete", jv(j, "incomplete", false)},
                            // Teil-Angaben mitgeben, damit der Verlauf "geteilt" zeigen
                            // und den Link/die Ruecknahme anbieten kann.
                            {"share", j.contains("share") ? j["share"] : json(nullptr)} };
@@ -7564,7 +7575,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         {   std::lock_guard<std::mutex> lkF(g_anFileMx);
             json j = json::parse(readFile(pfad), nullptr, false);
             if (!j.is_object() || !j.contains("share")) return false;
-            id = j["share"].value("id", ""); tok = j["share"].value("token", ""); }
+            id = jv(j["share"], "id", ""); tok = jv(j["share"], "token", ""); }
         if (!id.empty() && !tok.empty())       // Netz ausserhalb der Dateisperre
             luart::httpGet("https://k-toolz.de/bericht.php?a=del&id=" + id + "&token=" + tok, L"", 15000);
         {   std::lock_guard<std::mutex> lkF(g_anFileMx);   // frisch lesen: eine Notiz von eben bleibt erhalten
@@ -7591,11 +7602,11 @@ static json handleChannel(const std::string& channel, const json& args) {
     // verkleinern. Damit kann das Overlay nie den ganzen Desktop abdecken.
     if (channel == "osd-bounds" && args.size() >= 1 && args[0].is_object()) {
         auto& r = args[0];
-        int w = (int)r.value("w", 0.0), h = (int)r.value("h", 0.0);
+        int w = (int)jv(r, "w", 0.0), h = (int)jv(r, "h", 0.0);
         if (w > 0 && h > 0) {
             g_osdW = w; g_osdH = h;
-            g_osdCorner = r.value("corner", std::string("tl"));
-            g_osdHoriz = r.value("horiz", false);
+            g_osdCorner = jv(r, "corner", std::string("tl"));
+            g_osdHoriz = jv(r, "horiz", false);
             g_osdHavePanel = true;
             if (!g_osdEdit) applyOsdWindowGeometry();
             osdEnsureVisible();   // erstes Zeigen nachholen, falls beim showOsd die Groesse noch fehlte
@@ -7609,7 +7620,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (channel == "osd-edit-corner" && args[0].is_string()) s["osdCorner"] = args[0];
         else if (channel == "osd-edit-opacity" && args[0].is_number()) s["osdOpacity"] = args[0];
         else if (channel == "osd-edit-scale" && args[0].is_number()) {   // osd.html sendet ein DELTA (+1/-1), nicht den Wert
-            double z = s.value("osdScale", 1.0) + (args[0].get<double>() > 0 ? 0.05 : -0.05);
+            double z = jv(s, "osdScale", 1.0) + (args[0].get<double>() > 0 ? 0.05 : -0.05);
             z = (std::max)(0.5, (std::min)(2.0, (double)(int)(z * 100 + 0.5) / 100.0));   // klemmen + auf 2 Dezimalen runden
             s["osdScale"] = z;
         }
@@ -7623,7 +7634,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         else if (channel == "osd-edit-layout" && args[0].is_object()) s["osdLayout"] = args[0];
         else if (channel == "osd-edit-font" && args[0].is_string()) s["osdFont"] = args[0];   // Schriftart aus dem Live-Editor
         // Klick-Farbmodus im Live-Editor: eigene Farben je Rolle ({palette:'eigen', colors:{nv,amd,fpc,netc,val,main,lbl,unit}})
-        else if (channel == "osd-edit-colors" && args[0].is_object()) { s["osdPalette"] = args[0].value("palette", "eigen"); if (args[0].contains("colors") && args[0]["colors"].is_object()) s["osdColors"] = args[0]["colors"]; }
+        else if (channel == "osd-edit-colors" && args[0].is_object()) { s["osdPalette"] = jv(args[0], "palette", "eigen"); if (args[0].contains("colors") && args[0]["colors"].is_object()) s["osdColors"] = args[0]["colors"]; }
         else if (channel == "osd-edit-palette" && args[0].is_string()) s["osdPalette"] = args[0];   // Paletten-Chip im Live-Editor (eigene Farben bleiben gespeichert)
         writeFile(settingsPath(), s.dump(2));
         applyOsdConfig();
@@ -7667,7 +7678,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         bool mGpu = !m.is_null() && m.contains("gpuTemp");
         bool mCpu = !m.is_null() && m.contains("cpuTemp");
         json s = loadSettings();
-        bool declined = s.value("osdSetupDeclined", false);
+        bool declined = jv(s, "osdSetupDeclined", false);
         std::string gpu = g_nvml.ok ? "NVIDIA-Treiber (NVML)"
             : luadl::available() ? "AMD-Treiber (ADL)"
             : mGpu ? "MSI Afterburner" : "keine erkannt";
@@ -7676,7 +7687,7 @@ static json handleChannel(const std::string& channel, const json& args) {
             : (lubroker::cpuSensorModule() && pawnioInstalled() && schtaskPresentUi(L"K-Toolz-Sensors")) ? "PawnIO-Treiber (startet mit dem OSD)"
             : declined ? "nicht eingerichtet (nur Last/RAM/Takt)"
             : "Einrichtung folgt beim OSD-Start (bis dahin Last/RAM/Takt)";
-        std::string src = s.value("osdFpsSource", std::string("auto"));
+        std::string src = jv(s, "osdFpsSource", std::string("auto"));
         bool useRtss = (src == "rtss") ? true : (src == "presentmon") ? false : lurtss::readFps().ok;   // wie readFps: "auto" nur bei echten RTSS-Daten
         std::string fps = useRtss ? "RTSS/Afterburner"
             : schtaskPresentUi(L"K-Toolz-FPS") ? "K-Toolz FPS-Dienst (ETW)"
@@ -7729,8 +7740,8 @@ static json handleChannel(const std::string& channel, const json& args) {
     // hier faellt nur die LAUFENDE Sitzung an - ohne neuen Nullpunkt wuerde sie beim
     // Spielende trotzdem noch gebucht. args[0]: {gamePath} oder {alle:true}.
     if (channel == "net-stat-reset") {
-        const bool alle = args.size() >= 1 && args[0].is_object() && args[0].value("alle", false);
-        const std::string ziel = (args.size() >= 1 && args[0].is_object()) ? args[0].value("gamePath", "") : "";
+        const bool alle = args.size() >= 1 && args[0].is_object() && jv(args[0], "alle", false);
+        const std::string ziel = (args.size() >= 1 && args[0].is_object()) ? jv(args[0], "gamePath", "") : "";
         const bool trifftLauf = alle || (!g_netGamePath.empty() && g_netGamePath == ziel);
         if (trifftLauf) {
             uint64_t in = 0, out = 0; bool an = false;
@@ -7795,8 +7806,8 @@ static bool isSlowChannel(const std::string& c) {
 static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
     json msg = json::parse(narrow(raw), nullptr, false);
     if (!msg.is_object()) return;
-    long long id = msg.value("id", 0ll);
-    std::string channel = msg.value("channel", "");
+    long long id = jv(msg, "id", 0ll);
+    std::string channel = jv(msg, "channel", "");
     json args = msg.contains("args") && msg["args"].is_array() ? msg["args"] : json::array();
     // Panel-Masse NUR vom Anzeige-Overlay annehmen. Das Edit-Fenster meldete beim Laden (vor
     // 'osd-edit' und vor der Config) die Masse des Standard-Designs - nach 'Fertig' wurde das
@@ -7813,7 +7824,7 @@ static void onWebMessage(const std::wstring& raw, HWND replyWnd) {
                   : (replyWnd == g_osdHwnd || replyWnd == g_osdEditHwnd
                      || replyWnd == g_wbHwnd || replyWnd == g_anOsdHwnd) ? WM_SHELL_OSDMSG : WM_SHELL_REPLY;
     if (isSlowChannel(channel)) {
-        std::thread([id, channel, args, replyWnd, replyMsg]() {
+        fadenStart([id, channel, args, replyWnd, replyMsg]() {
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);   // ShellLink/AppsFolder im Worker
             json result = nullptr;
             try { result = handleChannel(channel, args); } catch (...) {}
@@ -7890,7 +7901,7 @@ static void placeWebView(HWND h) {
     g_controller->put_Bounds(rc);
 }
 
-static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+static LRESULT CALLBACK wndProcKern(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (g_wmTaskbarCreated && m == g_wmTaskbarCreated) {   // Explorer neu gestartet: Symbol neu anlegen
         bcLogStream(std::string("tray: TaskbarCreated - Symbol ") + (g_trayWanted ? "wird neu angelegt" : "nicht gewuenscht"));
         if (g_trayWanted) { g_trayOn = false; g_trayRetries = 0; createTray(); }
@@ -8055,7 +8066,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             KillTimer(h, TIMER_FIRSTSETUP);
             std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings();
-            if (s.value("analyzeSetupPending", false)) { s.erase("analyzeSetupPending"); writeFile(settingsPath(), s.dump(2)); if (moduleActive(s, "stutter")) ensureAnalyzeSetup(); }
+            if (jv(s, "analyzeSetupPending", false)) { s.erase("analyzeSetupPending"); writeFile(settingsPath(), s.dump(2)); if (moduleActive(s, "stutter")) ensureAnalyzeSetup(); }
             return 0;
         }   // WebView2 + PDH-Sensoren vorwaermen (Fenster bleibt versteckt) -> erster OSD-Show ist sofort
         if (w == TIMER_OSDHIDE) { KillTimer(h, TIMER_OSDHIDE); if (g_osdHwnd) ShowWindow(g_osdHwnd, SW_HIDE); return 0; }   // nach dem DComp-Ausblenden verstecken
@@ -8065,7 +8076,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             KillTimer(h, TIMER_BCAPPLY);
             if (bcActive()) {
                 unsigned gen = g_bcGen.load();
-                std::thread([gen]() {
+                fadenStart([gen]() {
                     try {
                         std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);   // nie parallel zu Start/Stopp
                         if (g_bcGen.load() != gen || !bcActive()) return;
@@ -8100,7 +8111,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == TIMER_WATCH) {   // Einzelstream-Registrierung auffrischen (nie doppelt)
             static std::atomic<bool> busy{ false };
             if (bcHasWatchCode() && !busy.exchange(true))
-                std::thread([]() { try { bcRoomSyncSelf(); } catch (...) {} busy = false; }).detach();
+                fadenStart([]() { try { bcRoomSyncSelf(); } catch (...) {} busy = false; }).detach();
             return 0;
         }
         break;
@@ -8179,7 +8190,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w) saveWindowState(h, "endsession");
         return 0;
     case WM_CLOSE:
-        if (loadSettings().value("minimizeToTray", false) && !g_quitting) { osdPreviewData(false); ShowWindow(h, SW_HIDE); return 0; }   // in den Infobereich statt beenden; Reiter-Vorschau braucht keine Daten mehr
+        if (jv(loadSettings(), "minimizeToTray", false) && !g_quitting) { osdPreviewData(false); ShowWindow(h, SW_HIDE); return 0; }   // in den Infobereich statt beenden; Reiter-Vorschau braucht keine Daten mehr
         // App-Ende: Stream stoppen (Router-Abbau + Abmeldung der Teilen-URL synchron mit kurzem
         // Zeitlimit - der abgekoppelte Thread wurde vorher vom Prozessende abgeschnitten) und die
         // Gruppe verlassen (ebenso, hoechstens 2 s - vorher bis zu 8 s Einfrieren ODER gar nicht).
@@ -8195,6 +8206,15 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
+}
+// Fangnetz: die Fensterprozedur laeuft ohne umgebendes try/catch; eine C++-Ausnahme aus einem
+// Timer oder einer Nachricht beendete frueher die ganze App (Pruefbericht 09.12., L1). Jetzt wird
+// sie protokolliert und nur diese eine Nachricht verworfen.
+static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    try { return wndProcKern(h, m, w, l); }
+    catch (const std::exception& ex) { bcLogStream("wndProc: Ausnahme abgefangen (msg=" + std::to_string(m) + ", w=" + std::to_string((unsigned long long)w) + "): " + ex.what()); }
+    catch (...) { bcLogStream("wndProc: unbekannte Ausnahme abgefangen (msg=" + std::to_string(m) + ")"); }
+    return 0;
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
@@ -8314,9 +8334,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-conn") == 0) {
         // Verbindungstest am ECHTEN Anschluss (STUN + UPnP-Proben + IPv6-Pinhole).
         json r = runConnectivityTest();
-        std::string s = "verdict=" + r.value("verdict", "?") + " ip=" + r.value("publicIp", "?") + "\n";
-        for (auto& st : r.value("steps", json::array()))
-            s += "  [" + st.value("state", "?") + "] " + st.value("label", "?") + ": " + st.value("detail", "").substr(0, 90) + "\n";
+        std::string s = "verdict=" + jv(r, "verdict", "?") + " ip=" + jv(r, "publicIp", "?") + "\n";
+        for (auto& st : jv(r, "steps", json::array()))
+            s += "  [" + jv(st, "state", "?") + "] " + jv(st, "label", "?") + ": " + jv(st, "detail", "").substr(0, 90) + "\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
         return 0;
@@ -8389,11 +8409,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         wchar_t cwd[MAX_PATH] = {}; GetCurrentDirectoryW(MAX_PATH, cwd); g_appDir = cwd;
         json st = startBroadcast();
         Sleep(9000);   // Router-Phase (SSDP 3s + SOAP) abwarten
-        std::string s = "start: active=" + std::to_string(st.value("active", false)) + " enc=" + st.value("encoder", "?") + " link=" + st.value("lanLink", "?") + "\n";
+        std::string s = "start: active=" + std::to_string(jv(st, "active", false)) + " enc=" + jv(st, "encoder", "?") + " link=" + jv(st, "lanLink", "?") + "\n";
         Sleep(5000);
         auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/paths/get/" + MTX_PATH);
         json j = json::parse(r.body, nullptr, false);
-        s += "paths/get: status=" + std::to_string(r.status) + " ready=" + (j.is_object() ? std::to_string(j.value("ready", false)) : "?") +
+        s += "paths/get: status=" + std::to_string(r.status) + " ready=" + (j.is_object() ? std::to_string(jv(j, "ready", false)) : "?") +
              " tracks=" + (j.is_object() && j.contains("tracks") ? j["tracks"].dump() : "?") + "\n";
         auto ply = luart::httpGet("http://127.0.0.1:8787/");
         s += "player: " + std::to_string(ply.status) + " " + std::to_string(ply.body.size()) + "B\n";
@@ -8463,7 +8483,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         json info = luart::fetchGameInfo(spiel, "");
         std::string s = "appId=" + (id.empty() ? "FEHLT" : id) +
             " cover=" + (cover.is_string() ? std::to_string(cover.get<std::string>().size()) + "B" : "FEHLT") +
-            " info=" + (info.is_object() ? info.value("releaseYear", "?") + "/" + info.value("developer", "?") : "FEHLT") + "\n";
+            " info=" + (info.is_object() ? jv(info, "releaseYear", "?") + "/" + jv(info, "developer", "?") : "FEHLT") + "\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
         return 0;
@@ -8477,7 +8497,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             " rock=" + std::to_string(lushell::scanRockstar().size()) + " bnet=" + std::to_string(lushell::scanBattleNet().size()) +
             " amzn=" + std::to_string(lushell::scanAmazon().size()) + " riot=" + std::to_string(lushell::scanRiot().size()) + "\n";
         std::string s = per + "gefunden=" + std::to_string(r.size()) + "\n";
-        for (size_t k = 0; k < r.size() && k < 40; ++k) s += "  " + r[k].value("source", "?") + ": " + r[k].value("name", "?") + " -> " + r[k].value("path", "?") + "\n";
+        for (size_t k = 0; k < r.size() && k < 40; ++k) s += "  " + jv(r[k], "source", "?") + ": " + jv(r[k], "name", "?") + " -> " + jv(r[k], "path", "?") + "\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
         return 0;
@@ -8671,7 +8691,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         pruef("gleiche Version: nichts", whatsnew::auswahl(doc, "4.1.2", "4.1.2").empty());
         pruef("Rueckstufung: nichts", whatsnew::auswahl(doc, "4.1.10", "4.1.2").empty());
         pruef("kaputtes Dokument: nichts, kein Absturz", whatsnew::auswahl(json("x"), "4.1.0", "4.1.2").empty() && whatsnew::auswahl(json::object(), "", "4.1.2").empty());
-        pruef("fehlendes en wird leer geliefert", whatsnew::auswahl(doc, "4.1.2", "4.1.10")[0].value("en", "?") == "");
+        pruef("fehlendes en wird leer geliefert", jv(whatsnew::auswahl(doc, "4.1.2", "4.1.10")[0], "en", "?") == "");
         res += fehler ? ("FEHLER: " + std::to_string(fehler) + "\n") : "ALLE OK\n";
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
         return fehler ? 1 : 0;
@@ -8695,8 +8715,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         try { r = lushell::scanGames(json::array({ 42, "", narrow((root / L"fehlt").wstring()), narrow((root / L"scan").wstring()), nullptr })); } catch (...) { warf = true; }
         pruef("Scan mit kaputten Zusatzordnern wirft nicht und liefert eine Liste", !warf && r.is_array());
         bool gefunden = false;
-        if (r.is_array()) for (auto& g : r) if (g.is_object() && g.value("source", "") == "Ordner" && g.value("name", "") == "Mein Spiel"
-            && g.value("path", "").find("MeinSpiel.exe") != std::string::npos) gefunden = true;
+        if (r.is_array()) for (auto& g : r) if (g.is_object() && jv(g, "source", "") == "Ordner" && jv(g, "name", "") == "Mein Spiel"
+            && jv(g, "path", "").find("MeinSpiel.exe") != std::string::npos) gefunden = true;
         pruef("Ordner-Scan findet das Spiel (groesste Exe)", gefunden);
         // 2) Ein werfender Eintrag kostet nicht die uebrigen
         int besucht = 0, erster = 1;
@@ -8822,7 +8842,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         json s = { {"osdTheme", "neon"}, {"osdScale", 1.2}, {"osdEnabled", true}, {"osdHotkey", "Alt+O"}, {"osdColors", nullptr} };
         json p = json::object();
         pruef("Erststart: Datei wird angelegt", osdprof::normalisiere(p, s));
-        pruef("Erststart: Profil Standard aus dem heutigen Satz", osdprof::hat(p, "standard") && p["profile"]["standard"]["werte"].value("osdTheme", "") == "neon" && p["profile"]["standard"]["werte"].value("osdScale", 0.0) == 1.2);
+        pruef("Erststart: Profil Standard aus dem heutigen Satz", osdprof::hat(p, "standard") && jv(p["profile"]["standard"]["werte"], "osdTheme", "") == "neon" && jv(p["profile"]["standard"]["werte"], "osdScale", 0.0) == 1.2);
         pruef("Erststart: globale Schluessel (an/aus, Hotkey) nicht im Profil", !p["profile"]["standard"]["werte"].contains("osdEnabled") && !p["profile"]["standard"]["werte"].contains("osdHotkey"));
         pruef("Erststart: null-Werte werden nicht uebernommen", !p["profile"]["standard"]["werte"].contains("osdColors"));
         pruef("Erststart: Standard ist aktiv und Grundprofil", osdprof::str(p, "aktiv") == "standard" && osdprof::str(p, "grund") == "standard");
@@ -8830,9 +8850,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
 
         json a = { {"osdTheme", "neon"}, {"osdCorner", "br"}, {"osdEnabled", true}, {"anderes", 7} };
         osdprof::werteAnwenden(a, json{ {"osdTheme", "min"}, {"osdScale", 0.9} });
-        pruef("Anwenden setzt Profilwerte", a.value("osdTheme", "") == "min" && a.value("osdScale", 0.0) == 0.9);
+        pruef("Anwenden setzt Profilwerte", jv(a, "osdTheme", "") == "min" && jv(a, "osdScale", 0.0) == 0.9);
         pruef("Anwenden entfernt im Profil fehlende Schluessel (Werkseinstellung)", !a.contains("osdCorner"));
-        pruef("Anwenden laesst globale/fremde Schluessel stehen", a.value("osdEnabled", false) && a.value("anderes", 0) == 7);
+        pruef("Anwenden laesst globale/fremde Schluessel stehen", jv(a, "osdEnabled", false) && jv(a, "anderes", 0) == 7);
 
         p["profile"]["p1"] = { {"name", "Nur FPS"}, {"werte", json::object()} };
         p["profile"]["p2"] = { {"name", "Benchmark"}, {"werte", json::object()} };
@@ -8884,7 +8904,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
 
         json kaputt = { {"profile", { {"x", 5}, {"y", { {"name", "Y"}, {"werte", { {"osdTheme", "hud"} } } } } } }, {"reihe", json::array({ "gibtsnicht", "y", "y" })}, {"grund", "weg"}, {"aktiv", 3}, {"programme", { {"q.exe", "weg"} } } };
         pruef("kaputte Datei wird repariert", osdprof::normalisiere(kaputt, s));
-        pruef("Reparatur: Eintrag ohne Objekt wird leeres Profil mit Namen", kaputt["profile"]["x"].value("name", "") == "x" && kaputt["profile"]["x"]["werte"].is_object());
+        pruef("Reparatur: Eintrag ohne Objekt wird leeres Profil mit Namen", jv(kaputt["profile"]["x"], "name", "") == "x" && kaputt["profile"]["x"]["werte"].is_object());
         pruef("Reparatur: Reihenfolge ohne Doppelte und Unbekannte", kaputt["reihe"].size() == 2);
         pruef("Reparatur: Grund- und Aktivprofil gueltig", osdprof::hat(kaputt, osdprof::str(kaputt, "grund")) && osdprof::hat(kaputt, osdprof::str(kaputt, "aktiv")));
         pruef("Reparatur: Verknuepfung auf fehlendes Profil entfernt", kaputt["programme"].empty());
@@ -8892,6 +8912,46 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         pruef("istProfilSchluessel trennt Darstellung von Global", osdprof::istProfilSchluessel("osdTheme") && !osdprof::istProfilSchluessel("osdEnabled"));
 
         res = "osdprofile-Selbsttest: " + std::string(fehler ? "FEHLER" : "ok") + "\n" + res;
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return fehler ? 1 : 0;
+    }
+    // Selbsttest Absturzklasse (Pruefbericht 09.12., L1/S7/P10/T9): beschaedigte Daten duerfen
+    // weder beim Lesen werfen noch - falls doch etwas wirft - einen Thread und damit die App beenden.
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-robust") == 0) {
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* was, bool ok) {
+            res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler;
+        };
+        json kaputt = json::parse(R"({"path": 5, "name": ["x"], "hdr": "ja", "zahl": "viel", "ok": "text", "n": 7})");
+        pruef("Zeichenkette erwartet, Zahl vorhanden -> Vorgabe", jv(kaputt, "path", "") == "");
+        pruef("Zeichenkette erwartet, Liste vorhanden -> Vorgabe", jv(kaputt, "name", std::string("v")) == "v");
+        pruef("Wahrheitswert erwartet, Text vorhanden -> Vorgabe", jv(kaputt, "hdr", false) == false);
+        pruef("Zahl erwartet, Text vorhanden -> Vorgabe", jv(kaputt, "zahl", 3) == 3);
+        pruef("passender Typ wird gelesen (Text)", jv(kaputt, "ok", "") == "text");
+        pruef("passender Typ wird gelesen (Zahl)", jv(kaputt, "n", 0) == 7);
+        pruef("fehlender Schluessel -> Vorgabe", jv(kaputt, "fehlt", 1.5) == 1.5);
+        pruef("kein Objekt (Zahl) -> Vorgabe", jv(json(42), "path", "x") == "x");
+        pruef("kein Objekt (Liste) -> Vorgabe", jv(json::array({1, 2}), "hdr", true) == true);
+        pruef("kein Objekt (null) -> Vorgabe", jv(json(nullptr), "name", "") == "");
+        pruef("verworfener Parse -> Vorgabe", jv(json::parse("{kaputt", nullptr, false), "a", 9) == 9);
+        {   // Bibliothekseintraege wie im Fremdstart-Takt lesen: Nicht-Objekte und falsche Typen
+            json lib = json::parse(R"([7, "text", null, {"path": 1, "name": 2, "hdr": 3}, {"path": "a.exe", "name": "A", "hdr": true}])");
+            int gut = 0; bool warf = false;
+            try { for (auto& g : lib) { std::string p = jv(g, "path", ""); std::string n = jv(g, "name", ""); bool h = jv(g, "hdr", false); if (!p.empty() && n == "A" && h) ++gut; } }
+            catch (...) { warf = true; }
+            pruef("Bibliothek mit fehlerhaften Eintraegen: keine Ausnahme", !warf);
+            pruef("Bibliothek mit fehlerhaften Eintraegen: der gute Eintrag bleibt lesbar", gut == 1);
+        }
+        pruef("Hotkey-Pause: Einstellung mit falschem Typ pausiert nicht und wirft nicht", !hotkeysPausedFor("spiel.exe", json{ {"hotkeyPauseExes", 5} }));
+        pruef("Hotkey-Pause: Einstellungen sind kein Objekt", !hotkeysPausedFor("spiel.exe", json::array()));
+        {   // Thread-Fangnetz: eine entweichende Ausnahme beendet nur den Thread
+            std::atomic<int> lief{ 0 };
+            fadenStart([&]() { lief += 1; throw std::runtime_error("Test"); }).join();
+            fadenStart([&]() { lief += 1; throw 7; }).join();
+            pruef("Thread-Fangnetz: Ausnahmen aus zwei Threads ueberlebt", lief.load() == 2);
+        }
+        res = "robust-Selbsttest: " + std::string(fehler ? "FEHLER" : "ok") + "\n" + res;
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
         return fehler ? 1 : 0;
     }
@@ -8955,7 +9015,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             shmPoke(g_fpsShm, 11, (uint32_t)(out & 0xFFFFFFFF)); shmPoke(g_fpsShm, 12, (uint32_t)(out >> 32));
             shmPoke(g_fpsShm, 13, 4711);
         };
-        auto jetzt = [&](const char* feld) { json s = netStatSnapshot(); return s.is_null() ? -1.0 : s.value(feld, -1.0); };
+        auto jetzt = [&](const char* feld) { json s = netStatSnapshot(); return s.is_null() ? -1.0 : jv(s, feld, -1.0); };
         g_netGamePath = "C:\\Spiele\\probe.exe";
         g_netNullIn = g_netNullOut = 0;
         roh(IN1, OUT1);
@@ -8964,11 +9024,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
 
         json r1 = handleChannel("net-stat-reset", json::array({ json{{"gamePath", "C:\\Spiele\\anderes.exe"}} }));
         pruef("fremdes Spiel laesst die laufende Zaehlung in Ruhe",
-              r1.value("laufendeZaehlungZurueckgesetzt", true) == false
+              jv(r1, "laufendeZaehlungZurueckgesetzt", true) == false
               && jetzt("inBytes") == (double)IN1);
 
         json r2 = handleChannel("net-stat-reset", json::array({ json{{"gamePath", "C:\\Spiele\\probe.exe"}} }));
-        pruef("Loeschen des laufenden Spiels greift", r2.value("laufendeZaehlungZurueckgesetzt", false));
+        pruef("Loeschen des laufenden Spiels greift", jv(r2, "laufendeZaehlungZurueckgesetzt", false));
         pruef("direkt danach steht der Zaehler auf 0", jetzt("inBytes") == 0.0 && jetzt("outBytes") == 0.0);
 
         roh(IN1 + 300 * 1024 * 1024, OUT1 + 100 * 1024 * 1024);
@@ -8979,7 +9039,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         roh(IN1, OUT1);
         json r3 = handleChannel("net-stat-reset", json::array({ json{{"alle", true}} }));
         pruef("\"alle loeschen\" trifft die laufende Zaehlung immer",
-              r3.value("laufendeZaehlungZurueckgesetzt", false) && jetzt("inBytes") == 0.0);
+              jv(r3, "laufendeZaehlungZurueckgesetzt", false) && jetzt("inBytes") == 0.0);
 
         // Neue Spielsitzung: der Broker faengt bei 0 an - bleibt der alte Nullpunkt
         // stehen, zaehlte das naechste Spiel erst ab 5 GB. Genau das prueft dieser Fall.
@@ -9125,12 +9185,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             pruef("C (mit Rechten) gemeldeter Bericht existiert", da, narrow(nb));
             if (da) {   // gemeinsame Zeitachse: Sensor-Spur (4 Hz) muss die ganze Dauer abdecken
                 json r = json::parse(readFile(pf), nullptr, false);
-                double durS = r.is_object() ? r.value("durS", 0.0) : 0.0;
+                double durS = r.is_object() ? jv(r, "durS", 0.0) : 0.0;
                 size_t ng = (r.is_object() && r.contains("tracks") && r["tracks"].contains("gpu") && r["tracks"]["gpu"].is_array()) ? r["tracks"]["gpu"].size() : 0;
-                double ft0 = (r.is_object() && r.contains("ftFull") && r["ftFull"].is_object()) ? r["ftFull"].value("t0", 0.0) : -1;
-                char ib[160]; sprintf_s(ib, "durS=%.0f gpuSpur=%.2fs frames=%llu ftFull.t0=%.3f", durS, ng * 0.25, (unsigned long long)(r.is_object() ? r.value("frames", 0ull) : 0ull), ft0);
+                double ft0 = (r.is_object() && r.contains("ftFull") && r["ftFull"].is_object()) ? jv(r["ftFull"], "t0", 0.0) : -1;
+                char ib[160]; sprintf_s(ib, "durS=%.0f gpuSpur=%.2fs frames=%llu ftFull.t0=%.3f", durS, ng * 0.25, (unsigned long long)(r.is_object() ? jv(r, "frames", 0ull) : 0ull), ft0);
                 pruef("C Sensor-Spur auf gemeinsamer Zeitachse (deckt Dauer ab)", durS > 0 && ng * 0.25 >= durS - 1.5 && ng * 0.25 <= durS + 1.5, ib);
-                unsigned long long nf = r.is_object() ? r.value("frames", 0ull) : 0ull;
+                unsigned long long nf = r.is_object() ? jv(r, "frames", 0ull) : 0ull;
                 if (nf) pruef("C Frame-Zeiten auf derselben Achse (0 < ftFull.t0 < Dauer)", ft0 > 0 && ft0 < durS + 1.0, ib);
                 else res += "INFO C keine Frames im Testfenster (kein Programm praesentierte)\n";
             }
@@ -9167,12 +9227,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         json r = json::parse(readFile(rp), nullptr, false);
         pruef("Bericht entstanden", !schonDa && r.is_object(), narrow(rp.substr(rp.find_last_of(L'\\') + 1)));
         if (r.is_object()) {
-            pruef("als unvollstaendig markiert", r.value("incomplete", false), "");
-            pruef("3 Befunde (abgeschnittene Zeile verworfen)", r.value("spikes", 0) == 3 && r["findings"].size() == 3, std::to_string(r.value("spikes", 0)));
-            pruef("Urteil = Hauptverdaechtiger", r.value("verdictKey", "") == "process" && r.value("verdictName", "") == "stoerer.exe" && r.value("verdictHits", 0) == 2,
-                  r.value("verdictKey", "") + "/" + r.value("verdictName", "") + "/" + std::to_string(r.value("verdictHits", 0)));
-            pruef("Spiel aus context.json", r.value("game", "") == "testspiel.exe", r.value("game", ""));
-            pruef("Dauer deckt letzten Befund ab (aufgerundet)", r.value("durS", 0.0) == 62.0, std::to_string(r.value("durS", 0.0)));   // letzter Befund t=61,2 -> Achse bis 62, sonst faellt er hinter das Ende
+            pruef("als unvollstaendig markiert", jv(r, "incomplete", false), "");
+            pruef("3 Befunde (abgeschnittene Zeile verworfen)", jv(r, "spikes", 0) == 3 && r["findings"].size() == 3, std::to_string(jv(r, "spikes", 0)));
+            pruef("Urteil = Hauptverdaechtiger", jv(r, "verdictKey", "") == "process" && jv(r, "verdictName", "") == "stoerer.exe" && jv(r, "verdictHits", 0) == 2,
+                  jv(r, "verdictKey", "") + "/" + jv(r, "verdictName", "") + "/" + std::to_string(jv(r, "verdictHits", 0)));
+            pruef("Spiel aus context.json", jv(r, "game", "") == "testspiel.exe", jv(r, "game", ""));
+            pruef("Dauer deckt letzten Befund ab (aufgerundet)", jv(r, "durS", 0.0) == 62.0, std::to_string(jv(r, "durS", 0.0)));   // letzter Befund t=61,2 -> Achse bis 62, sonst faellt er hinter das Ende
             pruef("Werkbank-tauglich (ftSeries-Array)", r.contains("ftSeries") && r["ftSeries"].is_array(), "");
         }
         pruef("findings.jsonl danach weg", GetFileAttributesW(jf.c_str()) == INVALID_FILE_ATTRIBUTES, "");
@@ -9368,7 +9428,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt",
             "settings_keys=" + std::to_string(s.size()) + " merged_keys=" + std::to_string(m.size()) +
-            " testfeld=" + std::to_string(m.value("__testfeld", 0)) + "\n");
+            " testfeld=" + std::to_string(jv(m, "__testfeld", 0)) + "\n");
         return 0;
     }
     auto hasIndex = [](const std::wstring& d) { return GetFileAttributesW((d + L"\\index.html").c_str()) != INVALID_FILE_ATTRIBUTES; };
@@ -9431,6 +9491,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         if (wcscmp(argv[i], L"--welcome") == 0) g_forceWelcome = true;
     }
     adoptInstallModules();   // Modulwahl des Installers (einmalig) - vor Titel/Icon/Reitern
+    // Kein Testzweig hat gegriffen: unbekannter --test-Schalter. Nicht als normale App weiterlaufen -
+    // Testlaeufe umgehen die Einzelinstanz-Sperre, es entstuende eine zweite App neben der laufenden.
+    if (isTestRun) return 2;
     WNDCLASSW wc{}; wc.lpfnWndProc = wndProc; wc.hInstance = hInst; wc.lpszClassName = L"KToolzShell";
     wc.hIcon = appIcon(loadSettings(), GetSystemMetrics(SM_CXICON)); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);   // Anzeigename-Regel
     wc.hbrBackground = CreateSolidBrush(RGB(20, 20, 20));   // #141414 = Titelleiste: der obere Greifstreifen ist damit unsichtbar
@@ -9445,11 +9508,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     // liess sich hinterher nicht mehr feststellen. Eine Zeile je Start klaert das.
     bcLogStream("fensterzustand geladen: " + std::string(stRoh.empty() ? "DATEI FEHLT/UNLESBAR"
         : (!json::parse(stRoh, nullptr, false).is_object() ? "NICHT PARSEBAR (" + std::to_string(stRoh.size()) + " Bytes)"
-        : "max=" + std::to_string((int)st.value("maximized", false))
-          + " " + std::to_string(st.value("width", 900)) + "x" + std::to_string(st.value("height", 600))
-          + "@" + std::to_string(st.value("x", -1)) + "," + std::to_string(st.value("y", -1)))));
+        : "max=" + std::to_string((int)jv(st, "maximized", false))
+          + " " + std::to_string(jv(st, "width", 900)) + "x" + std::to_string(jv(st, "height", 600))
+          + "@" + std::to_string(jv(st, "x", -1)) + "," + std::to_string(jv(st, "y", -1)))));
     UINT sdpi = GetDpiForSystem(); if (!sdpi) sdpi = 96;   // DIP -> physisch (Electron-kompatible Datei)
-    int wwidth = MulDiv(st.value("width", 900), sdpi, 96), wheight = MulDiv(st.value("height", 600), sdpi, 96);
+    int wwidth = MulDiv(jv(st, "width", 900), sdpi, 96), wheight = MulDiv(jv(st, "height", 600), sdpi, 96);
     int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT;
     if (st.contains("x") && st.contains("y")) {
         RECT tr{ MulDiv(st["x"].get<int>(), sdpi, 96), MulDiv(st["y"].get<int>(), sdpi, 96), 0, 0 };
@@ -9471,10 +9534,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     // --minimized (Autostart): versteckt starten (Tray uebernimmt); sonst normal/maximiert.
     bool startMin = false;
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--minimized") == 0) startMin = true;
-    g_startMaximized = st.value("maximized", false);   // showMainWindow zieht das beim ersten Zeigen nach
+    g_startMaximized = jv(st, "maximized", false);   // showMainWindow zieht das beim ersten Zeigen nach
     if (startMin) createTray();                        // versteckt: KEIN ShowWindow -> Zustand wirkt erst beim Oeffnen
     else { ShowWindow(hwnd, g_startMaximized ? SW_MAXIMIZE : nShow); g_mainShownOnce = true; }
-    if (loadSettings().value("minimizeToTray", false)) createTray();
+    if (jv(loadSettings(), "minimizeToTray", false)) createTray();
     registerHotkeys();
     applyAutostart();
     // Datenordner-Selbstpruefung (Diagnosezeile, Anwenderfall: Einstellungen weg,
@@ -9482,7 +9545,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     // in %TEMP% bisher nichts sagte). Haelt fest: tatsaechlicher Pfad (Umleitung auf
     // Netz/OneDrive sofort sichtbar), Schreib-Lese-Probe MIT Dauer, Zustand der beiden
     // Kerndateien. Laeuft im Hintergrund - haengt der Datenordner, haengt nicht der Start.
-    std::thread([]() {
+    fadenStart([]() {
         ULONGLONG t0 = GetTickCount64();
         std::wstring probe = dataDir() + L"\\startprobe.tmp";
         bool wr = writeFile(probe, "probe");
@@ -9516,7 +9579,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     // liest ihn nur noch - ohne Vorwaermung zeigte der allererste Blick "nicht
     // eingerichtet", bis die Hintergrund-Messung durch ist. Drei PowerShell-Laeufe,
     // seriell, unkritisch - aber NIE auf dem UI-Thread (realer Fall: Eingaben tot).
-    std::thread([]() { fpsTaskPresent(); senseTaskPresent(); schtaskPresent(L"K-Toolz-Analyze"); }).detach();
+    fadenStart([]() { fpsTaskPresent(); senseTaskPresent(); schtaskPresent(L"K-Toolz-Analyze"); }).detach();
     timeBeginPeriod(1);                              // praeziser Hintergrund-Poll (wie Electron/RTSS)
     startHotkeyPollThread();   // Gamepad-/Tastatur-Hotkey-Poll im EIGENEN Thread (125 Hz), entkoppelt vom
                                // UI-Thread: schnelles Toggeln + 2-Tasten-Kombis gehen nicht mehr verloren,

@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 #include "json.hpp"
+#include "json_safe.h"
 
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -138,14 +139,14 @@ inline int cmpVer3(const std::string& a, const std::string& b) {
 inline std::string runOnce(const Deps& d, const std::wstring& appDir, const std::string& currentVer, bool* restartRequired = nullptr) {
     if (restartRequired) *restartRequired = false;
     json s = d.loadSettings();
-    std::string feed = s.value("componentFeed", std::string("https://k-toolz.de/updates/k-toolz-components.json"));
+    std::string feed = jv(s, "componentFeed", std::string("https://k-toolz.de/updates/k-toolz-components.json"));
 
     std::string body = d.httpGetBody(feed);
     if (body.empty()) return "";
     json m = json::parse(body, nullptr, false);
     if (!m.is_object() || !m.contains("files")) return "";
-    std::string mver = m.value("version", "");
-    std::string baseUrl = m.value("baseUrl", "");
+    std::string mver = jv(m, "version", "");
+    std::string baseUrl = jv(m, "baseUrl", "");
     if (mver.empty() || baseUrl.empty()) return "";
     if (cmpVer3(currentVer, mver) >= 0) return "";   // nichts Neueres
 
@@ -153,12 +154,12 @@ inline std::string runOnce(const Deps& d, const std::wstring& appDir, const std:
     struct Item { std::string path, sha; uint64_t size; };
     std::vector<Item> todo;
     for (auto& f : m["files"]) {
-        std::string rel = f.value("path", ""), sha = f.value("sha256", "");
+        std::string rel = jv(f, "path", ""), sha = jv(f, "sha256", "");
         if (rel.empty() || sha.empty()) return "";                     // defektes Manifest: gar nichts tun
         if (rel.find("..") != std::string::npos) return "";            // Pfad-Traversal ausschliessen
         std::wstring target = appDir + L"\\" + std::wstring(rel.begin(), rel.end());
         if (_stricmp(sha256File(target).c_str(), sha.c_str()) != 0)
-            todo.push_back({ rel, sha, f.value("size", (uint64_t)0) });
+            todo.push_back({ rel, sha, jv(f, "size", (uint64_t)0) });
     }
     if (todo.empty()) return mver;   // Stand entspricht bereits dem Manifest
     d.log("comp-update: " + mver + ", " + std::to_string(todo.size()) + " Datei(en)");

@@ -12,6 +12,7 @@
 #include <vector>
 #include <regex>
 #include "json.hpp"
+#include "json_safe.h"
 #include "scan_games.h"   // lushell::toUtf8
 #pragma comment(lib, "winhttp.lib")
 
@@ -187,16 +188,16 @@ inline json steamGetItems(const std::vector<std::string>& appIds) {
     HttpResp r = httpGet("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=" + urlEnc(input.dump()));
     if (r.status != 200) return map;
     json j = json::parse(r.body, nullptr, false); if (!j.is_object()) return map;
-    for (auto& it : j.value("response", json::object()).value("store_items", json::array())) {
-        json a = it.value("assets", json::object());
-        std::string fmt = a.value("asset_url_format", "");
+    for (auto& it : jv(jv(j, "response", json::object()), "store_items", json::array())) {
+        json a = jv(it, "assets", json::object());
+        std::string fmt = jv(a, "asset_url_format", "");
         auto mk = [&](const std::string& f) -> json {
             if (fmt.empty() || f.empty()) return nullptr;
             std::string u = fmt; size_t p = u.find("${FILENAME}"); if (p != std::string::npos) u.replace(p, 11, f);
             return std::string(STEAM_ASSET_BASE) + u;
         };
-        bool isDlc = it.value("type", 0) != 0 || (it.contains("related_items") && it["related_items"].contains("parent_appid"));
-        map[std::to_string(it.value("id", 0ll))] = { {"name", it.value("name","")}, {"cover", mk(a.value("library_capsule",""))}, {"hero", mk(a.value("library_hero",""))}, {"isDlc", isDlc} };
+        bool isDlc = jv(it, "type", 0) != 0 || (it.contains("related_items") && it["related_items"].contains("parent_appid"));
+        map[std::to_string(jv(it, "id", 0ll))] = { {"name", jv(it, "name","")}, {"cover", mk(jv(a, "library_capsule",""))}, {"hero", mk(jv(a, "library_hero",""))}, {"isDlc", isDlc} };
     }
     return map;
 }
@@ -205,33 +206,33 @@ inline json steamSearch(const std::string& term) {   // storesearch-Rohtreffer [
     if (r.status != 200) return json::array();
     json j = json::parse(r.body, nullptr, false);
     json out = json::array();
-    if (j.is_object()) for (auto& i : j.value("items", json::array()))
-        out.push_back({ {"appId", std::to_string(i.value("id", 0ll))}, {"name", i.value("name","")} });
+    if (j.is_object()) for (auto& i : jv(j, "items", json::array()))
+        out.push_back({ {"appId", std::to_string(jv(i, "id", 0ll))}, {"name", jv(i, "name","")} });
     return out;
 }
 inline std::string resolveSteamAppId(const std::string& gameName) {
     std::string cleaned = cleanGameName(gameName), target = normName(cleaned);
     if (target.empty()) return "";
     json items = steamSearch(gameName);
-    for (auto& i : items) if (normName(i.value("name", "")) == target) return i.value("appId", "");
-    for (auto& i : items) if (closeNameMatch(cleanGameName(i.value("name", "")), cleaned)) return i.value("appId", "");
+    for (auto& i : items) if (normName(jv(i, "name", "")) == target) return jv(i, "appId", "");
+    for (auto& i : items) if (closeNameMatch(cleanGameName(jv(i, "name", "")), cleaned)) return jv(i, "appId", "");
     return "";   // KEIN "erstes Ergebnis"-Fallback (Cover-Bug-Lehre)
 }
 inline json fetchCoverSteam(const std::string& gameName, std::string appId) {
     if (appId.empty()) appId = resolveSteamAppId(gameName);
     if (appId.empty()) return nullptr;
-    json a = steamGetItems({ appId }).value(appId, json::object());
+    json a = jv(steamGetItems({ appId }), appId, json::object());
     std::vector<std::string> urls;
-    if (a.value("cover", json()).is_string()) urls.push_back(a["cover"].get<std::string>());
+    if (jv(a, "cover", json()).is_string()) urls.push_back(a["cover"].get<std::string>());
     for (auto& u : steamCoverUrls(appId)) urls.push_back(u);
     return fetchFirstImage(urls);
 }
 inline json fetchSteamHero(const std::string& gameName, std::string appId) {
     if (appId.empty()) appId = resolveSteamAppId(gameName);
     if (appId.empty()) return nullptr;
-    json a = steamGetItems({ appId }).value(appId, json::object());
+    json a = jv(steamGetItems({ appId }), appId, json::object());
     std::vector<std::string> urls;
-    if (a.value("hero", json()).is_string()) urls.push_back(a["hero"].get<std::string>());
+    if (jv(a, "hero", json()).is_string()) urls.push_back(a["hero"].get<std::string>());
     urls.push_back("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" + appId + "/library_hero.jpg");
     urls.push_back("https://cdn.akamai.steamstatic.com/steam/apps/" + appId + "/library_hero.jpg");
     return fetchFirstImage(urls);
@@ -239,29 +240,29 @@ inline json fetchSteamHero(const std::string& gameName, std::string appId) {
 inline json searchSteamArt(const std::string& term, bool wantHero) {
     std::string cleaned = cleanGameName(term);
     json steam = json::array();
-    for (auto& c : steamSearch(term)) if (closeNameMatch(cleanGameName(c.value("name", "")), cleaned)) { steam.push_back(c); if (steam.size() >= 12) break; }
-    std::vector<std::string> ids; for (auto& c : steam) ids.push_back(c.value("appId", ""));
+    for (auto& c : steamSearch(term)) if (closeNameMatch(cleanGameName(jv(c, "name", "")), cleaned)) { steam.push_back(c); if (steam.size() >= 12) break; }
+    std::vector<std::string> ids; for (auto& c : steam) ids.push_back(jv(c, "appId", ""));
     json assets = ids.empty() ? json::object() : steamGetItems(ids);
     json out = json::array();
     for (auto& c : steam) {
-        std::string id = c.value("appId", "");
-        json a = assets.value(id, json());
-        if (!a.is_object() || a.value("isDlc", false)) continue;   // DLCs ausblenden
+        std::string id = jv(c, "appId", "");
+        json a = jv(assets, id, json());
+        if (!a.is_object() || jv(a, "isDlc", false)) continue;   // DLCs ausblenden
         if (wantHero) {
             std::vector<std::string> hu;
-            if (a.value("hero", json()).is_string()) hu.push_back(a["hero"].get<std::string>());
+            if (jv(a, "hero", json()).is_string()) hu.push_back(a["hero"].get<std::string>());
             hu.push_back(std::string(STEAM_ASSET_BASE) + "steam/apps/" + id + "/library_hero.jpg");
             std::vector<std::string> seen;
             for (auto& u : hu) { json img = fetchFirstImage({ u });
                 if (img.is_string()) { std::string s = img.get<std::string>();
                     bool dup = false; for (auto& sv : seen) if (sv == s) { dup = true; break; }
-                    if (!dup) { seen.push_back(s); out.push_back({ {"source","Steam"},{"appId",id},{"name",c.value("name","")},{"cover",img} }); } } }
+                    if (!dup) { seen.push_back(s); out.push_back({ {"source","Steam"},{"appId",id},{"name",jv(c, "name","")},{"cover",img} }); } } }
         } else {
             std::vector<std::string> cu;
-            if (a.value("cover", json()).is_string()) cu.push_back(a["cover"].get<std::string>());
+            if (jv(a, "cover", json()).is_string()) cu.push_back(a["cover"].get<std::string>());
             for (auto& u : steamCoverUrls(id)) cu.push_back(u);
             json img = fetchFirstImage(cu);
-            if (img.is_string()) out.push_back({ {"source","Steam"},{"appId",id},{"name",c.value("name","")},{"cover",img} });
+            if (img.is_string()) out.push_back({ {"source","Steam"},{"appId",id},{"name",jv(c, "name","")},{"cover",img} });
         }
     }
     return out;
@@ -274,13 +275,13 @@ inline json msStoreCandidates(const std::string& term) {
     json j = json::parse(r.body, nullptr, false);
     json out = json::array();
     if (!j.is_object()) return out;
-    for (auto& res : j.value("Payload", json::object()).value("SearchResults", json::array())) {
-        json imgs = res.value("Images", json::array()); json pick = nullptr;
-        for (auto& i : imgs) if (i.value("ImageType", "") == "Poster") { pick = i; break; }
-        if (pick.is_null()) for (auto& i : imgs) if (i.value("ImageType", "") == "BoxArt") { pick = i; break; }
+    for (auto& res : jv(jv(j, "Payload", json::object()), "SearchResults", json::array())) {
+        json imgs = jv(res, "Images", json::array()); json pick = nullptr;
+        for (auto& i : imgs) if (jv(i, "ImageType", "") == "Poster") { pick = i; break; }
+        if (pick.is_null()) for (auto& i : imgs) if (jv(i, "ImageType", "") == "BoxArt") { pick = i; break; }
         if (pick.is_null() && imgs.size()) pick = imgs[0];
-        if (pick.is_object() && !pick.value("Url", "").empty())
-            out.push_back({ {"name", res.value("Title","")}, {"imageUrl", pick.value("Url","")} });
+        if (pick.is_object() && !jv(pick, "Url", "").empty())
+            out.push_back({ {"name", jv(res, "Title","")}, {"imageUrl", jv(pick, "Url","")} });
     }
     return out;
 }
@@ -302,7 +303,7 @@ inline json fetchMsImage(const std::string& url) {
 inline json fetchCoverMSStore(const std::string& gameName) {
     std::string cleaned = cleanGameName(gameName);
     for (auto& c : msStoreCandidates(gameName))
-        if (closeNameMatch(cleanGameName(c.value("name", "")), cleaned)) return fetchMsImage(c.value("imageUrl", ""));
+        if (closeNameMatch(cleanGameName(jv(c, "name", "")), cleaned)) return fetchMsImage(jv(c, "imageUrl", ""));
     return nullptr;   // Namensabgleich Pflicht (Editions-Suffix-Befund 2026-07-17)
 }
 inline json searchMsArt(const std::string& term) {
@@ -310,10 +311,10 @@ inline json searchMsArt(const std::string& term) {
     json out = json::array(); int taken = 0;
     for (auto& c : msStoreCandidates(term)) {
         if (taken >= 4) break;
-        if (!closeNameMatch(cleanGameName(c.value("name", "")), cleaned)) continue;
+        if (!closeNameMatch(cleanGameName(jv(c, "name", "")), cleaned)) continue;
         ++taken;
-        json cover = fetchMsImage(c.value("imageUrl", ""));
-        if (cover.is_string()) out.push_back({ {"source","Microsoft Store"},{"name",c.value("name","")},{"cover",cover} });
+        json cover = fetchMsImage(jv(c, "imageUrl", ""));
+        if (cover.is_string()) out.push_back({ {"source","Microsoft Store"},{"name",jv(c, "name","")},{"cover",cover} });
     }
     return out;
 }
@@ -323,7 +324,7 @@ inline json sgdbApi(const std::string& pathQuery, const std::string& key) {
     HttpResp r = httpGet("https://www.steamgriddb.com/api/v2" + pathQuery, L"Authorization: Bearer " + toW(key));
     if (r.status != 200) return nullptr;
     json j = json::parse(r.body, nullptr, false);
-    return (j.is_object() && j.value("success", false)) ? j.value("data", json()) : json(nullptr);
+    return (j.is_object() && jv(j, "success", false)) ? jv(j, "data", json()) : json(nullptr);
 }
 inline json sgdbArtwork(const std::string& term, const std::string& kind, const std::string& key) {
     json out = json::array();
@@ -332,20 +333,20 @@ inline json sgdbArtwork(const std::string& term, const std::string& kind, const 
     json gamesRaw = sgdbApi("/search/autocomplete/" + urlEnc(cleaned), key);
     if (!gamesRaw.is_array() || gamesRaw.empty()) return out;
     json games = json::array();
-    for (auto& g : gamesRaw) if (closeNameMatch(cleanGameName(g.value("name", "")), cleaned)) games.push_back(g);
+    for (auto& g : gamesRaw) if (closeNameMatch(cleanGameName(jv(g, "name", "")), cleaned)) games.push_back(g);
     int gi = 0;
     for (auto& g : games) {
         if (++gi > 2) break;   // bis zu 2 passende Spiele
         std::string ep = (kind == "hero")
-            ? "/heroes/game/" + std::to_string(g.value("id", 0ll)) + "?dimensions=1920x620,3840x1240&types=static&nsfw=false&humor=false&limit=8"
-            : "/grids/game/" + std::to_string(g.value("id", 0ll)) + "?dimensions=600x900,660x930&types=static&nsfw=false&humor=false&limit=8";
+            ? "/heroes/game/" + std::to_string(jv(g, "id", 0ll)) + "?dimensions=1920x620,3840x1240&types=static&nsfw=false&humor=false&limit=8"
+            : "/grids/game/" + std::to_string(jv(g, "id", 0ll)) + "?dimensions=600x900,660x930&types=static&nsfw=false&humor=false&limit=8";
         json items = sgdbApi(ep, key);
         if (!items.is_array()) continue;
         for (auto& it : items) {
             if (out.size() >= 8) break;   // Gesamt-Limit gegen zu grosse Downloads
-            std::string u = it.value("url", ""); if (u.empty()) continue;
+            std::string u = jv(it, "url", ""); if (u.empty()) continue;
             json img = fetchAnyImage(u);
-            if (img.is_string()) out.push_back({ {"source","SteamGridDB"},{"name",g.value("name","")},{"cover",img} });
+            if (img.is_string()) out.push_back({ {"source","SteamGridDB"},{"name",jv(g, "name","")},{"cover",img} });
         }
     }
     return out;
@@ -359,14 +360,14 @@ inline json fetchGameInfo(const std::string& gameName, std::string appId, bool e
     if (r.status != 200) return nullptr;
     json j = json::parse(r.body, nullptr, false);
     if (!j.is_object() || !j.contains(appId)) return nullptr;
-    json d = j[appId].value("data", json());
+    json d = jv(j[appId], "data", json());
     if (!d.is_object()) return nullptr;
-    std::string year, date = d.value("release_date", json::object()).value("date", "");
+    std::string year, date = jv(jv(j, "release_date", json::object()), "date", "");
     std::smatch m; if (std::regex_search(date, m, std::regex("\\d{4}"))) year = m[0];
     json genres = json::array(); int gc = 0;
-    for (auto& g : d.value("genres", json::array())) { if (gc++ >= 4) break; genres.push_back(g.value("description", "")); }
-    json devs = d.value("developers", json::array());
-    return { {"description", d.value("short_description","")}, {"genres", genres}, {"releaseYear", year},
+    for (auto& g : jv(d, "genres", json::array())) { if (gc++ >= 4) break; genres.push_back(jv(g, "description", "")); }
+    json devs = jv(d, "developers", json::array());
+    return { {"description", jv(d, "short_description","")}, {"genres", genres}, {"releaseYear", year},
              {"developer", devs.size() ? devs[0].get<std::string>() : ""} };
 }
 
