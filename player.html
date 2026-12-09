@@ -463,13 +463,21 @@
   //     der Steuerleiste bei Inaktivitaet aus; per 📊 angeheftet bleibt sie
   //     dauerhaft sichtbar. Zustand in localStorage gemerkt.
   var statsBtn = document.getElementById('statsBtn')
+  // Speicherzugriffe geschuetzt wie bei VID oben: sperrt der Browser Website-Daten, wirft schon
+  // das Lesen. applyStatsPref() laeuft auf oberster Ebene VOR connect() - ungeschuetzt brach das
+  // ganze Skript ab und der Zuschauer sah dauerhaft "Verbinde…" (Pruefbericht 09.12., T2).
+  var statsPinMerker = false   // gilt fuer diese Sitzung, wenn der Speicher gesperrt ist
+  function statsPinLesen() {
+    try { return (localStorage.getItem('ktoolzStatsPin') || localStorage.getItem('lumoraStatsPin')) === '1' } catch (e) { return statsPinMerker }
+  }
   function applyStatsPref() {
-    var pin = (localStorage.getItem('ktoolzStatsPin') || localStorage.getItem('lumoraStatsPin')) === '1'
+    var pin = statsPinLesen()
     document.body.classList.toggle('stats-pinned', pin)
     if (statsBtn) statsBtn.style.opacity = pin ? '1' : '.55'
   }
   function toggleStats() {
-    localStorage.setItem('ktoolzStatsPin', (localStorage.getItem('ktoolzStatsPin') || localStorage.getItem('lumoraStatsPin')) === '1' ? '0' : '1'); localStorage.removeItem('lumoraStatsPin')
+    var neu = !statsPinLesen(); statsPinMerker = neu
+    try { localStorage.setItem('ktoolzStatsPin', neu ? '1' : '0'); localStorage.removeItem('lumoraStatsPin') } catch (e) {}
     applyStatsPref()
   }
   applyStatsPref()

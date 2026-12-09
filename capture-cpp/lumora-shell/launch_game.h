@@ -351,7 +351,11 @@ inline bool processFromFolder(const std::wstring& exeName, const std::wstring& d
 
 inline bool probeRunning(const LaunchSession& s) {
     if (!s.appId.empty() && steamAppRunning(s.appId) == 1) return true;   // 1) Steam-Registry
-    if (processByName(s.exeName)) return true;                            // 2) Exe-Name
+    // 2) Exe-Name - bei echten Programmdateien NUR aus dem Spielordner (wie der Fremdstart-Waechter):
+    // ein gleichnamiges fremdes Programm (launcher.exe, game.exe, start.exe ...) galt sonst als
+    // "Spiel laeuft" - Start gesperrt, Spielzeit gezaehlt, HDR blieb an. Bei Verknuepfungen ist der
+    // Ordner der Verknuepfung nicht der des Ziels, dort bleibt es beim reinen Namen.
+    if (s.isLnk ? processByName(s.exeName) : processFromFolder(s.exeName, s.gameDir)) return true;
     if (!s.isLnk && !isGenericFolder(s.gameDir) && anyProcessInFolder(s.gameDir)) return true;   // 3) Ordner-Prozess (nur echter Spielordner)
     return false;
 }
@@ -366,6 +370,30 @@ inline DWORD pidByName(const std::wstring& exeName) {
     if (Process32FirstW(snap, &pe)) do {
         std::wstring n = pe.szExeFile; for (auto& c : n) c = towlower(c);
         if (n == low) { pid = pe.th32ProcessID; break; }
+    } while (Process32NextW(snap, &pe));
+    CloseHandle(snap);
+    return pid;
+}
+// PID eines Prozesses mit diesem Namen aus diesem Ordner (oder darunter); nicht lesbare Prozesse
+// zaehlen hier NICHT (ohne Pfad keine Zuordnung - dann bleibt das Polling als Sicherheitsnetz).
+inline DWORD pidByNameInFolder(const std::wstring& exeName, const std::wstring& dir) {
+    std::wstring low = exeName; for (auto& c : low) c = towlower(c);
+    std::vector<std::wstring> prefixes = folderPrefixes(dir);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{ sizeof(pe) }; DWORD pid = 0;
+    if (Process32FirstW(snap, &pe)) do {
+        std::wstring n = pe.szExeFile; for (auto& c : n) c = towlower(c);
+        if (n != low) continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (!h) continue;
+        wchar_t buf[MAX_PATH * 2] = {}; DWORD len = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(h, 0, buf, &len)) {
+            std::wstring p = buf; for (auto& c : p) c = towlower(c);
+            if (startsWithAny(p, prefixes)) pid = pe.th32ProcessID;
+        }
+        CloseHandle(h);
+        if (pid) break;
     } while (Process32NextW(snap, &pe));
     CloseHandle(snap);
     return pid;
@@ -391,8 +419,10 @@ inline DWORD pidInFolder(const std::wstring& dir) {
     return pid;
 }
 inline DWORD probePid(const LaunchSession& s) {
-    DWORD pid = pidByName(s.exeName);
-    if (!pid && !s.isLnk) pid = pidInFolder(s.gameDir);
+    // Gleiche Regel wie probeRunning: Name + Spielordner; "irgendein Prozess aus dem Ordner" nur bei
+    // einem echten Spielordner (kein Sammelordner) - sonst haengt der Exit-Wait an einem fremden Programm.
+    DWORD pid = s.isLnk ? pidByName(s.exeName) : pidByNameInFolder(s.exeName, s.gameDir);
+    if (!pid && !s.isLnk && !isGenericFolder(s.gameDir)) pid = pidInFolder(s.gameDir);
     return pid;
 }
 

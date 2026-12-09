@@ -126,8 +126,21 @@ inline std::string absUrl(const std::string& base, const std::string& u) {
 // einem DHCP-/Netzwechsel zeigte die Freigabe sonst auf die alte Adresse.
 inline std::mutex& ctrlMx() { static std::mutex m; return m; }
 inline std::string routerName() { std::lock_guard<std::mutex> lk(ctrlMx()); return routerNameRef(); }
+// Zwischenspeicher der Steueradressen (IGD + IPv6-Firewall). Zugriff nur unter ctrlMx().
+// Frueher function-static in den Aufloesern: einmal gefunden, galt die Adresse bis zum App-Ende -
+// nach Netzwechsel, Routertausch oder geaenderter Steueradresse schlugen alle Freigaben fehl
+// (Pruefbericht 09.12., T1). forgetControl()/forgetV6Firewall() verwerfen sie, wenn der Router
+// unter der gemerkten Adresse nicht mehr antwortet.
+struct CtrlCache { Ctrl ctrl; ULONGLONG failedAt = 0; };
+inline CtrlCache& igdCache() { static CtrlCache c; return c; }
+inline CtrlCache& v6Cache() { static CtrlCache c; return c; }
+inline void forgetControl() { std::lock_guard<std::mutex> lk(ctrlMx()); igdCache() = CtrlCache{}; }
+inline void forgetV6Firewall() { std::lock_guard<std::mutex> lk(ctrlMx()); v6Cache() = CtrlCache{}; }
+// Antwort, die NICHT vom erwarteten Dienst stammt: keine Verbindung (0) oder Pfad unbekannt (404).
+// UPnP-Fehler kommen als HTTP 500 mit Fehlercode - die Adresse stimmt dann.
+inline bool ctrlVeraltet(int status) { return status == 0 || status == 404; }
 inline bool resolveControl(Ctrl& out) {
-    static Ctrl ctrl; static ULONGLONG failedAt = 0;
+    Ctrl& ctrl = igdCache().ctrl; ULONGLONG& failedAt = igdCache().failedAt;
     {
         std::lock_guard<std::mutex> lk(ctrlMx());
         if (!ctrl.controlURL.empty()) { out = ctrl; out.localIp = lanIpFor(); return true; }
@@ -158,7 +171,7 @@ inline bool resolveControl(Ctrl& out) {
 }
 // IGDv2-IPv6-Firewall-controlURL (fuer Pinholes). Gleiche Cache-/Wiederholungsregel.
 inline bool resolveV6Firewall(Ctrl& out) {
-    static Ctrl ctrl; static ULONGLONG failedAt = 0;
+    Ctrl& ctrl = v6Cache().ctrl; ULONGLONG& failedAt = v6Cache().failedAt;
     {
         std::lock_guard<std::mutex> lk(ctrlMx());
         if (!ctrl.controlURL.empty()) { out = ctrl; return true; }
@@ -189,6 +202,11 @@ inline bool resolveV6Firewall(Ctrl& out) {
 inline std::string getExternalIp() {
     Ctrl c; if (!resolveControl(c)) return "";
     auto r = soap(c.controlURL, c.serviceType, "GetExternalIPAddress", "");
+    if (ctrlVeraltet(r.status)) {   // gemerkte Adresse tot: verwerfen, neu suchen, einmal wiederholen
+        forgetControl();
+        if (!resolveControl(c)) return "";
+        r = soap(c.controlURL, c.serviceType, "GetExternalIPAddress", "");
+    }
     return xmlTag(r.body, "NewExternalIPAddress");
 }
 // Portfreigabe MIT Lease (Standard 3600 s, der Aufrufer erneuert vor Ablauf): eine Freigabe, die
@@ -209,6 +227,11 @@ inline bool mapPort(int port, const char* proto, const char* desc, int leaseSec 
     };
     if (permanent) *permanent = false;
     auto r = soap(c.controlURL, c.serviceType, "AddPortMapping", inner(leaseSec));
+    if (ctrlVeraltet(r.status)) {   // gemerkte Adresse tot: verwerfen, neu suchen, einmal wiederholen
+        forgetControl();
+        if (!resolveControl(c) || c.localIp.empty()) return false;
+        r = soap(c.controlURL, c.serviceType, "AddPortMapping", inner(leaseSec));
+    }
     if (r.status == 200) return true;
     if (leaseSec != 0 && xmlTag(r.body, "errorCode") == "725") {
         if (permanent) *permanent = true;
@@ -265,6 +288,11 @@ inline std::string addPinhole(const std::string& v6, int port, const char* proto
     std::string inner = "<RemoteHost></RemoteHost><RemotePort>0</RemotePort><InternalClient>" + v6 +
         "</InternalClient><InternalPort>" + std::to_string(port) + "</InternalPort><Protocol>" + std::to_string(pr) + "</Protocol><LeaseTime>86400</LeaseTime>";
     auto r = soap(c->controlURL, c->serviceType, "AddPinhole", inner);
+    if (ctrlVeraltet(r.status)) {   // gemerkte Adresse tot: verwerfen, neu suchen, einmal wiederholen
+        forgetV6Firewall();
+        if (!resolveV6Firewall(cc)) { lastPinholeError = "router nicht mehr erreichbar"; return ""; }
+        r = soap(c->controlURL, c->serviceType, "AddPinhole", inner);
+    }
     if (r.status != 200) {   // Grund festhalten: manche Router lehnen Pinholes fuer bestimmte Adressen ab (z. B. die SLAAC-Adresse)
         std::string code = xmlTag(r.body, "errorCode"), desc = xmlTag(r.body, "errorDescription");
         lastPinholeError = "http " + std::to_string(r.status) + (code.empty() ? "" : " upnp " + code) + (desc.empty() ? "" : " " + desc);

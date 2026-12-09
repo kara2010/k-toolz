@@ -798,6 +798,15 @@ static void opNaechstes(int dir, bool perHotkey) {
 static std::set<std::string> g_opVorher;
 static void opAutomatikTick(const std::set<std::string>& running) {
     json p = g_opCache.is_object() ? g_opCache : opLaden();
+    // Erster Takt nach dem App-Start: eine Automatik-Sitzung der vorigen Sitzung wieder aufnehmen.
+    // Der Ausloeser stand frueher nur im Speicher - nach einem Neustart ohne das Spiel blieb dessen
+    // Profil dauerhaft aktiv, ohne Ruecksprung aufs Grundprofil (Pruefbericht 09.12., P3).
+    static bool ersterTakt = true;
+    if (ersterTakt) {
+        ersterTakt = false;
+        std::string ae = osdprof::str(p, "autoExe");
+        if (g_opAuto.empty() && !ae.empty()) g_opAuto = "exe:" + ae;
+    }
     std::string aktivExe = g_opAuto.rfind("exe:", 0) == 0 ? g_opAuto.substr(4) : "";
     json e = osdprof::automatik(p, running, g_opVorher, aktivExe);
     g_opVorher = running;
@@ -805,6 +814,9 @@ static void opAutomatikTick(const std::set<std::string>& running) {
     std::string exe = jv(e, "exe", ""), id = jv(e, "id", "");
     if (exe.empty()) { g_opAuto.clear(); opWechsel(osdprof::str(p, "grund"), false, true, false); }
     else { g_opAuto = "exe:" + exe; opWechsel(id, false, true, true); }
+    // Ausloeser in der Profildatei festhalten (bzw. loeschen), damit er einen Neustart ueberlebt.
+    { json p2 = opLaden();
+      if (osdprof::str(p2, "autoExe") != exe) { if (exe.empty()) p2.erase("autoExe"); else p2["autoExe"] = exe; opSpeichern(p2); } }
 }
 
 // --- Eingabe-Bruecke: Profile (input-profiles.json) + Auto-Aktivierung ---------------
@@ -1210,7 +1222,10 @@ static json launchGame(const json& args) {
                 : (L"steam://run/" + luart::toW(appId) + L"//" + luart::toW(luart::urlEnc(narrow(argStr))));
             rc = ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else if (isLnk) {
-            rc = ShellExecuteW(nullptr, L"open", gamePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            // Verknuepfung: Startparameter und "Als Administrator" galten hier frueher nicht, obwohl der
+            // Optionsdialog beides anbietet. Windows haengt die Parameter an die der Verknuepfung an
+            // (gemessen 09.12.) und kennt fuer Verknuepfungen denselben Administrator-Start wie fuer Programme.
+            rc = ShellExecuteW(nullptr, admin ? L"runas" : L"open", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), nullptr, SW_SHOWNORMAL);
         } else if (admin) {
             rc = ShellExecuteW(nullptr, L"runas", gamePath.c_str(), argStr.empty() ? nullptr : argStr.c_str(), gameDir.empty() ? nullptr : gameDir.c_str(), SW_SHOWNORMAL);   // UAC
         } else {
@@ -4925,10 +4940,14 @@ static void ensureOsdSetup() {
             ? L"Start-Process -FilePath '" + q(elevExe) + L"' -Verb RunAs -WindowStyle Hidden -ArgumentList '--ps-encoded','" + b64w + L"'"
             : L"Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -EncodedCommand " + b64w + L"'";
         status("OSD-Einrichtung: Warte auf deine Bestaetigung (Windows-Sicherheitsabfrage) ...");
-        runCaptureOutput(L"powershell -NoProfile -Command \"" + outer + L"\"", 20000);
+        // Ablehnung der Windows-Abfrage direkt erkennen (Start-Process wirft dann) - wie bei StutterHunter.
+        // Frueher lief danach die Warteschleife bis zu 90 Durchlaeufe weiter (Pruefbericht 09.12., P5).
+        std::string elevOut = runCaptureOutput(L"powershell -NoProfile -Command \"try { " + outer + L" -ErrorAction Stop; 'ELEV-OK' } catch { 'ELEV-ABGELEHNT' }\"", 20000);
+        const bool abgelehnt = elevOut.find("ELEV-ABGELEHNT") != std::string::npos;
+        if (abgelehnt) bcLogStream("osd-setup: Windows-Abfrage abgelehnt");
         // 3) Warten, bis alles da ist (Install braucht Momente), dann Broker anwerfen.
         bool working = false, ok = false;
-        for (int tries = 0; tries < 90; ++tries) {
+        for (int tries = 0; tries < 90 && !abgelehnt; ++tries) {
             bool fpsOk = !needFps || fpsTaskPresent();
             bool pioOk = !needPawnio || pawnioInstalled();
             bool senseOk = (!needSense && !needPawnio) || senseTaskPresent();
@@ -4940,7 +4959,15 @@ static void ensureOsdSetup() {
         statusDone(ok ? "OSD-Einrichtung abgeschlossen - alle Werte kommen gleich rein. ✓"
                       : "OSD-Einrichtung nicht abgeschlossen - erneut ueber Einstellungen → Overlay.");
         brokerSpawnReset(); brokersEnsure();   // Broker sofort anwerfen (Spawn-Sperre/Backoff zuruecksetzen)
-        g_osdSetupChecked = true;   // in dieser Sitzung nicht erneut die PowerShell-Checks fahren
+        if (ok) g_osdSetupChecked = true;   // in dieser Sitzung nicht erneut die PowerShell-Checks fahren
+        else {
+            // Nicht abgeschlossen (abgelehnt/Zeitueberschreitung): wie ein "Abbrechen" im Erklaerdialog
+            // behandeln - nicht bei jedem Einschalten neu fragen, aber die Zeile "Jetzt einrichten"
+            // zeigen. Frueher galt die Sitzung als "geprueft": kein Knopf, kein zweiter Versuch bis
+            // zum App-Neustart, obwohl die Meldung auf die Einstellungen verwies (Pruefbericht 09.12., P1).
+            settingsAendern([&](json& s) { s["osdSetupDeclined"] = true; });
+            sendToUi("osd-fps-off", nullptr);
+        }
         g_osdSetupRunning = false;
     }).detach();
 }
@@ -5392,14 +5419,18 @@ static void ensureVigemSetup() {
         // Der Nutzer hat "Aktivieren" geklickt (nicht nur eingerichtet) -> Bruecke jetzt auch
         // WIRKLICH starten, sonst bliebe der Schalter trotz erfolgreicher Installation auf "aus".
         // lubridge::start pusht input-bridge-active -> die UI kippt den Schalter auf "an".
+        bool aktiviert = false;
         if (ok && g_bridgeStartAfterSetup) {
             json prof; std::string id;
             { std::lock_guard<std::mutex> lk(g_bridgePendingMx); prof = g_bridgePendingProfile; id = g_bridgePendingId; }
-            g_bridgeAutoGame.clear(); lubridge::start(prof, "nach-setup", false, id);
+            g_bridgeAutoGame.clear(); aktiviert = lubridge::start(prof, "nach-setup", false, id);
         }
         g_bridgeStartAfterSetup = false;
-        statusDone(ok ? "WheelToPad eingerichtet und aktiviert - das virtuelle Gamepad ist an. ✓"
-                      : "Einrichtung nicht abgeschlossen - erneut über Einstellungen → WheelToPad.");
+        // Meldung nach dem TATSAECHLICHEN Ergebnis: frueher hiess es "aktiviert", auch wenn das
+        // Aktivieren direkt nach der Installation scheiterte (Pruefbericht 09.12., W6).
+        statusDone(!ok ? "Einrichtung nicht abgeschlossen - erneut über Einstellungen → WheelToPad."
+                 : aktiviert ? "WheelToPad eingerichtet und aktiviert - das virtuelle Gamepad ist an. ✓"
+                             : "WheelToPad eingerichtet. ✓ Das virtuelle Gamepad kannst du jetzt mit „Aktivieren“ einschalten.");
         g_vigemSetupRunning = false;
     }).detach();
 }
@@ -7074,8 +7105,17 @@ static json handleChannel(const std::string& channel, const json& args) {
         // (exe, id|null): Programm mit Profil verknuepfen bzw. Verknuepfung loesen
         json p = opLaden(); std::string exe = osdprof::exeNorm(args[0].get<std::string>());
         if (exe.empty()) return false;
-        if (args[1].is_string() && osdprof::hat(p, args[1].get<std::string>())) p["programme"][exe] = args[1]; else p["programme"].erase(exe);
+        const bool verknuepft = args[1].is_string() && osdprof::hat(p, args[1].get<std::string>());
+        if (verknuepft) p["programme"][exe] = args[1]; else p["programme"].erase(exe);
         opSpeichern(p); opMelden(p);
+        if (verknuepft) {
+            // Laeuft das Programm bereits, soll sein Profil JETZT gelten ("Laufendes Programm waehlen").
+            // Die Automatik wertet nur neu erschienene Programme - also als "noch nicht gesehen"
+            // vormerken; der naechste Takt (max. 2 s) schaltet dann um (Pruefbericht 09.12., P2).
+            std::lock_guard<std::mutex> lk(g_launchMx);
+            g_opVorher.erase(exe);
+            if (g_opAuto == "exe:" + exe) g_opAuto.clear();   // anderes Profil fuer den laufenden Ausloeser
+        }
         return exe;
     }
     if (channel == "set-hotkey") {   // (accelerator, which) wie Electron; Rueckgabe {ok}
@@ -7576,13 +7616,19 @@ static json handleChannel(const std::string& channel, const json& args) {
             json j = json::parse(readFile(pfad), nullptr, false);
             if (!j.is_object() || !j.contains("share")) return false;
             id = jv(j["share"], "id", ""); tok = jv(j["share"], "token", ""); }
-        if (!id.empty() && !tok.empty())       // Netz ausserhalb der Dateisperre
-            luart::httpGet("https://k-toolz.de/bericht.php?a=del&id=" + id + "&token=" + tok, L"", 15000);
+        if (!id.empty() && !tok.empty()) {     // Netz ausserhalb der Dateisperre
+            luart::HttpResp r = luart::httpGet("https://k-toolz.de/bericht.php?a=del&id=" + id + "&token=" + tok, L"", 15000);
+            // Nur bei einer eindeutigen Antwort des Servers lokal vergessen: 200 = geloescht, 403/404 =
+            // dort nicht (mehr) vorhanden. Ohne Antwort (kein Netz, 5xx, 429) Link und Ruecknahme-
+            // Schluessel BEHALTEN - frueher wurden sie trotzdem geloescht, der Bericht blieb online
+            // und liess sich nie mehr zurueckziehen (Pruefbericht 09.12., S3).
+            if (r.status != 200 && r.status != 403 && r.status != 404)
+                return json{ {"ok", false}, {"error", r.status == 0 ? "kein-netz" : "server"} };
+        }
         {   std::lock_guard<std::mutex> lkF(g_anFileMx);   // frisch lesen: eine Notiz von eben bleibt erhalten
             json j = json::parse(readFile(pfad), nullptr, false);
-            if (j.is_object()) { j.erase("share");     // lokal in jedem Fall entfernen: der Nutzer
-                writeFile(pfad, j.dump()); } }         // hat zurueckgezogen, das darf nicht am Netz haengen
-        return true;
+            if (j.is_object()) { j.erase("share"); writeFile(pfad, j.dump()); } }
+        return json{ {"ok", true} };
     }
     if (channel == "list-gpus") {   // auslesbare GPUs (NVML + ADL), Format {id,label} wie listGpus
         nvmlInitOnce(); luadl::setup();
@@ -7669,6 +7715,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     }
     if (channel == "setup-osd") {   // Einstellungen -> Overlay -> "OSD einrichten": Dialog+UAC sofort anbieten
         json s = settingsAendern([&](json& x) { x["osdSetupDeclined"] = false; });
+        g_osdSetupChecked = false;   // ausdruecklicher Wunsch: in jedem Fall neu pruefen und anbieten
         ensureOsdSetup();   // zeigt nur, was wirklich fehlt (FPS-Task/PawnIO/Sensor-Task)
         return s;
     }
@@ -8830,6 +8877,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         pruef("laufendes Pad: aktives Profil wird uebernommen", setProfile(pj, "pA"));
         g_feeding = false;
         pruef("ohne laufendes Pad: jedes Profil (Live-Vorschau)", setProfile(pj, "pB"));
+        {   // Hat ohne festes Geraet: der nicht neutrale gewinnt, egal welches Geraet zuerst sortiert (W3)
+            std::lock_guard<std::mutex> lk(g_mx);
+            const DWORD hat = (1u << 16) | 0x39;
+            g_vals.clear();
+            g_vals[AxisKey{ "044F", "0001", hat }] = -1.0;    // erstes Geraet: Hat neutral
+            g_vals[AxisKey{ "046D", "0002", hat }] = 0.25;    // zweites Geraet: Hat nach rechts
+            const double* hv = findHatVal(1, 0x39);
+            pruef("Hat bei zwei Geraeten: der betaetigte zaehlt, nicht der erste", hv && *hv == 0.25);
+            g_vals[AxisKey{ "046D", "0002", hat }] = -1.0;
+            hv = findHatVal(1, 0x39);
+            pruef("Hat bei zwei Geraeten: beide neutral -> neutral", hv && *hv < 0);
+            g_vals.clear();
+            pruef("Hat ohne Geraet -> kein Wert", findHatVal(1, 0x39) == nullptr);
+        }
         { std::lock_guard<std::mutex> lk(g_mx); g_activeId.clear(); g_profile = Profile{}; }
         res += fehler ? ("FEHLER: " + std::to_string(fehler) + "\n") : "ALLE OK\n";
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);

@@ -269,6 +269,19 @@ inline const double* findAxisVal(const std::string& vid, const std::string& pid,
     for (auto& [k, v] : g_vals) if (k.pu == pu) return &v;
     return nullptr;
 }
+// Hat ohne festes Geraet ("Alle Geraete"): den ersten Hat nehmen, der gerade NICHT neutral ist.
+// findAxisVal lieferte den ersten Hat ueberhaupt (kleinste VID) - war der neutral, blieb der Hat
+// jedes weiteren Geraets wirkungslos (Pruefbericht 09.12., W3).
+inline const double* findHatVal(USHORT usagePage, USHORT usage) {
+    DWORD pu = ((DWORD)usagePage << 16) | usage;
+    const double* erster = nullptr;
+    for (auto& [k, v] : g_vals) {
+        if (k.pu != pu) continue;
+        if (v >= 0) return &v;
+        if (!erster) erster = &v;
+    }
+    return erster;
+}
 inline bool findBtnPressed(const std::string& vid, const std::string& pid, USHORT usage) {
     if (!vid.empty()) return g_btns.count(BtnKey{ vid, pid, usage }) > 0;
     for (auto& k : g_btns) if (k.usage == usage) return true;
@@ -378,7 +391,9 @@ inline void setAxisTarget(XUSB_REPORT& r, Tgt t, double shaped) {
 inline void rebuildReport() {
     XUSB_REPORT r{};
     for (auto& m : g_profile.axes) {
-        const double* pv = findAxisVal(m.vid, m.pid, m.usagePage, m.usage); if (!pv) continue;
+        const double* pv = (m.target == Tgt::DPAD && m.vid.empty()) ? findHatVal(m.usagePage, m.usage)
+                                                                    : findAxisVal(m.vid, m.pid, m.usagePage, m.usage);
+        if (!pv) continue;
         if (m.target == Tgt::DPAD) {                    // Hat-Switch (Usage 0x39) -> DPad
             // Der Parser legt Hats als Richtungsindex/8 ab; neutral (raw ausserhalb
             // LogicalMin..Max) = -1. 8 Richtungen im Uhrzeigersinn ab "oben".
@@ -580,7 +595,16 @@ inline LRESULT CALLBACK bridgeWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_TIMER: {   // Keepalive: Report bei Funkstille frisch halten (ViGEm-Watchdog/Idle)
         std::lock_guard<std::mutex> vg(g_vigemMx);   // gleiche Sperre wie rebuildReport (s. dort)
-        if (g_feeding.load() && g_vigem && g_target) vigem_target_x360_update(g_vigem, g_target, g_report);
+        if (g_feeding.load() && g_vigem && g_target) {
+            vigem_target_x360_update(g_vigem, g_target, g_report);
+            // XInput-Platz nachfragen, solange er unbekannt ist: direkt nach dem Anlegen meldet der
+            // Treiber ihn nicht immer. Frueher blieb er dann fuer die ganze Sitzung -1 und der Echo-
+            // Schutz (Gamepad-Hotkeys, Controller-Anzeige, Selbsttest) fiel aus (Pruefbericht 09.12., W2).
+            if (g_vigemSlot.load() < 0) {
+                ULONG idx = 0;
+                if (VIGEM_SUCCESS(vigem_target_x360_get_user_index(g_vigem, g_target, &idx))) g_vigemSlot = (LONG)idx;
+            }
+        }
         return 0;
     }
     case LUBRIDGE_WM_STOP: DestroyWindow(h); return 0;

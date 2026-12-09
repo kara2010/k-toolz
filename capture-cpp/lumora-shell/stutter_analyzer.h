@@ -196,7 +196,11 @@ public:
         // Schonfrist nach (Neu-)Wahl des Ziels: die ersten Sekunden eines Spiels sind
         // Lade-/Shader-Phase - deren Spitzen als "Ruckler mit Taeter Spiel" zu melden
         // ist irrefuehrend (real passiert: Rennspiel wurde beim Start selbst verdaechtigt).
-        graceUntil_ = lastPresent_ + 10.0;
+        // Die Frist beginnt mit dem ERSTEN Bild des neuen Ziels (pushFrame). Frueher zaehlte sie ab
+        // dem letzten Bild des vorigen Ziels - ohne voriges Ziel also ab Sitzungsbeginn: wer die
+        // Messung vor dem Spiel startete (der empfohlene Weg) oder das Spiel wechselte, hatte gar
+        // keine Schonfrist (Pruefbericht 09.12., S1; per Nachbau belegt).
+        zielNeu_ = true;
     }
     uint32_t targetPid() const { return cfg_.targetPid; }
     ~StutterAnalyzer() { stop(); if (evt_) CloseHandle(evt_); }   // Ereignis-Handle wurde nie geschlossen
@@ -206,6 +210,12 @@ public:
         // Ohne Ziel nichts auswerten: die Presents ALLER Prozesse ergaben Schein-Frametimes,
         // und das Spiel selbst konnte als "stoerendes Programm" erscheinen (Pruefbericht M3)
         if (!cfg_.targetPid || pid != cfg_.targetPid) return;
+        if (zielNeu_.exchange(false)) {
+            // Erstes Bild eines neuen Ziels: Schonfrist ab hier, und KEINE Frametime gegen das letzte
+            // Bild des vorigen Ziels bilden (ergab ein Schein-Bild von bis zu 5 s in Kurve/Statistik).
+            lastPresent_ = t; graceUntil_ = t + 10.0;
+            return;
+        }
         double last = lastPresent_;
         lastPresent_ = t;
         if (last <= 0) return;
@@ -595,6 +605,7 @@ private:
     double bucketT0_ = 0;
     // Frame-Zustand (nur Present-Thread)
     double lastPresent_ = 0, lastSpikeT_ = -1, graceUntil_ = 0;
+    std::atomic<bool> zielNeu_{ false };   // Ziel gewechselt: naechstes Ziel-Bild startet die Schonfrist
     volatile uint64_t frameCount_ = 0;
     float recent_[64] = {};   // fester Live-Ring fuer recentFt (lockfrei, nie realloziert)
     Limit lastLimit_ = Limit::Unknown;

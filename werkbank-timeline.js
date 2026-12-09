@@ -27,11 +27,15 @@
     var sync = ff.sync || [], si = 0;
     var x = ff.t0 || 0;
     for (var i = 0; i < n; i++) {
+      // Zeitpunkt von Bild i = Zeitpunkt des Vorgaengers + EIGENE Frametime (x[i]=x[i-1]+q[i],
+      // so schreibt es der Analyzer). Frueher wurde um die Frametime des VORGAENGERS weitergezaehlt:
+      // ein 500-ms-Haenger stand 483 ms zu frueh, Ruckler-Marke und Kurvenspitze fielen auseinander
+      // (Pruefbericht 09.12., S2; nachgerechnet).
+      if (i > 0) x += ff.q[i] / 100000;   // 10-us-Einheiten -> Sekunden
       // Stuetzpunkt an diesem Index? Dann Achse exakt setzen (Drift zurueck auf 0).
       while (si < sync.length && sync[si][0] === i) { x = sync[si][1]; si++; }
       t[i] = x;
       ft[i] = ff.q[i] / 100;            // 10-us-Einheiten -> ms
-      x += ff.q[i] / 100000;            // -> Sekunden
     }
     return { t: t, ft: ft, n: n };
   }

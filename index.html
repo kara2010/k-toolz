@@ -1615,6 +1615,7 @@ const I18N_EN = {
   "Dieser Bericht ist zu groß zum Teilen.": "This report is too large to share.",
   "Der Server nimmt gerade keine Berichte mehr an.": "The server is not accepting reports right now.",
   "Keine Verbindung zum Server. Internetverbindung prüfen.": "No connection to the server. Please check your internet connection.",
+  "Der Link konnte nicht zurückgezogen werden (Server nicht erreichbar). Bitte später erneut versuchen.": "The link could not be withdrawn (server not reachable). Please try again later.",
   "Das Hochladen hat nicht geklappt.": "The upload did not succeed.",
   "geteilt": "shared",
 
@@ -3503,6 +3504,11 @@ const IB_BTNS = [['A','A'],['B','B'],['X','X'],['Y','Y'],['LB','LB (Schulter lin
 const IB_AXIS_NAMES = { 0x30:'X', 0x31:'Y', 0x32:'Z', 0x33:'Rx', 0x34:'Ry', 0x35:'Rz', 0x36:'Schieberegler', 0x37:'Drehregler', 0x39:'POV-Hat' }
 function ibAxisName(up, u) { return IB_AXIS_NAMES[u] ? window.tr(IB_AXIS_NAMES[u]) : (window.tr('Achse 0x') + u.toString(16).toUpperCase()) }
 function ibProf() { return (ibProfiles && ibCurrent && ibProfiles.profiles[ibCurrent]) || null }
+// Angezeigtes Profil an die Shell geben, damit die Live-Vorschau damit rechnet. Frueher geschah das
+// nur beim Speichern: nach dem Oeffnen des Reiters oder einem Profilwechsel blieb das Controller-Bild
+// neutral bzw. zeigte das vorige Profil, bis ein Regler bewegt wurde (Pruefbericht 09.12., W1).
+// Laeuft das Pad mit einem ANDEREN Profil, lehnt die Shell ab - das laufende Spiel bleibt unberuehrt.
+function ibPushProfile() { const p = ibProf(); if (p) ipcRenderer.invoke('input-bridge-set-profile', p, ibCurrent) }
 let ibSaveWarned = false
 async function ibSave() {
   if (!ibProfiles) return
@@ -3536,6 +3542,7 @@ async function ibOpen() {   // beim Oeffnen des Tabs: alles frisch laden
   const st = await ipcRenderer.invoke('input-bridge-status') || {}
   if (st.active && st.activeId && ibProfiles.profiles[st.activeId]) ibCurrent = st.activeId
   if (!ibCurrent || !ibProfiles.profiles[ibCurrent]) ibCurrent = ids[0] || null
+  ibPushProfile()
   ibRenderProfiles(); ibRenderMap(); ibRenderLinks(); ibRefreshDevices(); ibRefreshStatus()
 }
 function ibRenderProfiles() {
@@ -3544,7 +3551,7 @@ function ibRenderProfiles() {
   sel.innerHTML = ids.length ? ids.map(id => `<option value="${esc(id)}" ${id === ibCurrent ? 'selected' : ''}>${esc(ibProfiles.profiles[id].name || id)}</option>`).join('')
     : `<option value="">${window.tr ? window.tr('Noch kein Profil – mit „+ Neu" anlegen') : 'Noch kein Profil'}</option>`
 }
-function ibSelectProfile(id) { if (ibProfiles.profiles[id]) { ibCancelCapture(); ibCurrent = id; ibRenderMap(); ibRenderDeviceSel() } }
+function ibSelectProfile(id) { if (ibProfiles.profiles[id]) { ibCancelCapture(); ibCurrent = id; ibPushProfile(); ibRenderMap(); ibRenderDeviceSel() } }
 async function ibNewProfile() {
   const vorschlag = window.tr('Profil ') + (Object.keys(ibProfiles.profiles).length + 1)
   const eingabe = await lumoraPrompt(window.tr('Profilname:'), vorschlag)
@@ -4236,7 +4243,10 @@ async function anShare(file) {
 }
 async function anUnshare(file) {
   if (!await lumoraConfirm(window.tr('Den geteilten Link zurückziehen? Er ist danach nicht mehr abrufbar.'))) return
-  await ipcRenderer.invoke('analyze-unshare', file)
+  // Die Shell vergisst Link und Schluessel nur, wenn der Server eindeutig geantwortet hat -
+  // sonst bleibt der Lauf "geteilt" und der Nutzer kann es spaeter erneut versuchen.
+  const res = await ipcRenderer.invoke('analyze-unshare', file)
+  if (res && res.ok === false) streamToast(window.tr('Der Link konnte nicht zurückgezogen werden (Server nicht erreichbar). Bitte später erneut versuchen.'))
   anRefreshHistory()
 }
 
