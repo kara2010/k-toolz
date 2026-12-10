@@ -7019,6 +7019,10 @@ static json handleChannel(const std::string& channel, const json& args) {
                     if (!weg.empty()) bcLogStream("osdprof: " + std::to_string(weg.size()) + " veraltete Reiter-Werte (Profil " + basis.get<std::string>() + ", aktiv " + aktiv + ") verworfen");
                 }
             }
+            // Schalter "Overlay anzeigen" im Reiter eingeschaltet (osdEnabled kommt nur bei echter Bedienung
+            // mit): eine fruehere Ablehnung der Einrichtung gilt dann nicht mehr - showOsd() bietet sie erneut
+            // an. Hotkey/Gamepad (toggleOsdSetting) bleiben bewusst still: ein Dialog mitten im Spiel stoert.
+            if (jv(upd, "osdEnabled", false) == true) upd["osdSetupDeclined"] = false;
             std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings(); s.update(upd);
             writeFile(settingsPath(), s.dump(2));

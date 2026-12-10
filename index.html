@@ -402,6 +402,11 @@
               <span class="setting-toggle-label">Overlay anzeigen</span>
               <label class="switch"><input type="checkbox" id="setOsdEnabled" onchange="onOsdSettingChange(true)"><span class="switch-slider"></span></label>
             </div>
+            <!-- Einrichtung abgebrochen/abgelehnt: sichtbar oben statt nur in der zugeklappten Karte 7 -->
+            <div class="osd-field" id="osdSetupBanner" style="display:none; margin-top:10px; padding:10px 12px; border:1px solid rgba(255,190,80,.45); border-radius:8px; background:rgba(255,190,80,.08)">
+              <span class="settings-hint" style="flex:1;margin:0">Die Einrichtung wurde abgebrochen – FPS und CPU-Temperatur fehlen im Overlay.</span>
+              <button class="btn-browse" onclick="setupOsdNow()">Jetzt einrichten</button>
+            </div>
           </div>
 
           <!-- Sieben Karten in Reihenfolge der Nutzungshaeufigkeit; alle IDs/Handler unveraendert (Umbau 1.11.2026) -->
@@ -628,7 +633,7 @@
             </div>
 
             <div class="osd-card wide">
-              <details class="osd-card-details">
+              <details class="osd-card-details" id="osdSourcesCard">
                 <summary><span class="osd-card-title"><span class="n">7</span>Datenquellen &amp; Einrichtung</span><span class="osd-card-info" id="osdSourcesInfo" style="display:none"></span></summary>
                 <div class="osd-field">
                   <span class="osd-field-label">Grafikkarte</span>
@@ -1876,6 +1881,7 @@ const I18N_EN = {
   'Einrichtung': 'Setup',
   'Abgelehnt – FPS und CPU-Sensorwerte fehlen.': 'Declined – FPS and CPU sensor values are missing.',
   'Jetzt einrichten': 'Set up now',
+  'Die Einrichtung wurde abgebrochen – FPS und CPU-Temperatur fehlen im Overlay.': 'Setup was cancelled – FPS and CPU temperature are missing from the overlay.',
   'FPS-Quelle': 'FPS source',
   'Automatisch (RTSS, sonst PresentMon)': 'Automatic (RTSS, else PresentMon)',
   'Nur RTSS/Afterburner': 'RTSS/Afterburner only',
@@ -3478,8 +3484,12 @@ function applyI18n() {
       // (verhindert versehentlichen Doppelstart, während das Spiel läuft)
     }
 
-// FPS-Einrichtung abgelehnt: Schalter wieder auf "aus" (sonst fragt es erneut).
-ipcRenderer.on('osd-fps-off', () => { const el = document.getElementById('osdSetupRow'); if (el) el.style.display = 'flex' })
+// Einrichtung abgebrochen/abgelehnt: Hinweis oben im Reiter + Karte 7 aufklappen. Frueher wurde nur die
+// Zeile in der zugeklappten Karte 7 eingeblendet - der Knopf war praktisch nicht zu finden.
+function osdSetupHinweis(an) {
+  for (const id of ['osdSetupRow', 'osdSetupBanner']) { const el = document.getElementById(id); if (el) el.style.display = an ? 'flex' : 'none' }
+}
+ipcRenderer.on('osd-fps-off', () => { osdSetupHinweis(true); const k = document.getElementById('osdSourcesCard'); if (k) k.open = true })
 // OSD-Einrichtungs-Status: Phasen-Meldungen aus dem Hauptprozess (Download/UAC/
 // Dienste). Sticky-Toast: bleibt bis zur naechsten Phase stehen; done=true blendet
 // nach ein paar Sekunden aus, msg=null sofort.
@@ -4888,7 +4898,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         osdLimRowsSync() }
       renderGpuOptions(s.osdGpu || 'auto')
       renderOsdFields(s.osdFields, s.osdOrder)
-      document.getElementById('osdSetupRow').style.display = s.osdSetupDeclined ? 'flex' : 'none'
+      osdSetupHinweis(!!s.osdSetupDeclined)
       // Datenquellen live anzeigen (GPU/CPU/FPS) – beantwortet "woher kommen die Werte".
       ipcRenderer.invoke('osd-sources').then(q => {
         const el = document.getElementById('osdSourcesInfo')
@@ -5520,6 +5530,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       for (const k of Object.keys(cfg)) if (!osdLastCfg || JSON.stringify(cfg[k]) !== JSON.stringify(osdLastCfg[k])) send[k] = cfg[k]
       osdLastCfg = cfg
       if (fromEnabledToggle) send.osdEnabled = document.getElementById('setOsdEnabled').checked
+      if (send.osdEnabled === true) osdSetupHinweis(false)   // die Shell fragt beim Einschalten erneut nach
       if (Object.keys(send).length) { if (osdWerteBasis) send.osdProfilBasis = osdWerteBasis; osdSendGen++; ipcRenderer.invoke('set-app-settings', send) }
       osdPrevSend()   // Vorschau-Overlay im Reiter nachziehen
       // JEDE Layout-Aenderung (Design, Werte, FPS-Quelle, Regler, Ecke) zeigt das Overlay
@@ -6632,7 +6643,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // OSD-Einrichtung (FPS-Dienst + PawnIO-CPU-Sensorik) nach frueherer Ablehnung
     // erneut anstossen: Erklaer-Dialog + ein UAC, nur fuer das, was wirklich fehlt.
     async function setupOsdNow() {
-      document.getElementById('osdSetupRow').style.display = 'none'
+      osdSetupHinweis(false)
       await ipcRenderer.invoke('setup-osd')
     }
     // Erkannte GPUs ins Dropdown laden. Labels via textContent (GPU-Namen kommen aus
