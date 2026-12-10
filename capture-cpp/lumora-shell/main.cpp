@@ -4971,7 +4971,7 @@ static void ensureOsdSetup() {
         statusDone(ok ? "OSD-Einrichtung abgeschlossen - alle Werte kommen gleich rein. ✓"
                       : "OSD-Einrichtung nicht abgeschlossen - erneut ueber Einstellungen → Overlay.");
         brokerSpawnReset(); brokersEnsure();   // Broker sofort anwerfen (Spawn-Sperre/Backoff zuruecksetzen)
-        if (ok) g_osdSetupChecked = true;   // in dieser Sitzung nicht erneut die PowerShell-Checks fahren
+        if (ok) { g_osdSetupChecked = true; sendToUi("osd-setup-ok", nullptr); }   // Sitzung gilt als geprueft; Hinweis im Reiter ausblenden
         else {
             // Nicht abgeschlossen (abgelehnt/Zeitueberschreitung): wie ein "Abbrechen" im Erklaerdialog
             // behandeln - nicht bei jedem Einschalten neu fragen, aber die Zeile "Jetzt einrichten"
@@ -6700,8 +6700,20 @@ static void toggleOsdSetting() {   // wie Electrons toggleOverlay (Hotkey/Gamepa
     // Sicht-Pfad (showOsd/hideOsd) jetzt nur noch die BILLIGE Arbeit macht (Fenster zeigen/verstecken
     // + DComp-Fade); die teure Einrichtung (ensureOsdSetup mit PowerShell-Checks) laeuft im
     // Hintergrund und nur einmal. Keine Buendelung mehr noetig -> reagiert unmittelbar auf die Eingabe.
+    // Laeuft KEIN Spiel, darf das Einschalten per Hotkey/Gamepad die abgebrochene Einrichtung erneut
+    // anbieten (wie der Schalter im Reiter). Im Spiel bleibt es still - ein Dialog wuerde es verdecken.
+    // "Spiel" = erkannte Spielsitzung (Bibliothek, eigener oder Fremdstart) ODER eine Vollbild-Anwendung
+    // laut Windows (QUNS_BUSY / exklusives D3D-Vollbild / Praesentationsmodus) - so zaehlen auch Spiele
+    // ausserhalb der Bibliothek. Vor der Einstellungs-Sperre ermittelt (istSpielAktiv nimmt g_launchMx).
+    bool imSpiel = istSpielAktiv();
+    if (!imSpiel) {
+        QUERY_USER_NOTIFICATION_STATE quns = (QUERY_USER_NOTIFICATION_STATE)0;
+        if (SUCCEEDED(SHQueryUserNotificationState(&quns)))
+            imSpiel = quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE;
+    }
     std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
     json s = loadSettings(); bool newOn = !jv(s, "osdEnabled", false); s["osdEnabled"] = newOn;
+    if (newOn && !imSpiel && jv(s, "osdSetupDeclined", false)) { s["osdSetupDeclined"] = false; bcLogStream("osd-setup: per Hotkey eingeschaltet, kein Spiel - Einrichtung wird erneut angeboten"); }
     writeFile(settingsPath(), s.dump(2));
     sendToUi("osd-config", nullptr);   // UI-Checkbox darf sofort nachziehen (liest Settings neu)
     syncOsdVisibility();
@@ -7021,7 +7033,7 @@ static json handleChannel(const std::string& channel, const json& args) {
             }
             // Schalter "Overlay anzeigen" im Reiter eingeschaltet (osdEnabled kommt nur bei echter Bedienung
             // mit): eine fruehere Ablehnung der Einrichtung gilt dann nicht mehr - showOsd() bietet sie erneut
-            // an. Hotkey/Gamepad (toggleOsdSetting) bleiben bewusst still: ein Dialog mitten im Spiel stoert.
+            // an. Hotkey/Gamepad (toggleOsdSetting) fragen nur, wenn kein Spiel laeuft.
             if (jv(upd, "osdEnabled", false) == true) upd["osdSetupDeclined"] = false;
             std::lock_guard<std::recursive_mutex> srmw(g_settingsRmwMx);   // Lesen-Aendern-Schreiben serialisieren
             json s = loadSettings(); s.update(upd);

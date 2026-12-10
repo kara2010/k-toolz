@@ -3489,6 +3489,7 @@ function applyI18n() {
 function osdSetupHinweis(an) {
   for (const id of ['osdSetupRow', 'osdSetupBanner']) { const el = document.getElementById(id); if (el) el.style.display = an ? 'flex' : 'none' }
 }
+ipcRenderer.on('osd-setup-ok', () => osdSetupHinweis(false))
 ipcRenderer.on('osd-fps-off', () => { osdSetupHinweis(true); const k = document.getElementById('osdSourcesCard'); if (k) k.open = true })
 // OSD-Einrichtungs-Status: Phasen-Meldungen aus dem Hauptprozess (Download/UAC/
 // Dienste). Sticky-Toast: bleibt bis zur naechsten Phase stehen; done=true blendet
