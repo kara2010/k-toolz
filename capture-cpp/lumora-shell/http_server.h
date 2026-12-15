@@ -12,6 +12,11 @@
 // same-origin von hier ausgeliefert, die Vermittlung (gruppe.php) spricht Server-zu-Server -
 // es gibt keinen legitimen Aufrufer aus einem fremden Browser-Ursprung (Herkunftspruefung
 // selbst macht der Handler in main.cpp, er kennt Host/Origin/Quelle).
+// Verschluesselung (15.12.2026, Schalter "Verbindung verschluesseln"): Liegt fuer die Adressfamilie
+// der Verbindung (IPv4/IPv6) ein Zertifikat vor (setTls), spricht derselbe Port zusaetzlich TLS -
+// erkannt am ersten Byte (0x16 = TLS-Handshake). Klartext von aussen wird dann per 301 auf https
+// umgeleitet; Klartext aus dem eigenen Netz (Loopback/privat/link-lokal) bleibt erlaubt (App-Vorschau,
+// LAN-Link). Ohne Zertifikat verhaelt sich der Server exakt wie vorher.
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -25,6 +30,9 @@
 #include <thread>
 #include <atomic>
 #include <functional>
+#include <memory>
+#include <algorithm>
+#include "tls_server.h"
 #pragma comment(lib, "ws2_32.lib")
 
 namespace lusrv {
@@ -42,22 +50,56 @@ struct Response {
 };
 using Handler = std::function<Response(const Request&)>;
 
-// ---- SSE-Hub: langlebige Zuschauer-Sockets + Broadcast + Heartbeat ----
+// ---- Eine angenommene Verbindung: Klartext oder TLS ----
+// Der Destruktor schliesst den Socket (vorher closesocket an jeder Ausstiegsstelle). cred haelt die
+// SChannel-Anmeldeinformation am Leben, solange die Verbindung lebt (Zertifikatstausch im Betrieb).
+struct Conn {
+    SOCKET s = INVALID_SOCKET;
+    std::shared_ptr<lutls::TlsCred> cred;
+    std::unique_ptr<lutls::TlsConn> tls;   // nach cred deklariert -> wird vor cred abgebaut
+    explicit Conn(SOCKET so) : s(so) {}
+    ~Conn() { if (tls) tls->shutdown(); if (s != INVALID_SOCKET) closesocket(s); }
+    Conn(const Conn&) = delete; Conn& operator=(const Conn&) = delete;
+    int recvSome(char* b, int n) { return tls ? tls->read(b, n) : recv(s, b, n, 0); }
+    bool sendAll(const std::string& d) {
+        if (tls) return tls->write(d.data(), d.size());
+        const char* p = d.data(); size_t n = d.size();
+        while (n) { int k = send(s, p, (int)(std::min<size_t>)(n, (size_t)1 << 20), 0); if (k <= 0) return false; p += k; n -= (size_t)k; }
+        return true;
+    }
+};
+
+// Loopback, private und link-lokale Adressen: dort darf auch bei aktiver Verschluesselung Klartext laufen
+// (die App-Vorschau spricht 127.0.0.1, der LAN-Link die private IPv4 - beides verlaesst das eigene Netz nicht).
+inline bool istLokaleAdresse(const std::string& ip) {
+    if (ip == "::1") return true;
+    in_addr a4{};
+    if (inet_pton(AF_INET, ip.c_str(), &a4) == 1) {
+        uint32_t v = ntohl(a4.s_addr);
+        return (v >> 24) == 127 || (v >> 24) == 10 || (v >> 20) == 0xAC1 || (v >> 16) == 0xC0A8 || (v >> 16) == 0xA9FE;
+    }
+    in6_addr a6{};
+    if (inet_pton(AF_INET6, ip.c_str(), &a6) == 1)
+        return (a6.s6_addr[0] & 0xfe) == 0xfc || (a6.s6_addr[0] == 0xfe && (a6.s6_addr[1] & 0xc0) == 0x80);
+    return false;
+}
+
+// ---- SSE-Hub: langlebige Zuschauer-Verbindungen + Broadcast + Heartbeat ----
 class SseHub {
 public:
     static const size_t MAX_SSE = 64;          // mehr Zuschauer gleichzeitig ist im Privatbetrieb nicht vorgesehen
-    // false = nicht uebernommen (Hub gestoppt oder voll) -> der Aufrufer schliesst den Socket.
-    bool add(SOCKET s) {
+    // false = nicht uebernommen (Hub gestoppt oder voll) -> der Aufrufer gibt die Verbindung frei.
+    bool add(const std::shared_ptr<Conn>& c) {
         // Sende-Timeout PFLICHT: send() blockiert sonst unbegrenzt, sobald das TCP-Fenster
         // eines haengengebliebenen Zuschauers voll ist (Netzabriss ohne RST). sendAll haelt
         // dabei mx_ - EIN toter Zuschauer haette damit Heartbeat und Broadcast fuer ALLE
         // eingefroren. Mit Timeout liefert send SOCKET_ERROR und der Client fliegt raus.
-        DWORD to = 5000; setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof(to));
+        DWORD to = 5000; setsockopt(c->s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof(to));
         std::lock_guard<std::mutex> lk(mx_);
-        // Nach stop() keine Sockets mehr annehmen: ein noch laufender Verbindungs-Thread haette
-        // seinen Socket sonst in einen Hub gelegt, den niemand mehr schliesst (Socket-Leck).
+        // Nach stop() keine Verbindungen mehr annehmen: ein noch laufender Verbindungs-Thread haette
+        // sie sonst in einen Hub gelegt, den niemand mehr leert (Socket-Leck).
         if (!run_ || clients_.size() >= MAX_SSE) return false;
-        clients_.insert(s);
+        clients_.insert(c);
         return true;
     }
     void broadcast(const std::string& line) { sendAll(line); }
@@ -70,18 +112,17 @@ public:
         { std::lock_guard<std::mutex> lk(mx_); run_ = false; }
         if (hb_.joinable()) hb_.join();
         std::lock_guard<std::mutex> lk(mx_);
-        for (SOCKET s : clients_) closesocket(s);
-        clients_.clear();
+        clients_.clear();   // Conn-Destruktor schliesst die Sockets
     }
 private:
     void sendAll(const std::string& line) {
         std::lock_guard<std::mutex> lk(mx_);
         for (auto it = clients_.begin(); it != clients_.end();) {
-            if (send(*it, line.c_str(), (int)line.size(), 0) == SOCKET_ERROR) { closesocket(*it); it = clients_.erase(it); }
+            if (!(*it)->sendAll(line)) it = clients_.erase(it);
             else ++it;
         }
     }
-    std::set<SOCKET> clients_; std::mutex mx_; std::thread hb_; std::atomic<bool> run_{ false };
+    std::set<std::shared_ptr<Conn>> clients_; std::mutex mx_; std::thread hb_; std::atomic<bool> run_{ false };
 };
 
 // Header-Wert (UTF-16 von WinHTTP) nach UTF-8 - vorher per Element-Kopie (wchar_t -> char,
@@ -143,13 +184,15 @@ public:
     static const int MAX_CONN = 48;            // gleichzeitige Verbindungs-Threads (ohne SSE)
     static const DWORD REQ_DEADLINE_MS = 20000; // Gesamtfrist fuer Header + Body eines Requests
     SseHub sse;
-    bool start(int port, Handler handler) {
+    // nurLoopback: nur 127.0.0.1 (Selbsttest - kein Lauschen nach aussen, keine Firewall-Abfrage)
+    bool start(int port, Handler handler, bool nurLoopback = false) {
         handler_ = handler;
         WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
         lsock_ = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);   // Dual-Stack (IPv6 + IPv4 wie Node)
         if (lsock_ == INVALID_SOCKET) return false;
         DWORD off = 0; setsockopt(lsock_, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&off, sizeof(off));
         sockaddr_in6 a{}; a.sin6_family = AF_INET6; a.sin6_addr = in6addr_any; a.sin6_port = htons((u_short)port);
+        if (nurLoopback) inet_pton(AF_INET6, "::ffff:127.0.0.1", &a.sin6_addr);
         if (bind(lsock_, (sockaddr*)&a, sizeof(a)) == SOCKET_ERROR || listen(lsock_, 32) == SOCKET_ERROR) { closesocket(lsock_); lsock_ = INVALID_SOCKET; return false; }
         run_ = true;
         sse.start();
@@ -178,19 +221,44 @@ public:
         if (accept_.joinable()) accept_.join();
         sse.stop();
     }
+    // Zertifikate je Adressfamilie setzen (nullptr = diese Familie unverschluesselt). Laufende
+    // Verbindungen behalten ihre Anmeldeinformation, neue nehmen ab sofort die neue.
+    void setTls(std::shared_ptr<lutls::TlsCred> v4, std::shared_ptr<lutls::TlsCred> v6) {
+        std::lock_guard<std::mutex> lk(tlsMx_); tls4_ = std::move(v4); tls6_ = std::move(v6);
+    }
+    void testAlleExtern(bool b) { testExtern_ = b; }   // nur Selbsttest: jede Quelle gilt als "von aussen"
 private:
     void serve(SOCKET c, std::string ip) {
         const ULONGLONG t0 = GetTickCount64();
+        auto conn = std::make_shared<Conn>(c);   // schliesst den Socket beim Verlassen (ausser der SseHub uebernimmt)
         DWORD to = 10000; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
         DWORD sto = 15000; setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sto, sizeof(sto));   // sonst haengt der Thread an einem Client, der nie liest (player.html ~100KB)
         auto overdue = [&]() { return GetTickCount64() - t0 > REQ_DEADLINE_MS; };
+        // Zertifikat der Adressfamilie, ueber die der Zuschauer kam (lokale Adresse der Verbindung)
+        std::shared_ptr<lutls::TlsCred> cred;
+        {
+            sockaddr_in6 la{}; int ll = sizeof(la);
+            bool v4 = getsockname(c, (sockaddr*)&la, &ll) == 0 && la.sin6_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&la.sin6_addr);
+            std::lock_guard<std::mutex> lk(tlsMx_); cred = v4 ? tls4_ : tls6_;
+        }
         std::string buf; char tmp[8192];
+        {   // erstes Paket: TLS-Handshake (0x16) oder Klartext-HTTP
+            int n = recv(c, tmp, sizeof(tmp), 0);
+            if (n <= 0) return;
+            if ((unsigned char)tmp[0] == 0x16) {
+                if (!cred) return;   // TLS, aber fuer diese Familie kein Zertifikat
+                conn->cred = cred;
+                conn->tls.reset(new lutls::TlsConn(c));
+                if (!conn->tls->handshake(*cred, std::string(tmp, n))) { conn->tls.reset(); return; }
+            } else buf.append(tmp, n);
+        }
+        const bool klartextUmleiten = !conn->tls && cred && (testExtern_ || !istLokaleAdresse(ip));
         size_t hdrEnd;
         for (;;) {   // bis Header-Ende lesen
             hdrEnd = buf.find("\r\n\r\n");
             if (hdrEnd != std::string::npos) break;
-            int n = recv(c, tmp, sizeof(tmp), 0);
-            if (n <= 0 || buf.size() > 64 * 1024 || overdue()) { closesocket(c); return; }
+            int n = conn->recvSome(tmp, sizeof(tmp));
+            if (n <= 0 || buf.size() > 64 * 1024 || overdue()) return;
             buf.append(tmp, n);
         }
         Request rq; rq.clientIp = ip;
@@ -198,7 +266,7 @@ private:
             size_t lineEnd = buf.find("\r\n");
             std::string line = buf.substr(0, lineEnd);
             size_t s1 = line.find(' '), s2 = line.rfind(' ');
-            if (s1 == std::string::npos || s2 <= s1) { closesocket(c); return; }
+            if (s1 == std::string::npos || s2 <= s1) return;
             rq.method = line.substr(0, s1);
             std::string url = line.substr(s1 + 1, s2 - s1 - 1);
             size_t q = url.find('?');
@@ -214,14 +282,28 @@ private:
                 rq.headers[k] = vs == std::string::npos ? "" : h.substr(vs);
             }
         }
+        // Verschluesselung aktiv, Anfrage kam im Klartext von aussen: auf https umleiten statt zu bedienen
+        // (sonst liefe ein alter http-Link unverschluesselt weiter). Host nur aus Adresszeichen uebernehmen.
+        if (klartextUmleiten) {
+            auto hi = rq.headers.find("host");
+            std::string host = hi == rq.headers.end() ? "" : hi->second;
+            bool hostOk = !host.empty() && host.size() <= 64;
+            for (char ch : host) if (!(isxdigit((unsigned char)ch) || ch == ':' || ch == '.' || ch == '[' || ch == ']')) hostOk = false;
+            if (!hostOk) return;
+            std::string ziel = "https://" + host + rq.path + (rq.query.empty() ? "" : "?" + rq.query);
+            bool zielOk = true; for (char ch : ziel) if ((unsigned char)ch < 0x21 || (unsigned char)ch > 0x7e) zielOk = false;
+            if (!zielOk) return;
+            conn->sendAll("HTTP/1.1 301 X\r\nLocation: " + ziel + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
         // Body (Content-Length, Limit 300 KB wie das Original)
         size_t clen = 0; auto it = rq.headers.find("content-length");
         if (it != rq.headers.end()) clen = (size_t)atoll(it->second.c_str());
-        if (clen > 300000) { closesocket(c); return; }
+        if (clen > 300000) return;
         rq.body = buf.substr(hdrEnd + 4);
         while (rq.body.size() < clen) {
-            int n = recv(c, tmp, sizeof(tmp), 0);
-            if (n <= 0 || overdue()) { closesocket(c); return; }
+            int n = conn->recvSome(tmp, sizeof(tmp));
+            if (n <= 0 || overdue()) return;
             rq.body.append(tmp, n);
         }
         if (rq.body.size() > clen) rq.body.resize(clen);
@@ -233,17 +315,17 @@ private:
         std::string out = "HTTP/1.1 " + std::to_string(rs.status) + " X\r\n";
         if (rs.takeoverSse) {
             out += "Content-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n:ok\n\n";
-            send(c, out.c_str(), (int)out.size(), 0);
-            if (!sse.add(c)) closesocket(c);               // Hub uebernimmt (Heartbeat/Broadcast/Close) - oder voll/gestoppt
+            if (conn->sendAll(out)) sse.add(conn);         // Hub uebernimmt (Heartbeat/Broadcast/Close) - sonst schliesst conn beim Verlassen
             return;
         }
         for (auto& [k, v] : rs.headers) out += k + ": " + v + "\r\n";
         out += "Content-Length: " + std::to_string(rs.body.size()) + "\r\nConnection: close\r\n\r\n";
         out += rs.body;
-        send(c, out.c_str(), (int)out.size(), 0);
-        closesocket(c);
+        conn->sendAll(out);
     }
     Handler handler_; SOCKET lsock_ = INVALID_SOCKET; std::thread accept_; std::atomic<bool> run_{ false };
+    std::mutex tlsMx_; std::shared_ptr<lutls::TlsCred> tls4_, tls6_;
+    std::atomic<bool> testExtern_{ false };
     std::atomic<int> active_{ 0 };
 };
 

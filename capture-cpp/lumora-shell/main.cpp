@@ -44,6 +44,7 @@
 #include "artwork.h"
 #include "launch_game.h"
 #include "http_server.h"
+#include "ip_cert.h"
 #include "upnp.h"
 #include "osd_broker.h"
 #include "update_components.h"
@@ -2896,6 +2897,131 @@ static json startBroadcast() {
     fadenStart([hosts, gen]() { try { bcRouterPhase(hosts, gen); } catch (...) { bcLogStream("router-phase: Ausnahme abgefangen"); } }).detach();
     return bcSnapshot();
 }
+// ---- Verschluesselung der Verbindung (HTTPS auf Port 8787, Schalter "streamHttps") ------------
+// Pro Adressfamilie ein Let's-Encrypt-IP-Zertifikat (ip_cert.h, Pruefung http-01 ueber Port 80).
+// Rueckfall ohne Zertifikat: diese Familie bleibt UNVERSCHLUESSELT, die Anzeige nennt den Grund
+// (Entscheidung des Nutzers vom 15.12.2026 - kein selbstsigniertes Zertifikat).
+// Regeln aus der Referenzumsetzung, auf den Stream angepasst:
+//  - Wiederverwendung je IP, solange das Zertifikat noch >= 24 h gilt (Let's Encrypt erlaubt nur
+//    5 identische Zertifikate pro Woche; ein Stream hat keine feste Dauer wie eine Freigabe).
+//  - Nach einem Fehlschlag fuer diese IP 60 Min. kein neuer Versuch (LE sperrt nach 5 fehlgeschlagenen
+//    Pruefungen pro Stunde) - der Stream laeuft solange unverschluesselt.
+//  - Neue Adresse (IP-Waechter) = neues Zertifikat; ersetzte Zertifikate geben ihren Schluessel erst
+//    beim Stopp frei (laufende Verbindungen nutzen ihn noch).
+// g_tlsMx wird nie zusammen mit g_bcMx gehalten.
+struct TlsSlot { lucert::Info info; std::shared_ptr<lutls::TlsCred> cred; };
+static std::mutex g_tlsMx;
+static TlsSlot g_tls4, g_tls6;
+static std::vector<lucert::Info> g_tlsAlt;
+static std::mutex g_acmeMx;   // ein Let's-Encrypt-Lauf zur Zeit (Port 80 gibt es nur einmal)
+
+// code: "sperre" (60-Min.-Pause nach Fehlschlag, grund = Restminuten) | "le" (Let's Encrypt gescheitert, grund = Detail)
+static lucert::Info bcTlsZertifikat(const std::string& ip, bool v6, std::string& code, std::string& grund) {
+    const int64_t minRest = 24 * 3600;
+    lucert::Info ci;
+    try { ci = lucert::findCached(ip, "letsencrypt", minRest); } catch (...) { ci = lucert::Info(); }
+    if (ci.ctx) { bcLogStream(std::string("tls: Zertifikat ") + (v6 ? "IPv6" : "IPv4") + " wiederverwendet (noch " + std::to_string((ci.notAfter - lucert::unixNow()) / 3600) + " Std. gueltig)"); return ci; }
+    int64_t lastFail = 0;
+    { json st = loadSettings(); auto it = st.find("streamLeFail"); if (it != st.end() && it->is_object()) lastFail = jv(*it, ip, (int64_t)0); }
+    if (lastFail && lucert::unixNow() - lastFail < 3600) {
+        code = "sperre"; grund = std::to_string(60 - (lucert::unixNow() - lastFail) / 60);
+        return ci;
+    }
+    std::lock_guard<std::mutex> lk(g_acmeMx);
+    lucert::ChallengeServer chs; std::string pin; bool v4Map = false;
+    lucert::Acme acme;
+    acme.progress = [](const std::string& m) { bcLogStream("tls: " + m); };
+    acme.prepareHttp01 = [&](const std::string& tok, const std::string& ka, std::string* err) {
+        if (!chs.start(tok, ka, err)) return false;
+        if (v6) { pin = luupnp::addPinhole(ip, 80, "TCP"); if (pin.empty()) bcLogStream("tls: Port 80 (IPv6) per UPnP nicht freigegeben"); }
+        else { v4Map = luupnp::mapPort(80, "TCP", "K-Toolz Zertifikatspruefung", 600); if (!v4Map) bcLogStream("tls: Port 80 (IPv4) per UPnP nicht freigegeben"); }
+        return true;
+    };
+    acme.cleanupHttp01 = [&]() {
+        chs.stop();
+        if (!pin.empty()) { luupnp::deletePinhole(pin); pin.clear(); }
+        if (v4Map) { luupnp::unmapPort(80, "TCP"); v4Map = false; }
+    };
+    std::string e;
+    try { ci = acme.issue(ip, &e); }
+    catch (const std::exception& ex) { acme.cleanupHttp01(); ci = lucert::Info(); e = std::string("unerwartete Antwort (") + ex.what() + ")"; }
+    const int treffer = chs.hits();
+    settingsAendern([&](json& st) {
+        json lf = (st.contains("streamLeFail") && st["streamLeFail"].is_object()) ? st["streamLeFail"] : json::object();
+        for (auto it = lf.begin(); it != lf.end();) { if (!it->is_number() || lucert::unixNow() - it->get<int64_t>() > 86400) it = lf.erase(it); else ++it; }
+        if (ci.ctx) lf.erase(ip); else lf[ip] = lucert::unixNow();
+        st["streamLeFail"] = lf;
+    });
+    if (!ci.ctx) {
+        code = "le"; grund = e.empty() ? std::string("unbekannter Fehler") : e;
+        bcLogStream(std::string("tls: ") + (v6 ? "IPv6" : "IPv4") + " ohne Zertifikat: " + grund + " (Pruefanfragen am PC angekommen: " + std::to_string(treffer) + ")");
+    } else bcLogStream(std::string("tls: Let's-Encrypt-Zertifikat ") + (v6 ? "IPv6" : "IPv4") + " ausgestellt");
+    return ci;
+}
+// Alle Zertifikate freigeben (Stopp): Server zuerst auf Klartext, dann Schluessel aus dem Windows-Speicher.
+static void bcTlsAus() {
+    g_streamSrv.setTls(nullptr, nullptr);
+    std::vector<lucert::Info> weg;
+    {
+        std::lock_guard<std::mutex> lk(g_tlsMx);
+        if (g_tls4.info.ctx) weg.push_back(g_tls4.info);
+        if (g_tls6.info.ctx) weg.push_back(g_tls6.info);
+        for (auto& i : g_tlsAlt) weg.push_back(i);
+        g_tls4 = TlsSlot(); g_tls6 = TlsSlot(); g_tlsAlt.clear();
+    }
+    for (auto& i : weg) lucert::release(i);
+}
+// http:// <-> https:// fuer die Links einer Familie umschreiben (nur exakt diese Adresse + Port).
+static std::string bcLinkSchema(const std::string& link, const std::string& hostTeil, bool https) {
+    const std::string h = "http://" + hostTeil + ":", hs = "https://" + hostTeil + ":";
+    if (https && link.rfind(h, 0) == 0) return "https://" + link.substr(7);
+    if (!https && link.rfind(hs, 0) == 0) return "http://" + link.substr(8);
+    return link;
+}
+// Nach Router-Phase, IP-Wechsel oder Umschalten: je erreichbarer Familie Zertifikat besorgen, Server
+// umstellen, Links umschreiben, Raum aktualisieren. Laeuft im Hintergrund (Let's Encrypt braucht Sekunden).
+static void bcTlsAnwenden(unsigned gen, const std::string& ip4, bool r4, const std::string& ip6, bool r6) {
+    auto lebt = [&]() { return g_bcGen.load() == gen && bcActive(); };
+    const bool an = jv(loadSettings(), "streamHttps", false);
+    lucert::Info i4, i6; std::string g4, g6, k4, k6;
+    if (an) {
+        bcSetIfGen(gen, { {"tls", { {"an", true}, {"laeuft", true} }} }); bcPushState();
+        if (!ip4.empty() && r4) i4 = bcTlsZertifikat(ip4, false, k4, g4); else k4 = ip4.empty() ? "keine" : "unerreichbar";
+        if (!ip6.empty() && r6 && lebt()) i6 = bcTlsZertifikat(ip6, true, k6, g6); else k6 = ip6.empty() ? "keine" : "unerreichbar";
+    }
+    if (!lebt()) { if (i4.ctx) lucert::release(i4); if (i6.ctx) lucert::release(i6); return; }
+    auto mk = [](lucert::Info& i, std::string& k, std::string& g) -> std::shared_ptr<lutls::TlsCred> {
+        if (!i.ctx) return nullptr;
+        auto c = std::make_shared<lutls::TlsCred>(); std::string e;
+        if (!c->init(i.ctx, &e)) { k = "tls"; g = e; lucert::release(i); return nullptr; }
+        return c;
+    };
+    auto c4 = mk(i4, k4, g4), c6 = mk(i6, k6, g6);
+    {
+        std::lock_guard<std::mutex> lk(g_tlsMx);
+        if (g_tls4.info.ctx) g_tlsAlt.push_back(g_tls4.info);
+        if (g_tls6.info.ctx) g_tlsAlt.push_back(g_tls6.info);
+        g_tls4 = { c4 ? i4 : lucert::Info(), c4 }; g_tls6 = { c6 ? i6 : lucert::Info(), c6 };
+    }
+    g_streamSrv.setTls(c4, c6);
+    json st = bcSnapshot(), patch = json::object();
+    for (const char* k : { "link", "linkV4", "linkV6" }) {
+        std::string v = jv(st, k, std::string());
+        if (v.empty()) continue;
+        std::string n = v;
+        if (!ip4.empty()) n = bcLinkSchema(n, ip4, (bool)c4);
+        if (!ip6.empty()) n = bcLinkSchema(n, "[" + ip6 + "]", (bool)c6);
+        if (n != v) patch[k] = n;
+    }
+    patch["tls"] = { {"an", an}, {"laeuft", false}, {"v4", (bool)c4}, {"v6", (bool)c6},
+                     {"code4", c4 ? "" : k4}, {"code6", c6 ? "" : k6}, {"grund4", c4 ? "" : g4}, {"grund6", c6 ? "" : g6},
+                     {"bis4", c4 ? i4.notAfter : 0}, {"bis6", c6 ? i6.notAfter : 0} };
+    if (!bcSetIfGen(gen, patch)) return;
+    if (bcHasWatchCode()) bcRoomSyncSelf();   // Raum bekommt die https-Adressen (bzw. wieder http)
+    bcPushState();
+    if (an) bcLogStream(std::string("tls: IPv4 ") + (c4 ? "verschluesselt" : "unverschluesselt") + ", IPv6 " + (c6 ? "verschluesselt" : "unverschluesselt"));
+}
+
 static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
     ULONGLONG t0 = GetTickCount64();
     json s = loadSettings();
@@ -2938,6 +3064,7 @@ static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
         // keinen IPv4-Link.
         extern std::string instanzId();
         auto r = luart::httpGet("http://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/instanz", L"", 1500);
+        if (r.status == 301) r = luart::httpGet("https://" + pubIp + ":" + std::to_string(BROADCAST_PORT) + "/instanz", L"", 1500);   // dort ist die Verschluesselung an
         json j = json::parse(r.body, nullptr, false);
         if (r.status == 200 && j.is_object() && ((j.contains("ktoolz") && j["ktoolz"] == true) || (j.contains("lumora") && j["lumora"] == true))
             && j.contains("id") && j["id"].is_string() && j["id"].get<std::string>() != instanzId()) {
@@ -3008,6 +3135,9 @@ static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
     bcPushState();
     bcLogStream("zeiten: v4-zweig " + std::to_string(tV4) + " ms, pinholes " + std::to_string(tPin) + " ms, registrierung " + std::to_string(tReg) + " ms, messung " + std::to_string(tProbe) + " ms, fertig nach " + std::to_string(GetTickCount64() - t0) + " ms");
     if (lebt()) bcMaybeCopyLink();   // Auto-Copy JETZT (Link final - stream.php-URL oder IP-Fallback)
+    // Verschluesselung erst NACH der Erreichbarkeitsmessung: nur fuer Wege, die von aussen ankommen
+    // (sonst scheitert die Pruefung von Let's Encrypt sicher und zaehlt gegen deren Stundengrenze).
+    if (lebt() && jv(loadSettings(), "streamHttps", false)) bcTlsAnwenden(gen, forceV6 ? std::string() : pubIp, v4Reachable, pubIp6, v6Reachable);
     // Zweiter eigener PC im selben Netz: laeuft auf der anderen Lumora-Instanz bereits
     // eine Gruppe, automatisch per Raumcode beitreten - der Nutzer startet auf Rechner 2
     // nur den Stream und ist dabei, ohne Code-Kopieren (1:1 Electron-Verhalten).
@@ -3071,6 +3201,7 @@ static json bcStopCore(bool appEnde) {
     { BC_LOCK; pins.swap(g_bcPinholeIds); unmap = g_bcV4Mapped; g_bcV4Mapped = false; g_bcV4MappedAt = 0; g_bcPinholeSetAt = 0; }
     bcRouterTeardown(pins, unmap, appEnde, 2500);
     if (g_streamSrvUp) { g_streamSrv.stop(); g_streamSrvUp = false; }
+    bcTlsAus();   // Schluessel aus dem Windows-Speicher (die .ktcert-Datei bleibt als Cache)
     {
         BC_LOCK;
         g_grantedIps.clear(); g_viewerSince.clear();
@@ -3959,11 +4090,15 @@ static void bcIpWatchWork(unsigned gen) {
         return;
     }
     bcLogStream("ipwatch: oeffentliche Adresse geaendert");
+    // Verschluesselung fuer den Neuaufbau aussetzen: Links und Messung laufen erst per http (sonst leitete
+    // der Server die Messung des Vermittlungsservers auf https um); bcTlsAnwenden stellt danach neu um.
+    g_streamSrv.setTls(nullptr, nullptr);
     if (cgn) { bcDeadAdd(ip); if (!routerIp.empty()) bcDeadAdd(routerIp); }
     // IPv4: Hairpin-Pruefung wie in der Router-Phase (andere eigene Instanz unter der neuen Adresse?)
     bool v4Occupied = false, tcpOk = false, udpOk = false;
     if (!forceV6 && !cgn && !ip.empty()) {
         auto r = luart::httpGet("http://" + ip + ":" + std::to_string(BROADCAST_PORT) + "/instanz", L"", 1500);
+        if (r.status == 301) r = luart::httpGet("https://" + ip + ":" + std::to_string(BROADCAST_PORT) + "/instanz", L"", 1500);
         json j = json::parse(r.body, nullptr, false);
         if (r.status == 200 && j.is_object() && ((j.contains("ktoolz") && j["ktoolz"] == true) || (j.contains("lumora") && j["lumora"] == true))
             && j.contains("id") && j["id"].is_string() && j["id"].get<std::string>() != instanzId()) v4Occupied = true;
@@ -3999,6 +4134,7 @@ static void bcIpWatchWork(unsigned gen) {
     patch["link"] = !su.empty() ? su : (!l4.empty() ? l4 : (!l6.empty() ? l6 : (!ip.empty() ? "http://" + ip + ":" + std::to_string(BROADCAST_PORT) + "/" : std::string())));
     if (!bcSetIfGen(gen, patch)) return;
     if ((p4 == 0 || p6 == 0) && bcHasWatchCode()) bcRoomSyncSelf();   // toten Weg sofort aus dem Raum nehmen
+    if (jv(s, "streamHttps", false) && lebt()) bcTlsAnwenden(gen, forceV6 ? std::string() : ip, r4, ip6, r6);
     // ICE-Hosts fuer den Relay: nur Adressen, die nicht als unerreichbar gemessen wurden
     std::vector<std::string> fresh, cur;
     if (!forceV6 && !ip.empty() && p4 != 0) fresh.push_back(ip);
@@ -7043,13 +7179,23 @@ static json handleChannel(const std::string& channel, const json& args) {
             // AUSGENOMMEN die Nicht-Encoder-Keys (Audit-Lehre: TURN/IPv6 rissen den Stream grundlos ab).
             static const std::set<std::string> noRestart = { "streamBufferMs", "streamAdaptive", "streamTurnEnabled",
                 "streamTurnUrl", "streamTurnUser", "streamTurnPass", "streamTurnForce", "streamForceIPv6",
-                "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman" };
+                "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman", "streamHttps", "streamLeFail" };
             bool touch = false;
             for (auto& [k, v] : upd.items()) if (k.rfind("stream", 0) == 0 && !noRestart.count(k)) touch = true;
             if (jv(upd, "streamAdaptive", true) == false && g_adaptLevel > 0 && bcActive()) {
                 g_adaptLevel = 0; g_adaptUpAt = 0; g_adaptUpHold = 0; touch = true;   // zurueck zur vollen Bitrate
             }
             if (touch && bcActive()) SetTimer(g_hwnd, TIMER_BCAPPLY, 500, nullptr);   // debounced
+            // Verschluesselung waehrend eines laufenden Streams umgeschaltet: sofort anwenden (Hintergrund)
+            if (upd.contains("streamHttps") && bcActive()) {
+                const unsigned gen = g_bcGen.load();
+                fadenStart([gen]() {
+                    json st = bcSnapshot(); std::string ip4, ip6;
+                    { BC_LOCK; ip4 = g_bcLastRawV4; ip6 = g_bcLastRawV6; }
+                    if (jv(loadSettings(), "streamForceIPv6", false)) ip4.clear();
+                    bcTlsAnwenden(gen, ip4, jv(st, "reachV4", false), ip6, jv(st, "reachV6", false));
+                });
+            }
             // Systemseitige Einstellungen sofort anwenden (wie der Electron-Handler)
             if (upd.contains("autostart") || upd.contains("startMinimized")) applyAutostart();
             if (upd.contains("minimizeToTray")) { if (jv(upd, "minimizeToTray", false)) createTray(); else destroyTray(); }
@@ -9009,6 +9155,175 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     }
     // Selbsttest Absturzklasse (Pruefbericht 09.12., L1/S7/P10/T9): beschaedigte Daten duerfen
     // weder beim Lesen werfen noch - falls doch etwas wirft - einen Thread und damit die App beenden.
+    // Selbsttest Stream-Verschluesselung: TLS-Server NUR auf 127.0.0.1 (kein Lauschen nach aussen, keine
+    // Portfreigabe, kein Let's Encrypt). Prueft Handshake, grosse Antworten, Upload, SSE ueber TLS, Klartext-
+    // Umleitung, Zertifikatsablage (DPAPI speichern/laden) und die Link-Umschreibung.
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-tls") == 0) {
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const std::string& was, bool ok) { res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler; };
+        // Ablage in einem eigenen Testordner (nicht im Datenordner der App)
+        std::wstring tdir = std::wstring(tmp) + L"\\k-toolz-tls-test";
+        CreateDirectoryW(tdir.c_str(), nullptr);
+        lucert::init(tdir, [&](const std::string& m) { res += "     log: " + m + "\n"; });
+        // Selbstsigniertes Testzertifikat fuer 127.0.0.1 (nur fuer diesen Test)
+        std::string err;
+        std::wstring keyName = L"K-Toolz-TLS-selbsttest-" + lucert::widen(lucert::randomToken(6));
+        NCRYPT_KEY_HANDLE key = lucert::createKey(keyName, NCRYPT_RSA_ALGORITHM, &err);
+        PCCERT_CONTEXT cert = nullptr;
+        if (key) {
+            BYTE subj[256]; DWORD subjLen = sizeof(subj);
+            CertStrToNameW(X509_ASN_ENCODING, L"CN=K-Toolz Selbsttest", CERT_X500_NAME_STR, nullptr, subj, &subjLen, nullptr);
+            CERT_NAME_BLOB sb{ subjLen, subj };
+            std::vector<BYTE> san; lucert::sanExtension("127.0.0.1", san);
+            CERT_EXTENSION ext[1] = { { (LPSTR)szOID_SUBJECT_ALT_NAME2, FALSE, { (DWORD)san.size(), san.data() } } };
+            CERT_EXTENSIONS exts{ 1, ext };
+            CRYPT_KEY_PROV_INFO kpi{}; kpi.pwszContainerName = (LPWSTR)keyName.c_str(); kpi.pwszProvName = (LPWSTR)MS_KEY_STORAGE_PROVIDER;
+            CRYPT_ALGORITHM_IDENTIFIER alg{ (LPSTR)szOID_RSA_SHA256RSA, { 0, nullptr } };
+            SYSTEMTIME s0, s1; GetSystemTime(&s0); s1 = s0; s1.wYear += 1;
+            cert = CertCreateSelfSignCertificate((HCRYPTPROV_OR_NCRYPT_KEY_HANDLE)key, &sb, 0, &kpi, &alg, &s0, &s1, &exts);
+        }
+        pruef("Testzertifikat erzeugt" + (err.empty() ? std::string() : " (" + err + ")"), cert != nullptr);
+        // Ablage: speichern (DPAPI) und wieder laden - derselbe Weg wie ein Let's-Encrypt-Zertifikat
+        lucert::Info geladen;
+        if (cert && key) {
+            std::string se; bool gesichert = lucert::save("letsencrypt", "127.0.0.1", key, cert, {}, &se);
+            pruef("Zertifikat verschluesselt abgelegt" + (se.empty() ? std::string() : " (" + se + ")"), gesichert);
+            geladen = lucert::findCached("127.0.0.1", "letsencrypt", 3600);
+            pruef("Zertifikat aus der Ablage geladen (mit privatem Schluessel)", geladen.ctx != nullptr && lucert::hasPrivateKey(geladen.ctx));
+            pruef("Ablage: andere IP findet nichts", lucert::findCached("127.0.0.2", "letsencrypt", 3600).ctx == nullptr);
+            pruef("Ablage: zu kurze Restlaufzeit findet nichts", lucert::findCached("127.0.0.1", "letsencrypt", 2LL * 366 * 86400).ctx == nullptr);
+        }
+        if (key) NCryptFreeObject(key);
+        auto cred = std::make_shared<lutls::TlsCred>();
+        bool credOk = geladen.ctx && cred->init(geladen.ctx, &err);
+        pruef("TLS-Anmeldeinformation aus dem geladenen Zertifikat", credOk);
+        // Server nur auf 127.0.0.1
+        const int port = 48787;
+        lusrv::HttpServer srv;
+        std::string gross(300000, 'x'); for (size_t k = 0; k < gross.size(); ++k) gross[k] = (char)('a' + k % 26);
+        bool up = srv.start(port, [&](const lusrv::Request& rq) {
+            lusrv::Response r;
+            if (rq.path == "/x") { r.status = 200; r.body = "hallo"; }
+            else if (rq.path == "/gross") { r.status = 200; r.body = gross; }
+            else if (rq.path == "/echo") { r.status = 200; r.body = std::to_string(rq.body.size()) + ":" + (rq.body.size() >= 3 ? rq.body.substr(rq.body.size() - 3) : ""); }
+            else if (rq.path == "/sse") { r.status = 200; r.takeoverSse = true; }
+            return r;
+        }, true);
+        pruef("Testserver auf 127.0.0.1 gestartet", up);
+        struct TR { int status = 0; std::string body, location; };
+        auto hole = [&](bool https, const wchar_t* method, const std::wstring& path, const std::string& body) {
+            TR r;
+            HINTERNET ses = WinHttpOpen(L"K-Toolz-Selbsttest", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!ses) return r;
+            WinHttpSetTimeouts(ses, 5000, 5000, 5000, 5000);
+            HINTERNET con = WinHttpConnect(ses, L"127.0.0.1", (INTERNET_PORT)port, 0);
+            HINTERNET req = con ? WinHttpOpenRequest(con, method, path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0) : nullptr;
+            if (req) {
+                DWORD fl = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+                if (https) WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &fl, sizeof(fl));
+                DWORD nr = WINHTTP_DISABLE_REDIRECTS; WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &nr, sizeof(nr));
+                if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)
+                    && WinHttpReceiveResponse(req, nullptr)) {
+                    DWORD st = 0, sz = sizeof(st);
+                    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz, WINHTTP_NO_HEADER_INDEX);
+                    r.status = (int)st;
+                    wchar_t lb[1024] = {}; DWORD lsz = sizeof(lb);
+                    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, lb, &lsz, WINHTTP_NO_HEADER_INDEX)) r.location = narrow(lb);
+                    for (;;) { DWORD av = 0; if (!WinHttpQueryDataAvailable(req, &av) || !av) break; size_t o = r.body.size(); r.body.resize(o + av); DWORD got = 0;
+                        if (!WinHttpReadData(req, &r.body[o], av, &got)) { r.body.resize(o); break; } r.body.resize(o + got); if (!got) break; }
+                }
+            }
+            if (req) WinHttpCloseHandle(req); if (con) WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+            return r;
+        };
+        if (up) {
+            // ohne Zertifikat: wie bisher Klartext
+            TR p0 = hole(false, L"GET", L"/x", "");
+            pruef("ohne Verschluesselung: Klartext wie bisher", p0.status == 200 && p0.body == "hallo");
+            TR t0 = hole(true, L"GET", L"/x", "");
+            pruef("ohne Verschluesselung: TLS-Anfrage wird abgewiesen", t0.status == 0);
+            if (credOk) {
+                srv.setTls(cred, cred);
+                TR t1 = hole(true, L"GET", L"/x", "");
+                pruef("TLS: Anfrage beantwortet", t1.status == 200 && t1.body == "hallo");
+                TR t2 = hole(true, L"GET", L"/gross", "");
+                pruef("TLS: 300-KB-Antwort vollstaendig und unverfaelscht", t2.status == 200 && t2.body == gross);
+                std::string up100(100000, 'u'); up100 += "end";
+                TR t3 = hole(true, L"POST", L"/echo", up100);
+                pruef("TLS: 100-KB-Upload vollstaendig angekommen", t3.status == 200 && t3.body == std::to_string(up100.size()) + ":end");
+                TR p1 = hole(false, L"GET", L"/x", "");
+                pruef("TLS aktiv: Klartext aus dem eigenen Netz bleibt erlaubt (App-Vorschau)", p1.status == 200 && p1.body == "hallo");
+                srv.testAlleExtern(true);
+                TR p2 = hole(false, L"GET", L"/x?a=1", "");
+                pruef("TLS aktiv: Klartext von aussen -> 301 auf https mit Pfad", p2.status == 301 && p2.location == "https://127.0.0.1:" + std::to_string(port) + "/x?a=1" && p2.body.empty());
+                TR t4 = hole(true, L"GET", L"/x", "");
+                pruef("TLS aktiv: von aussen per TLS bedient", t4.status == 200 && t4.body == "hallo");
+                srv.testAlleExtern(false);
+                auto sseProbe = [&](bool https, std::string& a, std::string& b, DWORD& fehler2) {
+                    HINTERNET ses = WinHttpOpen(L"K-Toolz-Selbsttest", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                    WinHttpSetTimeouts(ses, 5000, 5000, 5000, 5000);
+                    HINTERNET con = WinHttpConnect(ses, L"127.0.0.1", (INTERNET_PORT)port, 0);
+                    HINTERNET req = WinHttpOpenRequest(con, L"GET", L"/sse", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
+                    DWORD fl = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+                    WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &fl, sizeof(fl));
+                    // Erst warten, bis Daten da sind, dann genau so viel lesen: ohne Laengenangabe wartet
+                    // WinHttpReadData sonst, bis der Puffer voll ist (Messung 15.12.: Rundsendung "fehlte").
+                    auto lies = [&](std::string& z) { DWORD av = 0; if (!WinHttpQueryDataAvailable(req, &av)) { fehler2 = GetLastError(); return; }
+                        z.resize(av); DWORD got = 0; if (av && WinHttpReadData(req, &z[0], av, &got)) z.resize(got); else { z.clear(); fehler2 = GetLastError(); } };
+                    if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
+                        lies(a);
+                        Sleep(300);   // der Server-Thread uebergibt die Verbindung erst NACH dem Senden der Begruessung an den Hub
+                        srv.sse.broadcast("data: probe\n\n");
+                        lies(b);
+                    }
+                    WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+                };
+                {
+                    std::string a, b; DWORD fe = 0;
+                    srv.setTls(nullptr, nullptr); sseProbe(false, a, b, fe);
+                    res += "     sse klartext: a=" + std::to_string(a.size()) + " b=" + std::to_string(b.size()) + " fehler=" + std::to_string(fe) + "\n";
+                    srv.setTls(cred, cred);
+                    std::string a2, b2; DWORD fe2 = 0; sseProbe(true, a2, b2, fe2);
+                    res += "     sse tls: a=" + std::to_string(a2.size()) + " b=" + std::to_string(b2.size()) + " fehler=" + std::to_string(fe2) + "\n";
+                    pruef("Klartext: SSE-Rundsendung kommt an (Vergleich)", b.find("data: probe") != std::string::npos);
+                    pruef("TLS: SSE-Begruessung kommt an", a2.find(":ok") != std::string::npos);
+                    pruef("TLS: SSE-Rundsendung kommt an", b2.find("data: probe") != std::string::npos);
+                }
+            }
+            srv.stop();
+        }
+        // Adress-Einordnung fuer die Klartext-Regel
+        pruef("lokal: 127.0.0.1", lusrv::istLokaleAdresse("127.0.0.1"));
+        pruef("lokal: ::1", lusrv::istLokaleAdresse("::1"));
+        pruef("lokal: 192.168.1.5", lusrv::istLokaleAdresse("192.168.1.5"));
+        pruef("lokal: 10.1.2.3", lusrv::istLokaleAdresse("10.1.2.3"));
+        pruef("lokal: 172.20.0.1", lusrv::istLokaleAdresse("172.20.0.1"));
+        pruef("lokal: fe80::1", lusrv::istLokaleAdresse("fe80::1"));
+        pruef("lokal: fd12::1", lusrv::istLokaleAdresse("fd12::1"));
+        pruef("extern: 172.32.0.1", !lusrv::istLokaleAdresse("172.32.0.1"));
+        pruef("extern: 8.8.8.8", !lusrv::istLokaleAdresse("8.8.8.8"));
+        pruef("extern: 2001:db8::1", !lusrv::istLokaleAdresse("2001:db8::1"));
+        pruef("extern: 100.64.1.1 (Carrier-NAT)", !lusrv::istLokaleAdresse("100.64.1.1"));
+        // Link-Umschreibung
+        pruef("Link IPv4 -> https", bcLinkSchema("http://198.51.100.7:8787/", "198.51.100.7", true) == "https://198.51.100.7:8787/");
+        pruef("Link IPv6 -> https", bcLinkSchema("http://[2001:db8::5]:8787/", "[2001:db8::5]", true) == "https://[2001:db8::5]:8787/");
+        pruef("Link andere Adresse bleibt", bcLinkSchema("http://198.51.100.8:8787/", "198.51.100.7", true) == "http://198.51.100.8:8787/");
+        pruef("Link Teilen-URL bleibt", bcLinkSchema("https://k-toolz.de/gruppe.php?s=ABC", "198.51.100.7", true) == "https://k-toolz.de/gruppe.php?s=ABC");
+        pruef("Link zurueck auf http", bcLinkSchema("https://[2001:db8::5]:8787/", "[2001:db8::5]", false) == "http://[2001:db8::5]:8787/");
+        pruef("Link Praefix-Falle (198.51.100.70)", bcLinkSchema("http://198.51.100.70:8787/", "198.51.100.7", true) == "http://198.51.100.70:8787/");
+        // Aufraeumen: Schluessel aus dem Windows-Speicher, Testzertifikat, Testordner
+        cred.reset();
+        lucert::release(geladen);
+        if (cert) CertFreeCertificateContext(cert);
+        lucert::deleteKey(keyName);
+        pruef("Schluessel wieder aus dem Windows-Speicher entfernt", lucert::openKey(keyName) == 0);
+        { WIN32_FIND_DATAW fd; std::wstring zd = tdir + L"\\Zertifikate"; HANDLE h = FindFirstFileW((zd + L"\\*").c_str(), &fd);
+          if (h != INVALID_HANDLE_VALUE) { do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((zd + L"\\" + fd.cFileName).c_str()); } while (FindNextFileW(h, &fd)); FindClose(h); }
+          RemoveDirectoryW(zd.c_str()); RemoveDirectoryW(tdir.c_str()); }
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return fehler ? 1 : 0;
+    }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-robust") == 0) {
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         std::string res; int fehler = 0;
@@ -9586,6 +9901,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     // Kein Testzweig hat gegriffen: unbekannter --test-Schalter. Nicht als normale App weiterlaufen -
     // Testlaeufe umgehen die Einzelinstanz-Sperre, es entstuende eine zweite App neben der laufenden.
     if (isTestRun) return 2;
+    // StreamToFriend-Verschluesselung: Ablageort + Protokoll setzen, Schluesselreste eines Absturzes entfernen
+    lucert::init(dataDir(), [](const std::string& m) { bcLogStream("tls: " + m); });
+    fadenStart([]() { if (int n = lucert::cleanupKeystore()) bcLogStream("tls: " + std::to_string(n) + " Schluesselreste entfernt"); });
     WNDCLASSW wc{}; wc.lpfnWndProc = wndProc; wc.hInstance = hInst; wc.lpszClassName = L"KToolzShell";
     wc.hIcon = appIcon(loadSettings(), GetSystemMetrics(SM_CXICON)); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);   // Anzeigename-Regel
     wc.hbrBackground = CreateSolidBrush(RGB(20, 20, 20));   // #141414 = Titelleiste: der obere Greifstreifen ist damit unsichtbar

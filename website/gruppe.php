@@ -109,10 +109,13 @@ function file_payload($f) {
 // auch 127.0.0.1 oder interne Netze des Hosters (SSRF; a=cfg gaebe die Antwort sogar
 // woertlich zurueck). Hostnamen sind bewusst draussen: die Clients registrieren
 // ausschliesslich STUN-ermittelte IPs, nie Namen.
+// http oder https: mit "Verbindung verschluesseln" meldet K-Toolz https://<IP>:<Port>/ (Let's-Encrypt-
+// IP-Zertifikat). curl prueft das Zertifikat dann wie ein Browser (Standard: Pruefung an).
 function link_ok($u) {
   if (!is_string($u) || $u === '' || strlen($u) > 100) return false;
   $p = @parse_url($u);
-  if (!is_array($p) || (isset($p['scheme']) ? $p['scheme'] : '') !== 'http' || empty($p['host'])) return false;
+  $sch = isset($p['scheme']) ? $p['scheme'] : '';
+  if (!is_array($p) || ($sch !== 'http' && $sch !== 'https') || empty($p['host'])) return false;
   if (isset($p['user']) || isset($p['pass']) || isset($p['query']) || isset($p['fragment'])) return false;
   if (isset($p['path']) && $p['path'] !== '' && $p['path'] !== '/') return false;
   $port = isset($p['port']) ? (int)$p['port'] : 80;
@@ -126,18 +129,20 @@ function link_ok($u) {
   if (strpos($h, ':') === false && (ip2long($h) & 0xffc00000) === ip2long('100.64.0.0')) return false;
   return true;
 }
-// Ursprung "http://<host>:<port>" kanonisch (IPv6 per inet_pton/inet_ntop normalisiert),
+// Ursprung "<schema>://<host>:<port>" kanonisch (IPv6 per inet_pton/inet_ntop normalisiert),
 // fuer den EXAKTEN Vergleich einer Session-URL mit den Mitgliedsadressen. null = unbrauchbar.
+// Das Schema gehoert dazu: eine http-Session passt nicht zu einer https-Mitgliedsadresse.
 function origin_of($p) {
-  if (!is_array($p) || (isset($p['scheme']) ? strtolower($p['scheme']) : '') !== 'http' || empty($p['host'])) return null;
+  $sch = is_array($p) && isset($p['scheme']) ? strtolower($p['scheme']) : '';
+  if (!is_array($p) || ($sch !== 'http' && $sch !== 'https') || empty($p['host'])) return null;
   if (isset($p['user']) || isset($p['pass'])) return null;
   $h = strtolower(trim($p['host'], '[]'));
   $bin = @inet_pton($h);
   if ($bin === false) return null;   // nur woertliche IPs (wie link_ok)
   $h = inet_ntop($bin);
   if (strpos($h, ':') !== false) $h = '[' . $h . ']';
-  $port = isset($p['port']) ? (int)$p['port'] : 80;
-  return 'http://' . $h . ':' . $port;
+  $port = isset($p['port']) ? (int)$p['port'] : ($sch === 'https' ? 443 : 80);
+  return $sch . '://' . $h . ':' . $port;
 }
 // WHEP-Session-Pfad pruefen: K-Toolz meldet "/whep/<id>" (main.cpp schreibt die
 // Relay-Location darauf um). Nur dieser Pfadraum, nur unkritische Zeichen, kein "..".
@@ -397,7 +402,7 @@ function relay($url, $method, $body, $contentType, $max = 262144) {
     CURLOPT_CONNECTTIMEOUT => 2,
     CURLOPT_TIMEOUT => 8,
     CURLOPT_FOLLOWLOCATION => false,
-    CURLOPT_PROTOCOLS => CURLPROTO_HTTP,
+    CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
     CURLOPT_WRITEFUNCTION => cap_writer($buf, $max),
     CURLOPT_HEADERFUNCTION => cap_writer($hdr, 16384),
   ));
@@ -451,7 +456,7 @@ function relay_multi($pairs, $okStatus, $max) {
       CURLOPT_CONNECTTIMEOUT => 2,
       CURLOPT_TIMEOUT => 6,
       CURLOPT_FOLLOWLOCATION => false,
-      CURLOPT_PROTOCOLS => CURLPROTO_HTTP,
+      CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
       CURLOPT_WRITEFUNCTION => cap_writer($bufs[$i], $max),
     ));
     curl_multi_add_handle($mh, $ch);
@@ -727,7 +732,7 @@ if ($a === 'probe') {
     $bufs[$k] = '';
     // 2 s wie relay(): ein toter Weg soll die Antwort (und damit den Hinweis beim Streamer) nicht laenger aufhalten
     curl_setopt_array($ch, array(CURLOPT_CONNECTTIMEOUT => 2, CURLOPT_TIMEOUT => 4, CURLOPT_FOLLOWLOCATION => false,
-      CURLOPT_PROTOCOLS => CURLPROTO_HTTP, CURLOPT_WRITEFUNCTION => cap_writer($bufs[$k], 8192)));
+      CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS, CURLOPT_WRITEFUNCTION => cap_writer($bufs[$k], 8192)));
     curl_multi_add_handle($mh, $ch);
     $map[hid($ch)] = array($ch, $k);
   }

@@ -989,6 +989,11 @@
               <button class="btn-browse" id="connTestBtn" onclick="runConnTest()" style="min-width:120px">Verbindung testen</button>
             </div>
             <div id="connTestResult" style="display:none; margin:6px 0 10px"></div>
+            <div class="setting-toggle-row" style="margin-top:6px">
+              <span class="setting-toggle-label">Verbindung verschlüsseln (HTTPS)</span>
+              <label class="switch"><input type="checkbox" id="setStreamHttps" onchange="onStreamHttpsChange()"><span class="switch-slider"></span></label>
+            </div>
+            <p class="settings-hint" style="margin:2px 0 10px">Verschlüsselt den Verbindungsaufbau zu deinem PC mit einem kostenlosen Zertifikat von Let's Encrypt – Bild und Ton sind ohnehin immer verschlüsselt. Für die Prüfung öffnet K-Toolz beim Streamstart kurz Port 80 am Router. Klappt das nicht, läuft der Stream unverschlüsselt weiter, und K-Toolz zeigt den Grund an. Mit dem Einschalten stimmst du den Nutzungsbedingungen von Let's Encrypt zu.</p>
             <details class="sgdb-guide stream-advanced">
               <summary>Für schwierige Anschlüsse (Relay &amp; IPv6-Test)</summary>
               <div class="sgdb-guide-body">
@@ -1952,6 +1957,16 @@ const I18N_EN = {
   'Passwort': 'Password',
   'Nur über Relay (zum Testen)': 'Relay only (for testing)',
   'IPv6 erzwingen (zum Testen)': 'Force IPv6 (for testing)',
+  'Verbindung verschlüsseln (HTTPS)': 'Encrypt the connection (HTTPS)',
+  'Verschlüsselt den Verbindungsaufbau zu deinem PC mit einem kostenlosen Zertifikat von Let\'s Encrypt – Bild und Ton sind ohnehin immer verschlüsselt. Für die Prüfung öffnet K-Toolz beim Streamstart kurz Port 80 am Router. Klappt das nicht, läuft der Stream unverschlüsselt weiter, und K-Toolz zeigt den Grund an. Mit dem Einschalten stimmst du den Nutzungsbedingungen von Let\'s Encrypt zu.': 'Encrypts the connection setup to your PC with a free certificate from Let\'s Encrypt – video and audio are always encrypted anyway. For the check, K-Toolz briefly opens port 80 on your router when the stream starts. If that fails, the stream keeps running unencrypted and K-Toolz shows the reason. By turning this on you agree to the Let\'s Encrypt terms of service.',
+  '  ·  ⏳ Verschlüsselung wird eingerichtet…': '  ·  ⏳ Setting up encryption…',
+  '  ·  🔒 verschlüsselt': '  ·  🔒 encrypted',
+  'von außen nicht erreichbar': 'not reachable from outside',
+  'Let\'s Encrypt ist kürzlich gescheitert – neuer Versuch in {n} Min.': 'Let\'s Encrypt failed recently – next attempt in {n} min',
+  'Let\'s Encrypt hat kein Zertifikat ausgestellt': 'Let\'s Encrypt did not issue a certificate',
+  'Zertifikat konnte nicht geladen werden': 'Certificate could not be loaded',
+  '⚠️ Teilweise unverschlüsselt:': '⚠️ Partly unencrypted:',
+  '⚠️ Unverschlüsselt:': '⚠️ Unencrypted:',
   'Startoptionen': 'Launch options',
   'Startargumente': 'Launch arguments',
   'Als Administrator starten': 'Run as administrator',
@@ -4692,6 +4707,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.getElementById('setTurnPass').value = s.streamTurnPass || ''
       document.getElementById('setTurnForce').checked = !!s.streamTurnForce
       document.getElementById('setForceIPv6').checked = !!s.streamForceIPv6
+      document.getElementById('setStreamHttps').checked = !!s.streamHttps
       document.getElementById('setGroupRelay').value = s.groupRelayUrl || ''
       if (settingsTab === 'stream') { ipcRenderer.invoke('broadcast-status').then(renderStreamState).catch(() => {}); ipcRenderer.invoke('group-status').then(renderGroupState).catch(() => {}); loadSources(); if (viewerPollTimer) refreshViewers() }
     }
@@ -5659,8 +5675,26 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         const hdrW = st.hdrMonitor
           ? '<div style="color:#f5b942; margin-top:8px; line-height:1.4">' + window.tr('🎨 <b>HDR-Bildschirm erkannt.</b> Beim Teilen des ganzen Bildschirms wirken die Farben für Zuschauer blass. Für korrekte Farben das Spiel als <b>Fenster</b> freigeben – dort wandelt K-Toolz HDR sauber um.') + '</div>'
           : ''
+        // Verschluesselung: je Adressfamilie verschluesselt oder Grund, warum nicht (Codes aus der Shell)
+        let tlsHtml = ''
+        const tl = st.tls
+        if (tl && tl.an && !st.opening && !st.probing) {
+          if (tl.laeuft) net += window.tr('  ·  ⏳ Verschlüsselung wird eingerichtet…')
+          else {
+            if (tl.v4 || tl.v6) net += window.tr('  ·  🔒 verschlüsselt')
+            const grund = (code, det) => code === 'unerreichbar' ? window.tr('von außen nicht erreichbar')
+              : code === 'sperre' ? window.tr('Let\'s Encrypt ist kürzlich gescheitert – neuer Versuch in {n} Min.').replace('{n}', () => String(det || '60'))
+              : code === 'le' ? window.tr('Let\'s Encrypt hat kein Zertifikat ausgestellt') + (det ? ' (' + det + ')' : '')
+              : code === 'tls' ? window.tr('Zertifikat konnte nicht geladen werden') + (det ? ' (' + det + ')' : '')
+              : ''
+            const zeilen = []
+            if (!tl.v6 && tl.code6 && tl.code6 !== 'keine') zeilen.push('IPv6: ' + grund(tl.code6, tl.grund6))
+            if (!tl.v4 && tl.code4 && tl.code4 !== 'keine') zeilen.push('IPv4: ' + grund(tl.code4, tl.grund4))
+            if (zeilen.length) tlsHtml = '<div style="color:#f5b942; margin-top:8px; line-height:1.4">' + esc(window.tr((tl.v4 || tl.v6) ? '⚠️ Teilweise unverschlüsselt:' : '⚠️ Unverschlüsselt:')) + '<br>' + zeilen.map(esc).join('<br>') + '</div>'
+          }
+        }
         document.getElementById('streamStats').innerHTML =
-          window.tr('Zuschauer: ') + (st.viewers || 0) + (st.quality ? '  ·  ' + st.quality : '') + net + adapt + hdrW + idle + cap
+          window.tr('Zuschauer: ') + (st.viewers || 0) + (st.quality ? '  ·  ' + st.quality : '') + net + adapt + hdrW + idle + tlsHtml + cap
         document.getElementById('streamForwardHelp').style.display = st.needsForward ? 'block' : 'none'
         if (st.needsForward && st.forwardHint) {
           document.getElementById('streamForwardTitle').textContent =
@@ -6442,6 +6476,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     }, true)
     function onSourceChange() {
       ipcRenderer.invoke('set-app-settings', { streamSource: document.getElementById('setStreamScreen').value || '' })
+    }
+    function onStreamHttpsChange() {   // wirkt bei laufendem Stream sofort, sonst beim naechsten Start
+      ipcRenderer.invoke('set-app-settings', { streamHttps: document.getElementById('setStreamHttps').checked })
     }
     function onForceIPv6Change() {
       ipcRenderer.invoke('set-app-settings', { streamForceIPv6: document.getElementById('setForceIPv6').checked })

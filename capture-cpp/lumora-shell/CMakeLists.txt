@@ -13,6 +13,8 @@ set_target_properties(lumora_shell PROPERTIES OUTPUT_NAME "k-toolz")
 # Quelle + narrow-Literale als UTF-8 (nur CXX, nicht die .rc). Ohne das interpretiert
 # MSVC direkte UTF-8-Zeichen in WIDE-Literalen (z.B. L"• ...") als CP1252 -> Kauderwelsch.
 target_compile_options(lumora_shell PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+# /bigobj: main.cpp ueberschritt mit der Stream-Verschluesselung (15.12.2026) die Abschnittsgrenze (C1128).
+target_compile_options(lumora_shell PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
 target_include_directories(lumora_shell PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/webview2/build/native/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/json"
