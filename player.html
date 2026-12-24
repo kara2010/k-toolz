@@ -313,20 +313,29 @@
     volIcon.textContent = v.muted ? '🔊' : (vol === 0 ? '🔇' : (vol < 0.5 ? '🔉' : '🔊'))
     soundHint.classList.toggle('show', _connected && v.muted)
   }
+  // Wiedergabe starten. Verweigert der Browser den Ton (keine Nutzeraktion), stumm weiter statt stehen
+  // bleiben: ein pausiertes <video> zeigt ein Standbild, waehrend im Hintergrund alles normal ankommt.
+  function abspielen() {
+    var p = v.play()
+    if (p && p.catch) p.catch(function (e) {
+      if (v.muted || !e || e.name !== 'NotAllowedError') return
+      v.muted = true; v.play().catch(function () {}); applyVol()
+    })
+  }
   function enableSound() {   // Tipp auf die grosse Aufforderung mitten im Bild
     v.muted = false
     if (Number(volSlider.value) === 0) volSlider.value = 100
-    v.play().catch(function () {})
+    abspielen()
     applyVol()
   }
   function onVolInput() {
     if (volSlider.value > 0 && v.muted) v.muted = false   // erste Interaktion hebt die Autoplay-Stummschaltung auf
-    v.play().catch(function () {})
+    abspielen()
     applyVol()
   }
   function toggleMute() {
     v.muted = !v.muted
-    if (!v.muted) { if (Number(volSlider.value) === 0) volSlider.value = 100; v.play().catch(function () {}) }
+    if (!v.muted) { if (Number(volSlider.value) === 0) volSlider.value = 100; abspielen() }
     applyVol()
   }
 
@@ -639,7 +648,7 @@
         if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000)
       })
       if (!inb || window._pc !== qosPc || _qosId !== qosId) return   // Verbindung inzwischen gewechselt
-      var cur = { recv: inb.packetsReceived || 0, lost: inb.packetsLost || 0, drop: inb.framesDropped || 0, frz: inb.freezeCount || 0 }
+      var cur = { recv: inb.packetsReceived || 0, lost: inb.packetsLost || 0, drop: inb.framesDropped || 0, frz: inb.freezeCount || 0, ct: v.currentTime }
       if (_qosPrev) {
         fetch(RELAY ? relayUrl('qos') : '/qos', { method: 'POST', body: JSON.stringify({
           id: qosId,
@@ -651,6 +660,7 @@
           // ohne Decoder-Angabe ist eine Ruckel-Ursache beim Zuschauer nicht von der Strecke zu trennen.
           dec: inb.decoderImplementation || '', hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
           w: inb.frameWidth || 0, h: inb.frameHeight || 0, rtt: rtt,
+          ps: v.paused, ct: Math.round((cur.ct - _qosPrev.ct) * 1000),   // laeuft die ANZEIGE weiter? (Standbild trotz voller Datenrate)
         }) }).catch(function () {})
       }
       _qosPrev = cur
@@ -956,7 +966,7 @@
     })
   }
   function resume() {
-    v.play().catch(function () {})
+    abspielen()
     if (_halt) return   // abgelehnt/gesperrt/Name fehlt: nicht von selbst neu anfragen
     var st = window._pc && window._pc.connectionState
     if (!window._pc || st === 'failed' || st === 'disconnected' || st === 'closed') { retry(); return }
@@ -981,7 +991,7 @@
   // (stiller Tod, z. B. Sender-Absturz) -> neu. Damit erholt sich der Player
   // selbst dann, wenn ein Einzelpfad (Event verpasst, Retry-Kette gerissen,
   // Hintergrund-Timing) versagt hat.
-  var _wdFrames = -1, _wdStall = 0
+  var _wdFrames = -1, _wdStall = 0, _wdZeit = -1, _wdBild = 0
   window._wdStarted = Date.now()
   setInterval(function () {
     // _halt: nach Ablehnung NIE selbst neu anfragen. _retryAt: ein geplanter Neuaufbau
@@ -997,9 +1007,14 @@
       if (Date.now() - (window._wdStarted || 0) > (_v6Warn ? 45000 : 15000)) retry()
       return
     }
-    if (v.paused) v.play().catch(function () {})
+    if (v.paused) abspielen()
     framesDecoded().then(function (n) {
       if (n == null || window._pc !== pc) return
+      // Es wird dekodiert, die Anzeige laeuft aber nicht weiter: Stream am <video> neu anhaengen
+      var ct = v.currentTime
+      if (n > _wdFrames && ct === _wdZeit) { if (++_wdBild >= 2) { _wdBild = 0; var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen() } }
+      else _wdBild = 0
+      _wdZeit = ct
       if (n === _wdFrames) {
         _wdStall++
         if (_wdStall >= 3) { _wdStall = 0; retry() }

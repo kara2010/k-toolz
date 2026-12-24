@@ -13,5 +13,5 @@ target_include_directories(lumora_capture PRIVATE
 # Einmalig bauen: cmake -S third_party/libvpl -B third_party/libvpl/build-static
 #   -G "Visual Studio 17 2022" -A x64 -DBUILD_SHARED_LIBS=OFF, dann --target VPL.
 target_link_libraries(lumora_capture PRIVATE d3d11 dxgi windowsapp ws2_32 dwmapi ole32
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/opus/build/Release/opus.lib"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/opus/build-neu/Release/opus.lib"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libvpl/build-static/Release/vpl.lib")

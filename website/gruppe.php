@@ -33,6 +33,7 @@ define('MAX_ACTIVE_ROOMS', 300);  // gleichzeitig AKTIVE Raeume (mit lebendem Mi
 define('MAX_ROOM_FILES', 3000);   // harte Grenze fuer Raumdateien insgesamt (Plattenschutz)
 define('PLACEHOLDER_S', 120);     // Raum ohne echtes Mitglied wird nach so langer Zeit verworfen
 define('DEAD_ROOM_S', 600);       // Raum, dessen Mitglieder alle so lange stumm sind, wird geloescht
+define('MAX_KEYS', 128);         // gemerkte Mitgliedsschluessel je Raum (16 Mitglieder x reichlich Wechsel)
 define('KEY_KEEP_S', 86400);      // Mitgliedsschluessel ausgetretener/abgelaufener Mitglieder so lange merken
 define('ROOM_HDR', "<?php exit; ?>\n");
 
@@ -279,6 +280,18 @@ function known_mkh($j, $id) {
   if (isset($j['members'][$id]) && is_array($j['members'][$id]) && isset($j['members'][$id]['mkh']) && is_string($j['members'][$id]['mkh'])) return $j['members'][$id]['mkh'];
   if (isset($j['keys'][$id]) && is_array($j['keys'][$id]) && isset($j['keys'][$id]['h']) && is_string($j['keys'][$id]['h'])) return $j['keys'][$id]['h'];
   return null;
+}
+// Merkzettel "keys" begrenzen. Weichen muss der aelteste Schluessel der Quelle mit den MEISTEN Eintraegen:
+// wer den Raum mit erfundenen ids flutet, verdraengt nur die eigenen. Anwesende Mitglieder sind geschuetzt.
+function keys_trim(&$j) {
+  while (count($j['keys']) > MAX_KEYS) {
+    $je = array();
+    foreach ($j['keys'] as $id => $k) if (!isset($j['members'][$id])) $je[isset($k['ih']) ? $k['ih'] : ''][$id] = (int)$k['t'];
+    if (!$je) return;
+    uasort($je, function ($a, $b) { return count($b) - count($a); });
+    $ids = reset($je); asort($ids); reset($ids);
+    unset($j['keys'][key($ids)]);
+  }
 }
 // mk aus dem JSON-Body: fehlt -> null (alter Client); vorhanden, aber nicht 32 Hex -> bad-key.
 function body_mk($b) {
@@ -575,7 +588,7 @@ if ($a === 'update') {
     'mkh' => $mkh,   // nie ausgeben
     'ih' => $src,    // Quell-Kennung (gesalzener Hash, keine IP) fuer MAX_PER_SOURCE
   );
-  if ($mkh !== null) $j['keys'][$id] = array('h' => $mkh, 't' => time());
+  if ($mkh !== null) { $j['keys'][$id] = array('h' => $mkh, 't' => time(), 'ih' => $src); keys_trim($j); }
   room_save($code, $j);
   jout(array('ok' => true, 'members' => members_out($j)));
 }
