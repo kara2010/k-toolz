@@ -362,7 +362,7 @@ inline json fetchGameInfo(const std::string& gameName, std::string appId, bool e
     if (!j.is_object() || !j.contains(appId)) return nullptr;
     json d = jv(j[appId], "data", json());
     if (!d.is_object()) return nullptr;
-    std::string year, date = jv(jv(j, "release_date", json::object()), "date", "");
+    std::string year, date = jv(jv(d, "release_date", json::object()), "date", "");
     std::smatch m; if (std::regex_search(date, m, std::regex("\\d{4}"))) year = m[0];
     json genres = json::array(); int gc = 0;
     for (auto& g : jv(d, "genres", json::array())) { if (gc++ >= 4) break; genres.push_back(jv(g, "description", "")); }

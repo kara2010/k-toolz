@@ -2831,10 +2831,11 @@ function applyI18n() {
         g.coverTriedV3 = true
         if (coverChoice.appId) {
           g.steamAppId = coverChoice.appId
-          const hero = await artInvoke('fetch-hero', g.name, coverChoice.appId)
+          // direkt statt über artInvoke: sonst wartet der offene Dialog hinter allen Hintergrundabrufen
+          const hero = await ipcRenderer.invoke('fetch-hero', g.name, coverChoice.appId).catch(() => null)
           if (hero && !isArtRetry(hero)) g.hero = await persistMedia(g.id, 'hero', hero)
           g.heroTriedV2 = !isArtRetry(hero)
-          const info = await artInvoke('fetch-game-info', g.name, coverChoice.appId, window.LANG)
+          const info = await ipcRenderer.invoke('fetch-game-info', g.name, coverChoice.appId, window.LANG).catch(() => null)
           if (info && !isArtRetry(info)) g.info = info
           g.infoTriedV2 = !isArtRetry(info)
         }
@@ -3562,6 +3563,9 @@ function ibNormalize(pr) {
     for (const k of ['axes', 'buttons', 'axisToButton', 'buttonToAxis'])
       p[k] = p[k].filter(e => e && typeof e === 'object' && !Array.isArray(e) && Number.isFinite(Number(e.usage)))
     for (const e of p.axisToButton) if (!Number.isFinite(Number(e.threshold))) e.threshold = 0.5
+    // Bis 4.1.0 drückte value 1 auf Stick Y nach unten; seit 4.1.1 heißt +1 oben (yOben). Alte Einträge
+    // einmal umrechnen, damit die Richtung gleich bleibt (dieselbe Regel in input_bridge.h).
+    for (const e of p.buttonToAxis) if ((e.target === 'LY' || e.target === 'RY') && e.yOben !== true) { e.value = -(Number.isFinite(Number(e.value)) ? Number(e.value) : 1); e.yOben = true }
     if (p.device && (typeof p.device !== 'object' || !p.device.vid)) p.device = null
   }
   return out
@@ -3845,7 +3849,7 @@ ipcRenderer.on('input-bridge-captured', async (e, hit) => {
     if (wahl === null) { ibRenderMap(); return }   // Esc/B: nichts aendern
     const value = wahl === 'a' ? 1 : -1
     p.buttonToAxis = p.buttonToAxis.filter(m => !(m.target === target && Math.sign(m.value) === value))
-    p.buttonToAxis.push({ usage: hit.usage, target, value, ...dev })
+    p.buttonToAxis.push({ usage: hit.usage, target, value, yOben: true, ...dev })
     ibSave(); ibRenderMap(); return
   }
   // sonst: alte Zuordnung dieses Ziels komplett ersetzen
@@ -8201,6 +8205,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       appSettingsCache.osdEditHotkey = s.osdEditHotkey != null ? s.osdEditHotkey : 'Alt+Shift+O'
       appSettingsCache.gamepadHotkey = Array.isArray(s.gamepadHotkey) ? s.gamepadHotkey : []
       appSettingsCache.gamepadOsdHotkey = Array.isArray(s.gamepadOsdHotkey) ? s.gamepadOsdHotkey : []
+      appSettingsCache.gamepadOsdProfHotkey = Array.isArray(s.gamepadOsdProfHotkey) ? s.gamepadOsdProfHotkey : []
       appSettingsCache.gamepadAnalyzeHotkey = Array.isArray(s.gamepadAnalyzeHotkey) ? s.gamepadAnalyzeHotkey : []
       appSettingsCache.gamepadAbHotkey = Array.isArray(s.gamepadAbHotkey) ? s.gamepadAbHotkey : []
     }).catch(() => {})

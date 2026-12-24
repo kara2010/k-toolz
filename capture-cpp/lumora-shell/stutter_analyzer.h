@@ -129,6 +129,7 @@ struct Suspect {
 };
 struct Finding {
     uint32_t id = 0;
+    uint32_t pid = 0;       // Ziel, dessen Bild ruckelte (der Bericht behaelt nur die des Hauptspiels)
     double t = 0;           // Sekunden auf Session-Basis
     double ftMs = 0, medianMs = 0;
     std::vector<Suspect> suspects;
@@ -210,6 +211,7 @@ public:
         // Ohne Ziel nichts auswerten: die Presents ALLER Prozesse ergaben Schein-Frametimes,
         // und das Spiel selbst konnte als "stoerendes Programm" erscheinen (Pruefbericht M3)
         if (!cfg_.targetPid || pid != cfg_.targetPid) return;
+        if (seriePid_ != pid) serieWechseln(pid);   // Bildstatistik je Ziel getrennt
         if (zielNeu_.exchange(false)) {
             // Erstes Bild eines neuen Ziels: Schonfrist ab hier, und KEINE Frametime gegen das letzte
             // Bild des vorigen Ziels bilden (ergab ein Schein-Bild von bis zu 5 s in Kurve/Statistik).
@@ -225,7 +227,7 @@ public:
         // Gesamtserie fuer den Report, gedeckelt (Pruefbericht M10): ohne Grenze wuchs sie bei
         // Mehrstunden-Laeufen unbegrenzt (Speicher, Berichtsgroesse). 2 Mio. Bilder = ~3,9 h
         // bei 144 fps, ~24 MB. Danach zaehlen Mittelwert und Befunde weiter, die Kurve nicht.
-        if (allFt_.size() < kMaxFullFrames) { allFtT_.push_back(t); allFt_.push_back(ft); }
+        if (bilderGesamt_ < kMaxFullFrames) { allFtT_.push_back(t); allFt_.push_back(ft); ++bilderGesamt_; }
         else fullTruncated_ = true;
         sumFtAll_ += ft; ++nFtAll_;
         // Fester Live-Ring fuer recentFt (OSD-Schrieb): der grosse Vektor darf von fremden
@@ -245,7 +247,7 @@ public:
                 // Fenster und kippte zu "spielintern". Daher Warteschlange mit Faelligkeit.
                 {
                     std::lock_guard<std::mutex> lk(pendMx_);
-                    if (pend_.size() < 64) pend_.push_back({ t, ft, med, GetTickCount64() + SPIKE_DELAY_MS });
+                    if (pend_.size() < 64) pend_.push_back({ t, ft, med, GetTickCount64() + SPIKE_DELAY_MS, pid });
                 }
                 wake();
             }
@@ -305,11 +307,12 @@ public:
         uint32_t end = frames_.idx.load(std::memory_order_acquire);
         uint32_t n = end < 256 ? end : 256;
         if (n < 4) return l;
-        float tmp[256]; double newest = 0, oldest = 0;
+        float tmp[256]; double newest = 0, oldest = 0; uint32_t pid0 = 0;
         for (uint32_t i = 0; i < n; ++i) {
             const FrameSample& e = frames_.buf[(end - 1 - i) % 4096];
+            if (i == 0) { newest = e.t; pid0 = e.pid; }
+            else if (e.pid != pid0) { n = i; break; }   // davor lief ein anderes Ziel
             tmp[i] = e.ftMs;
-            if (i == 0) newest = e.t;
             oldest = e.t;
         }
         std::nth_element(tmp, tmp + n / 2, tmp + n);
@@ -319,10 +322,23 @@ public:
         return l;
     }
 
+    // Vor dem Bericht (nach stop()): das Ziel mit den meisten Bildern ist das Spiel. Wechselte das Ziel
+    // unterwegs (z. B. kurz ein Browser im Vordergrund), landeten frueher alle Bilder in EINER Statistik
+    // und der Bericht trug den Namen des letzten Ziels.
+    void berichtszielWaehlen() {
+        if (!seriePid_) return;
+        serieWechseln(0);
+        uint32_t best = 0; uint64_t n = 0;
+        for (auto& [p, s] : serien_) if (p && s.n > n) { best = p; n = s.n; }
+        if (!best) return;
+        serieWechseln(best);
+        cfg_.targetPid = best;
+        findings_.erase(std::remove_if(findings_.begin(), findings_.end(), [&](const Finding& f) { return f.pid != best; }), findings_.end());
+    }
     // ---- Report-Daten (NUR nach stop() vom Broker lesen - waehrend der Messung live()!) ----
     struct Stats { double avgFps = 0, p1LowFps = 0, medianFtMs = 0, p99FtMs = 0; uint64_t frames = 0; };
     Stats stats() const {
-        Stats s; s.frames = frameCount_;
+        Stats s; s.frames = nFtAll_;
         if (allFt_.empty()) return s;
         std::vector<float> v = allFt_;
         std::sort(v.begin(), v.end());
@@ -435,7 +451,9 @@ public:
         }
         o += "],\"sync\":[";
         { bool first = true;
-          for (size_t i = 0; i < allFtT_.size(); i += 512) {
+          for (size_t i = 0; i < allFtT_.size(); ++i) {
+              // alle 512 Bilder und nach jeder Luecke (Ziel war zwischendurch nicht gewaehlt)
+              if (i % 512 && allFtT_[i] - allFtT_[i - 1] < allFt_[i] / 1000.0 + 0.05) continue;
               sprintf_s(b, "%s[%zu,%.4f]", first ? "" : ",", i, allFtT_[i]); o += b; first = false;
           } }
         o += "]";
@@ -582,13 +600,24 @@ private:
                     if (!pend_.empty() && (ende || GetTickCount64() >= pend_.front().due)) { ps = pend_.front(); pend_.erase(pend_.begin()); hat = true; }
                 }
                 if (!hat) break;
-                analyzeSpike(ps.t, ps.ft, ps.med);
+                analyzeSpike(ps.t, ps.ft, ps.med, ps.pid);
             }
             if (ende) break;
         }
     }
 
-    void analyzeSpike(double t, double ftMs, double medMs);   // unten (lang)
+    void analyzeSpike(double t, double ftMs, double medMs, uint32_t ziel);   // unten (lang)
+    // Laufende Serie weglegen und die des Ziels 'pid' (fort)fuehren - nur Present-Thread bzw. nach stop()
+    void serieWechseln(uint32_t pid) {
+        if (seriePid_) {
+            Serie& a = serien_[seriePid_];
+            a.t = std::move(allFtT_); a.ft = std::move(allFt_); a.sum = sumFtAll_; a.n = nFtAll_;
+        }
+        Serie s;
+        if (pid) { auto it = serien_.find(pid); if (it != serien_.end()) s = std::move(it->second); }
+        allFtT_ = std::move(s.t); allFt_ = std::move(s.ft); sumFtAll_ = s.sum; nFtAll_ = s.n;
+        seriePid_ = pid;
+    }
 
     Config cfg_;
     Ring<FrameSample, 4096> frames_;
@@ -615,6 +644,11 @@ private:
     static constexpr size_t kMaxFullFrames = 2000000;
     bool fullTruncated_ = false;
     double sumFtAll_ = 0; uint64_t nFtAll_ = 0;   // Mittelwert ueber alle Bilder
+    // Weggelegte Serien der uebrigen Ziele; allFt_/sumFtAll_ gehoeren immer zu seriePid_
+    struct Serie { std::vector<double> t; std::vector<float> ft; double sum = 0; uint64_t n = 0; };
+    std::map<uint32_t, Serie> serien_;
+    uint32_t seriePid_ = 0;
+    size_t bilderGesamt_ = 0;   // Deckel gilt ueber alle Serien zusammen
     // v2-Session-Spuren (je genau EIN Schreiber-Thread, Leser erst nach stop())
     SessionTrack<CpuTrackB>  trkCpu_;    // ETW-Thread (via closeBucket)
     SessionTrack<GpuTrackB>  trkGpu_;    // Sensor-Thread
@@ -625,7 +659,7 @@ private:
     uint32_t nCores_ = 1;
     // Spike-Uebergabe an den Worker
     // Erkannte, noch nicht ausgewertete Ruckler (Present-Thread schreibt, Worker liest).
-    struct PendingSpike { double t, ft, med; ULONGLONG due; };
+    struct PendingSpike { double t, ft, med; ULONGLONG due; uint32_t pid; };
     static constexpr ULONGLONG SPIKE_DELAY_MS = 1500;   // > FlushTimer (1 s) der Kernel-Session
     std::mutex pendMx_;
     std::vector<PendingSpike> pend_;
@@ -638,8 +672,8 @@ private:
 };
 
 // ---- Fensteranalyse: Verdaechtige im +-200-ms-Fenster gegen die 2-s-Baseline ------
-inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
-    Finding f; f.id = (uint32_t)findings_.size() + 1; f.t = t; f.ftMs = ftMs; f.medianMs = medMs;
+inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs, uint32_t ziel) {
+    Finding f; f.id = (uint32_t)findings_.size() + 1; f.pid = ziel; f.t = t; f.ftMs = ftMs; f.medianMs = medMs;
     // Fenster: Ursache liegt VOR/IM Spike. t ist das ENDE des langen Bildes, es begann bei t - ftMs.
     // Das Fenster reicht deshalb bis 0,1 s vor den Beginn (mindestens 0,2 s, hoechstens 2,1 s zurueck).
     // Frueher fest 0,2 s: bei Haengern ueber 200 ms lag der Beginn - und damit die Ursache (Treiber,
@@ -667,7 +701,7 @@ inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
         std::vector<std::pair<uint32_t, uint64_t>> wSum, bSum;
         sumBy(wb, wSum); sumBy(bb, bSum);
         for (auto& [pid, us] : wSum) {
-            if (pid == cfg_.targetPid || pid == 4 || pid == 0) continue;   // Spiel/System-Idle nicht verdaechtigen
+            if (pid == ziel || pid == 4 || pid == 0) continue;   // Spiel/System-Idle nicht verdaechtigen
             uint64_t bUs = 0; for (auto& e : bSum) if (e.first == pid) { bUs = e.second; break; }
             double wCore = us / (wDur * 1e6), bCore = bUs / (bDur * 1e6);  // Anteil eines Kerns
             // Schwelle wahrnehmungs-orientiert (Nutzer-Befund: 15% verdaechtigte staendig
@@ -747,7 +781,7 @@ inline void StutterAnalyzer::analyzeSpike(double t, double ftMs, double medMs) {
     {
         std::vector<ProcSample> wp;
         procs_.range(t - 1.0, w1, wp);   // grosszuegiger: Start kurz vorher zaehlt
-        for (auto& p : wp) if (p.start && p.pid != cfg_.targetPid) {   // das Spiel selbst ist nie "Stoerer durch Start"
+        for (auto& p : wp) if (p.start && p.pid != ziel) {   // das Spiel selbst ist nie "Stoerer durch Start"
             std::string nm = cfg_.pidName ? cfg_.pidName(p.pid) : "";
             if (nm.empty()) nm = "pid " + std::to_string(p.pid);
             sprintf_s(ev, "Prozess startete %.1f s vor dem Ruckler", t - p.t);
@@ -851,6 +885,29 @@ inline bool StutterAnalyzer::selfCheck(std::string& msg) {
         for (int i = 0; i < 60 && !c2; ++i) Sleep(50);
         b.stop();
         if (c2) for (auto& s2 : g2.suspects) { if (s2.kind == "process" && s2.name == "stoerer.exe") spaetProc = true; if (s2.kind == "driver") spaetDrv = true; }
+    }
+    // Zielwechsel: Spiel (60 fps) -> kurz ein anderes Fenster (10 fps) -> Spiel. Der Bericht muss das
+    // Spiel nennen und nur dessen Bilder zaehlen, die Zeitachse die Luecke kennen.
+    {
+        auto wp = std::make_unique<StutterAnalyzer>();
+        StutterAnalyzer& w = *wp;
+        Config cw = c; cw.onFinding = nullptr;
+        w.start(cw);
+        double tw = 0;
+        for (int i = 0; i < 300; ++i) w.pushFrame(100, tw = 1.0 + i / 60.0);
+        w.setTargetPid(500);
+        for (int i = 0; i < 40; ++i) w.pushFrame(500, tw = 6.0 + i * 0.1);
+        w.setTargetPid(100);
+        for (int i = 0; i < 100; ++i) w.pushFrame(100, tw = 10.0 + i / 60.0);
+        w.setTargetPid(500);
+        for (int i = 0; i < 5; ++i) w.pushFrame(500, 12.0 + i * 0.1);
+        w.stop(); w.berichtszielWaehlen();
+        auto sw = w.stats();
+        const bool luecke = w.v2Json().find("[299,10.0") != std::string::npos;   // erstes Bild nach der Rueckkehr
+        if (w.targetPid() != 100 || sw.frames != 299 + 99 || sw.avgFps < 59.0 || sw.avgFps > 61.0 || !luecke) {
+            msg = "Selbstcheck Zielwechsel: pid " + std::to_string(w.targetPid()) + " Bilder " + std::to_string(sw.frames) + " fps " + std::to_string(sw.avgFps) + (luecke ? "" : " Luecke fehlt");
+            return false;
+        }
     }
     // Messqualitaet (Pruefbericht Schritt 6). Je ein frischer Analyzer, Ruckler bei t=3,09 s.
     auto lauf = [&](uint32_t ziel, const std::function<void(StutterAnalyzer&)>& vorher, bool& befund) {

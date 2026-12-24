@@ -212,7 +212,7 @@
   })()
   function viewerName() { try { return (localStorage.getItem('ktoolz_name') || localStorage.getItem('lumora_name') || '').trim() } catch (e) { return '' } }
   function whepAuthQs() { return '&vid=' + encodeURIComponent(VID) + '&name=' + encodeURIComponent(viewerName()) }
-  function hideGate() { document.getElementById('gate').style.display = 'none' }
+  function hideGate() { _unauth = 0; document.getElementById('gate').style.display = 'none' }
   function showGate(mode) {
     document.getElementById('gate').style.display = 'flex'
     var form = document.getElementById('gateForm'), wait = document.getElementById('gateWait'), retry = document.getElementById('gateRetry')
@@ -297,6 +297,7 @@
   // Spiel, ohne dass der Zuschauer etwas getan hat. Nur "Erneut anfragen" bzw. das
   // Absenden des Namens hebt den Halt auf.
   var _halt = ''
+  var _unauth = 0   // Antworten "kein Zugriff" in Folge: erst nach mehreren anhalten
   // Zeitpunkt, vor dem kein Neuaufbau starten soll (geplanter Retry bzw. IPv6-Pause) -
   // der Watchdog respektiert ihn, statt die Pause mit einem Sofort-Retry zu umgehen.
   var _retryAt = 0
@@ -855,6 +856,7 @@
           if (rj && rj.error === 'pending') { closePc(); showGate('pending'); if (viewerName()) schedRetry(2500, gen); else _halt = 'name'; return }   // ohne Namen NICHT pollen -> erst Namensabfrage
           if (rj && rj.error === 'denied') { _halt = 'denied'; closePc(); showGate('denied'); return }
           if (rj && rj.error === 'banned') { _halt = 'banned'; closePc(); showGate('banned'); return }
+          if (rj && rj.error === 'unauthorized' && ++_unauth <= 3) { closePc(); status(T('Verbinde …', 'Connecting …'), ''); schedRetry(5000, gen); return }   // Stream gerade neu gestartet: der Raum kennt den neuen Schluessel erst gleich
           if (rj && rj.error === 'unauthorized') { _halt = 'unauthorized'; closePc(); status(T('🔒 Kein Zugriff – nicht freigegeben', '🔒 No access – not approved'), 'err'); showGate('unauthorized'); return }
           status(T('Kein Stream (noch nicht gestartet?)', 'No stream (not started yet?)'), 'err'); schedRetry(3000, gen); return
         }
@@ -870,12 +872,14 @@
           try { pc.close() } catch (e) {}
           return
         }
+        if (resp.status === 401 && ++_unauth <= 3) { closePc(); status(T('Verbinde …', 'Connecting …'), ''); schedRetry(5000, gen); return }
         if (resp.status === 401) { _halt = 'unauthorized'; closePc(); status(T('🔒 Kein Zugriff – nicht freigegeben', '🔒 No access – not approved'), 'err'); showGate('unauthorized'); return }   // Tuersteher: kein gueltiger Nachweis – NICHT weiter pollen
         if (resp.status === 403) {   // individuelle Freigabe: banned (Stopp) / denied (Cooldown) / pending
           var reason403 = ''; try { reason403 = (await resp.text()).trim() } catch (e) {}
           if (gen !== _gen) { try { pc.close() } catch (e) {}; return }
           if (reason403 === 'banned') { _halt = 'banned'; closePc(); showGate('banned'); return }
           if (reason403 === 'denied') { _halt = 'denied'; closePc(); showGate('denied'); return }
+          if (reason403 === 'forbidden') { closePc(); status(T('Der Stream hat die Anfrage abgelehnt', 'The stream refused the request'), 'err'); schedRetry(10000, gen); return }   // keine Freigabe-Frage, sonst wartet man endlos
           closePc(); showGate('pending'); if (viewerName()) schedRetry(2500, gen); else _halt = 'name'; return   // ohne Namen NICHT pollen
         }
         if (resp.status !== 201 && !resp.ok) { status(T('Kein Stream (noch nicht gestartet?)', 'No stream (not started yet?)'), 'err'); schedRetry(3000, gen); return }

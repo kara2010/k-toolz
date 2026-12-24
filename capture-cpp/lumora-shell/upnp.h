@@ -282,11 +282,11 @@ inline std::vector<std::string> globalIPv6All() {
     return out;
 }
 inline thread_local std::string lastPinholeError;   // letzter Fehlergrund von addPinhole je Thread (fuer das Stream-Log)
-inline std::string addPinhole(const std::string& v6, int port, const char* proto) {
+inline std::string addPinhole(const std::string& v6, int port, const char* proto, int leaseSec = 86400) {
     Ctrl cc; if (v6.empty() || !resolveV6Firewall(cc)) return ""; const Ctrl* c = &cc;
     int pr = strcmp(proto, "TCP") == 0 ? 6 : 17;
     std::string inner = "<RemoteHost></RemoteHost><RemotePort>0</RemotePort><InternalClient>" + v6 +
-        "</InternalClient><InternalPort>" + std::to_string(port) + "</InternalPort><Protocol>" + std::to_string(pr) + "</Protocol><LeaseTime>86400</LeaseTime>";
+        "</InternalClient><InternalPort>" + std::to_string(port) + "</InternalPort><Protocol>" + std::to_string(pr) + "</Protocol><LeaseTime>" + std::to_string(leaseSec) + "</LeaseTime>";
     auto r = soap(c->controlURL, c->serviceType, "AddPinhole", inner);
     if (ctrlVeraltet(r.status)) {   // gemerkte Adresse tot: verwerfen, neu suchen, einmal wiederholen
         forgetV6Firewall();

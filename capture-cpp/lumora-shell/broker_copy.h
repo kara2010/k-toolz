@@ -20,7 +20,9 @@
 #include <softpub.h>
 #include <sddl.h>
 #include <string>
+#include <vector>
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "version.lib")
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
 
@@ -102,14 +104,28 @@ inline std::string signerThumbprint(const std::wstring& path) {
     return out;
 }
 
+// Dateiversion (Ressource) als Zahl, 0 = keine
+inline uint64_t fileVersion(const std::wstring& p) {
+    DWORD h = 0, n = GetFileVersionInfoSizeW(p.c_str(), &h);
+    if (!n) return 0;
+    std::vector<BYTE> b(n);
+    VS_FIXEDFILEINFO* fi = nullptr; UINT l = 0;
+    if (!GetFileVersionInfoW(p.c_str(), 0, n, b.data()) || !VerQueryValueW(b.data(), L"\\", (void**)&fi, &l) || !fi || l < sizeof(*fi)) return 0;
+    return ((uint64_t)fi->dwFileVersionMS << 32) | fi->dwFileVersionLS;
+}
+
 // Darf die Kopie 'kopie' durch 'neu' ersetzt werden? Nur wenn beide gueltig und mit
-// demselben Zertifikat signiert sind. 'grund' fuer das Protokoll.
+// demselben Zertifikat signiert sind und 'neu' nicht AELTER ist - sonst liesse sich die
+// erhoeht laufende Kopie ohne Rueckfrage auf einen alten Stand mit behobenen Fehlern
+// zuruecksetzen. Wer bewusst zurueckgeht, richtet mit einer Windows-Abfrage neu ein.
+// 'grund' fuer das Protokoll.
 inline bool updateAllowed(const std::wstring& kopie, const std::wstring& neu, std::string& grund) {
     std::string a = signerThumbprint(kopie);
     if (a.empty()) { grund = "laufende Kopie nicht gueltig signiert (Testbuild) - nur per Neueinrichtung"; return false; }
     std::string b = signerThumbprint(neu);
     if (b.empty()) { grund = "neue exe nicht gueltig signiert"; return false; }
     if (a != b) { grund = "anderes Signaturzertifikat (" + b + " statt " + a + ")"; return false; }
+    if (fileVersion(neu) < fileVersion(kopie)) { grund = "aeltere Version als die laufende Kopie"; return false; }
     grund = "gleiche Signatur";
     return true;
 }

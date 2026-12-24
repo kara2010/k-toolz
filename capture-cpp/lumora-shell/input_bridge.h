@@ -204,6 +204,10 @@ inline Profile parseProfile(const json& p) {
         if (!b.is_object()) continue;
         BtnAxis m; m.usage = jUsage(b, "usage", 0); m.target = tgtFromStr(jStr(b, "target"));
         m.value = jNum(b, "value", 1.0);
+        // Bis 4.1.0 hiess value=1 auf Stick Y "unten" (die Drehung in setAxisTarget wirkte mit). Seit
+        // 4.1.1 gespeicherte Eintraege tragen yOben=true (+1 = oben); alte hier umrechnen, sonst kehrte
+        // das Update die Richtung bestehender Profile um. Gegenstueck in index.html: ibNormalize.
+        if ((m.target == Tgt::LY || m.target == Tgt::RY) && !jBool(b, "yOben", false)) m.value = -m.value;
         readDevTag(b, m.vid, m.pid);
         if (m.target != Tgt::NONE && m.usage) { r.buttonToAxis.push_back(m); tag(m.vid, m.pid); }
     }
@@ -280,6 +284,9 @@ inline const double* findHatVal(USHORT usagePage, USHORT usage) {
     const double* erster = nullptr;
     for (auto& [k, v] : g_vals) {
         if (k.pu != pu) continue;
+        // Das eigene virtuelle Xbox-360-Pad meldet seinen Hat ebenfalls per RawInput. Ohne diese Ausnahme
+        // hielt sich eine einmal gedrueckte Richtung selbst: Rad neutral, Pad noch "oben" -> Pad bleibt "oben".
+        if (g_feeding.load() && k.vid == "045E" && k.pid == "028E") continue;
         if (v >= 0) return &v;
         if (!erster) erster = &v;
     }

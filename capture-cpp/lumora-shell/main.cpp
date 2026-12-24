@@ -197,7 +197,14 @@ static bool writeFile(const std::wstring& p, const std::string& data) {
         f.flush();
         if (!f) { bcLogStream("writeFile FEHLGESCHLAGEN (write) err=" + std::to_string(GetLastError()) + " pfad=" + narrow(p)); f.close(); DeleteFileW(tmp.c_str()); return false; }
     }
-    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    // Ziel gerade von einem Leser oder Virenscanner gehalten: kurz warten und wiederholen
+    bool da = false;
+    for (int v = 0; v < 6 && !da; ++v) {
+        if (v) Sleep(25);
+        da = MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+        if (!da && GetLastError() != ERROR_ACCESS_DENIED && GetLastError() != ERROR_SHARING_VIOLATION) break;
+    }
+    if (!da) {
         bcLogStream("writeFile FEHLGESCHLAGEN (move) err=" + std::to_string(GetLastError()) + " pfad=" + narrow(p));
         DeleteFileW(tmp.c_str());
         return false;
@@ -905,6 +912,7 @@ static void persistRunningSessions(bool force) {
 // Beim Start: Reste der letzten Sitzung uebernehmen (einmal), Datei loeschen. HDR zuruecksetzen,
 // wenn K-Toolz es fuer ein Spiel eingeschaltet hatte und das Spiel nicht mehr laeuft (laeuft es
 // noch, uebernimmt der Fremdstart-Watcher es wie gewohnt).
+static std::set<std::string> g_hdrUebernehmen;   // exe (klein): HDR hatte K-Toolz eingeschaltet, Spiel laeuft noch (nur UI-Thread)
 static void loadPendingSessions() {
     std::string roh = readFile(runningSessionsPath());
     if (roh.empty()) return;
@@ -919,7 +927,10 @@ static void loadPendingSessions() {
         if (ms <= 0 || ms > 48LL * 3600 * 1000) continue;
         g_pendingCredit.push_back({ {"gamePath", e["gamePath"]}, {"durationMs", ms} });
         std::string exe = e.contains("exe") && e["exe"].is_string() ? e["exe"].get<std::string>() : "";
-        if (e.contains("hdr") && e["hdr"].is_boolean() && e["hdr"].get<bool>() && !exe.empty() && !lulaunch::processByName(widen(exe))) hdrAus = true;
+        if (e.contains("hdr") && e["hdr"].is_boolean() && e["hdr"].get<bool>() && !exe.empty()) {
+            if (!lulaunch::processByName(widen(exe))) hdrAus = true;
+            else { for (auto& c : exe) c = (char)tolower((unsigned char)c); g_hdrUebernehmen.insert(exe); }   // Waechter schaltet es am Spielende aus
+        }
         lulaunch::playLog(dataDir(), "NACHGEBUCHT (letzte Sitzung endete ohne Abschluss): " + e["gamePath"].get<std::string>() + " " + std::to_string(ms / 1000) + "s");
     }
     if (hdrAus) { lulaunch::setHDR(false); lulaunch::playLog(dataDir(), "HDR aus (vom Spiel der letzten Sitzung eingeschaltet, Spiel laeuft nicht mehr)"); }
@@ -972,7 +983,11 @@ static void extWatchTick() {
         ExtSession s{ p, jv(g, "name", ""), GetTickCount64(), 0, false };
         lulaunch::playLog(dataDir(), "EXTERN erkannt: " + exe + " (" + s.name + ") hdr=" + (jv(g, "hdr", false) ? "true" : "false"));
         // HDR wie beim Eigenstart - nur wenn nicht schon eine andere Session HDR verwaltet
-        if (jv(g, "hdr", false) && !g_hdrByLauncher && !lulaunch::hdrState().enabled) {   // schon an -> Nutzer-Zustand, nicht verwalten
+        const bool hdrVonUns = g_hdrUebernehmen.erase(exe) > 0;
+        if (hdrVonUns && !g_hdrByLauncher && lulaunch::hdrState().enabled) {   // vor dem Neustart von K-Toolz eingeschaltet
+            g_hdrByLauncher = true; s.hdrOn = true;
+            sendToUi("hdr-status", true);
+        } else if (jv(g, "hdr", false) && !g_hdrByLauncher && !lulaunch::hdrState().enabled) {   // schon an -> Nutzer-Zustand, nicht verwalten
             lulaunch::setHDR(true); g_hdrByLauncher = true; s.hdrOn = true;
             sendToUi("hdr-status", true);
         }
@@ -1845,7 +1860,8 @@ static bool ipAusEigenemNetz(const std::string& ip) {
 // Herkunftspruefung (Pruefbericht 05.12.2026, "hoch": jede Webseite im Browser des Streamers konnte
 // per fetch('http://127.0.0.1:8787/whep') den Stream abgreifen - Loopback umging Tuersteher und
 // Sperre, CORS '*' gab die Antwort frei).
-//  - Origin-Header vorhanden (Browser-Anfrage): muss exakt der eigene Ursprung http://<Host> sein -
+//  - Origin-Header vorhanden (Browser-Anfrage): muss exakt der eigene Ursprung http(s)://<Host> sein -
+//    https genau dann, wenn die Anfrage verschluesselt ankam;
 //    der Player wird same-origin von hier ausgeliefert (LAN-IP, oeffentliche IPv4/IPv6, Hairpin);
 //    Vermittlung und App senden Server-zu-Server bzw. per WinHTTP und haben keinen Origin.
 //  - Quelle Loopback: zusaetzlich Host-Header nur 127.0.0.1/localhost/[::1] (DNS-Rebinding: eine
@@ -1862,7 +1878,7 @@ static bool bcHerkunftOk(const lusrv::Request& rq, bool loopSrc) {
     auto it = rq.headers.find("origin");
     if (it == rq.headers.end()) return true;
     std::string origin = it->second; for (auto& c : origin) c = (char)tolower((unsigned char)c);
-    return !host.empty() && origin == "http://" + host;
+    return !host.empty() && origin == (rq.tls ? "https://" : "http://") + host;
 }
 // Kleine Ratenbegrenzung je Quelladresse (fuer Diagnose-Routen ohne Nachweis).
 static bool bcRateOk(std::map<std::string, ULONGLONG>& m, std::mutex& mx, const std::string& key, ULONGLONG minGapMs) {
@@ -2840,9 +2856,11 @@ static std::recursive_mutex g_bcLifeRMx;
 static std::string g_bcLastRawV4, g_bcLastRawV6;   // zuletzt GESEHENE oeffentliche Adressen (IP-Waechter), unter g_bcMx
 static json bcStopCore(bool appEnde);
 static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen);
+static void bcTlsAus();
 static json startBroadcast() {
     std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);   // doppelter Start: der zweite wartet und kehrt dann mit dem laufenden Zustand zurueck
     if (bcActive()) return bcSnapshot();
+    bcTlsAus();   // jeder Stream beginnt ohne Zertifikat der vorigen Sitzung
     g_bcStopping = false; g_adaptLevel = 0; g_adaptLastChange = 0; g_adaptBadSince = 0; g_adaptGoodSince = 0; g_adaptUpAt = 0; g_adaptUpHold = 0;
     g_capFastFails = 0; g_mtxFastFails = 0;
     { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); }
@@ -2916,33 +2934,57 @@ static std::mutex g_tlsMx;
 static TlsSlot g_tls4, g_tls6;
 static std::vector<lucert::Info> g_tlsAlt;
 static std::mutex g_acmeMx;   // ein Let's-Encrypt-Lauf zur Zeit (Port 80 gibt es nur einmal)
+// Freigaben fuer Port 80 waehrend der Pruefung: gemerkt, damit das App-Ende sie abbauen kann
+static std::mutex g_p80Mx; static std::string g_p80Pin; static bool g_p80V4 = false;
+static void bcP80Abholen(std::string& pin, bool& v4) {
+    std::lock_guard<std::mutex> lk(g_p80Mx);
+    pin.swap(g_p80Pin); v4 = g_p80V4; g_p80V4 = false;
+}
+// Mehrere Laeufe (Start, Adresswechsel, Schalter) koennen sich ueberholen: nur der juengste wendet an.
+static std::atomic<unsigned> g_tlsLauf{ 0 };
+static std::mutex g_tlsAnwMx;   // Umstellen + Anzeige eines Laufs am Stueck (aussen; innen g_tlsMx bzw. g_bcMx)
+static std::atomic<ULONGLONG> g_tlsErneuertAt{ 0 };
 
 // code: "sperre" (60-Min.-Pause nach Fehlschlag, grund = Restminuten) | "le" (Let's Encrypt gescheitert, grund = Detail)
 static lucert::Info bcTlsZertifikat(const std::string& ip, bool v6, std::string& code, std::string& grund) {
     const int64_t minRest = 24 * 3600;
     lucert::Info ci;
+    // Cache und Sperre; true = Ergebnis steht fest (Zertifikat oder Pause)
+    auto fertig = [&]() -> bool {
     try { ci = lucert::findCached(ip, "letsencrypt", minRest); } catch (...) { ci = lucert::Info(); }
-    if (ci.ctx) { bcLogStream(std::string("tls: Zertifikat ") + (v6 ? "IPv6" : "IPv4") + " wiederverwendet (noch " + std::to_string((ci.notAfter - lucert::unixNow()) / 3600) + " Std. gueltig)"); return ci; }
+    if (ci.ctx) { bcLogStream(std::string("tls: Zertifikat ") + (v6 ? "IPv6" : "IPv4") + " wiederverwendet (noch " + std::to_string((ci.notAfter - lucert::unixNow()) / 3600) + " Std. gueltig)"); return true; }
     int64_t lastFail = 0;
     { json st = loadSettings(); auto it = st.find("streamLeFail"); if (it != st.end() && it->is_object()) lastFail = jv(*it, ip, (int64_t)0); }
     if (lastFail && lucert::unixNow() - lastFail < 3600) {
         code = "sperre"; grund = std::to_string(60 - (lucert::unixNow() - lastFail) / 60);
-        return ci;
+        return true;
     }
+    return false;
+    };
+    if (fertig()) return ci;
     std::lock_guard<std::mutex> lk(g_acmeMx);
-    lucert::ChallengeServer chs; std::string pin; bool v4Map = false;
+    if (fertig()) return ci;   // ein paralleler Lauf hat das Zertifikat inzwischen geholt (oder ist gescheitert)
+    lucert::ChallengeServer chs;
     lucert::Acme acme;
     acme.progress = [](const std::string& m) { bcLogStream("tls: " + m); };
     acme.prepareHttp01 = [&](const std::string& tok, const std::string& ka, std::string* err) {
         if (!chs.start(tok, ka, err)) return false;
-        if (v6) { pin = luupnp::addPinhole(ip, 80, "TCP"); if (pin.empty()) bcLogStream("tls: Port 80 (IPv6) per UPnP nicht freigegeben"); }
-        else { v4Map = luupnp::mapPort(80, "TCP", "K-Toolz Zertifikatspruefung", 600); if (!v4Map) bcLogStream("tls: Port 80 (IPv4) per UPnP nicht freigegeben"); }
+        if (v6) {
+            std::string pin = luupnp::addPinhole(ip, 80, "TCP", 3600);
+            if (pin.empty()) bcLogStream("tls: Port 80 (IPv6) per UPnP nicht freigegeben");
+            std::lock_guard<std::mutex> pl(g_p80Mx); g_p80Pin = pin;
+        } else {
+            bool ok = luupnp::mapPort(80, "TCP", "K-Toolz Zertifikatspruefung", 600);
+            if (!ok) bcLogStream("tls: Port 80 (IPv4) per UPnP nicht freigegeben");
+            std::lock_guard<std::mutex> pl(g_p80Mx); g_p80V4 = ok;
+        }
         return true;
     };
     acme.cleanupHttp01 = [&]() {
         chs.stop();
-        if (!pin.empty()) { luupnp::deletePinhole(pin); pin.clear(); }
-        if (v4Map) { luupnp::unmapPort(80, "TCP"); v4Map = false; }
+        std::string pin; bool v4Map; bcP80Abholen(pin, v4Map);
+        if (!pin.empty()) luupnp::deletePinhole(pin);
+        if (v4Map) luupnp::unmapPort(80, "TCP");
     };
     std::string e;
     try { ci = acme.issue(ip, &e); }
@@ -2962,10 +3004,10 @@ static lucert::Info bcTlsZertifikat(const std::string& ip, bool v6, std::string&
 }
 // Alle Zertifikate freigeben (Stopp): Server zuerst auf Klartext, dann Schluessel aus dem Windows-Speicher.
 static void bcTlsAus() {
-    g_streamSrv.setTls(nullptr, nullptr);
     std::vector<lucert::Info> weg;
     {
         std::lock_guard<std::mutex> lk(g_tlsMx);
+        g_streamSrv.setTls(nullptr, nullptr);
         if (g_tls4.info.ctx) weg.push_back(g_tls4.info);
         if (g_tls6.info.ctx) weg.push_back(g_tls6.info);
         for (auto& i : g_tlsAlt) weg.push_back(i);
@@ -2983,7 +3025,8 @@ static std::string bcLinkSchema(const std::string& link, const std::string& host
 // Nach Router-Phase, IP-Wechsel oder Umschalten: je erreichbarer Familie Zertifikat besorgen, Server
 // umstellen, Links umschreiben, Raum aktualisieren. Laeuft im Hintergrund (Let's Encrypt braucht Sekunden).
 static void bcTlsAnwenden(unsigned gen, const std::string& ip4, bool r4, const std::string& ip6, bool r6) {
-    auto lebt = [&]() { return g_bcGen.load() == gen && bcActive(); };
+    const unsigned lauf = ++g_tlsLauf;
+    auto lebt = [&]() { return g_bcGen.load() == gen && bcActive() && g_tlsLauf.load() == lauf; };
     const bool an = jv(loadSettings(), "streamHttps", false);
     lucert::Info i4, i6; std::string g4, g6, k4, k6;
     if (an) {
@@ -2999,13 +3042,23 @@ static void bcTlsAnwenden(unsigned gen, const std::string& ip4, bool r4, const s
         return c;
     };
     auto c4 = mk(i4, k4, g4), c6 = mk(i6, k6, g6);
+    std::lock_guard<std::mutex> anw(g_tlsAnwMx);
     {
         std::lock_guard<std::mutex> lk(g_tlsMx);
-        if (g_tls4.info.ctx) g_tlsAlt.push_back(g_tls4.info);
-        if (g_tls6.info.ctx) g_tlsAlt.push_back(g_tls6.info);
-        g_tls4 = { c4 ? i4 : lucert::Info(), c4 }; g_tls6 = { c6 ? i6 : lucert::Info(), c6 };
+        if (!lebt()) {   // inzwischen gestoppt oder ueberholt (bcTlsAus erhoeht vorher die Sitzungsnummer)
+            c4.reset(); c6.reset();
+            if (i4.ctx) lucert::release(i4); if (i6.ctx) lucert::release(i6);
+            return;
+        }
+        auto setze = [&](TlsSlot& slot, lucert::Info& i, std::shared_ptr<lutls::TlsCred>& c, const std::string& ip, bool r) {
+            // Erneuerung gescheitert, das bisherige Zertifikat dieser Adresse gilt aber noch -> behalten
+            if (an && r && !c && slot.cred && slot.info.ip == ip && slot.info.notAfter > lucert::unixNow() + 600) { c = slot.cred; i = slot.info; return; }
+            if (slot.info.ctx) g_tlsAlt.push_back(slot.info);
+            slot = { c ? i : lucert::Info(), c };
+        };
+        setze(g_tls4, i4, c4, ip4, r4); setze(g_tls6, i6, c6, ip6, r6);
+        g_streamSrv.setTls(c4, c6);
     }
-    g_streamSrv.setTls(c4, c6);
     json st = bcSnapshot(), patch = json::object();
     for (const char* k : { "link", "linkV4", "linkV6" }) {
         std::string v = jv(st, k, std::string());
@@ -3154,10 +3207,11 @@ static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
 // Router-Abbau: IPv4-Freigaben + Pinholes der Sitzung. Beim App-Ende SYNCHRON mit kurzem Zeitlimit
 // (vorher abgekoppelter Thread, den das Prozessende abschnitt -> Freigaben blieben stehen), sonst
 // im Hintergrund (SOAP darf den Stopp nicht verzoegern).
-static void bcRouterTeardown(const std::vector<std::string>& pins, bool unmap, bool synchron, DWORD limitMs) {
-    if (!unmap && pins.empty()) return;
+static void bcRouterTeardown(const std::vector<std::string>& pins, bool unmap, bool synchron, DWORD limitMs, bool unmap80 = false) {
+    if (!unmap && !unmap80 && pins.empty()) return;
     auto fertig = std::make_shared<std::atomic<bool>>(false);
-    fadenStart([pins, unmap, fertig]() {
+    fadenStart([pins, unmap, unmap80, fertig]() {
+        if (unmap80) luupnp::unmapPort(80, "TCP");
         if (unmap) { luupnp::unmapPort(BROADCAST_PORT, "TCP"); luupnp::unmapPort(MTX_ICE_UDP, "UDP"); }
         for (auto& id : pins) luupnp::deletePinhole(id);
         *fertig = true;
@@ -3201,7 +3255,12 @@ static json bcStopCore(bool appEnde) {
     { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); killChild(g_mtx); }
     std::vector<std::string> pins; bool unmap;
     { BC_LOCK; pins.swap(g_bcPinholeIds); unmap = g_bcV4Mapped; g_bcV4Mapped = false; g_bcV4MappedAt = 0; g_bcPinholeSetAt = 0; }
-    bcRouterTeardown(pins, unmap, appEnde, 2500);
+    bool unmap80 = false;
+    if (appEnde) {   // laufende Zertifikatspruefung wird abgeschnitten -> ihre Port-80-Freigabe gleich mit abbauen
+        std::string p80; bcP80Abholen(p80, unmap80);
+        if (!p80.empty()) pins.insert(pins.begin(), p80);
+    }
+    bcRouterTeardown(pins, unmap, appEnde, 2500, unmap80);
     if (g_streamSrvUp) { g_streamSrv.stop(); g_streamSrvUp = false; }
     bcTlsAus();   // Schluessel aus dem Windows-Speicher (die .ktcert-Datei bleibt als Cache)
     {
@@ -4078,6 +4137,20 @@ static void bcIpWatchWork(unsigned gen) {
     bool changed = (!ip.empty() && ip != lastV4) || (!ip6.empty() && ip6 != lastV6);
     bool renewPinholes = !ip6.empty() && pinAt > 0 && now - pinAt > 12ull * 3600 * 1000;
     bool renewV4 = v4Mapped && v4At > 0 && now - v4At > 1800ull * 1000;
+    // Zertifikat laeuft waehrend eines langen Streams ab: rechtzeitig erneuern (hoechstens stuendlich versuchen)
+    if (!changed && jv(s, "streamHttps", false) && now - g_tlsErneuertAt.load() > 3600ull * 1000) {
+        bool faellig = false;
+        {
+            std::lock_guard<std::mutex> lk(g_tlsMx);
+            for (TlsSlot* t : { &g_tls4, &g_tls6 }) if (t->info.ctx && t->info.notAfter - lucert::unixNow() < 12 * 3600) faellig = true;
+        }
+        if (faellig && lebt()) {
+            g_tlsErneuertAt = now;
+            bcLogStream("tls: Zertifikat laeuft bald ab - wird erneuert");
+            json st = bcSnapshot();
+            bcTlsAnwenden(gen, forceV6 ? std::string() : lastV4, jv(st, "reachV4", false), lastV6, jv(st, "reachV6", false));
+        }
+    }
     if (!changed && !renewPinholes && !renewV4) return;
     if (!lebt()) return;
     bool cgn = !ip.empty() && (bcIsCgnRange(routerIp) || (!routerIp.empty() && routerIp != ip));
@@ -4869,10 +4942,13 @@ static bool pawnioInstalled() { return GetFileAttributesW((pawnioDirW() + L"\\Pa
 // (unten) fuellen den Cache; der UI-Thread liest ihn NUR (schtaskPresentUi).
 static std::mutex g_schtaskMx;
 static std::map<std::wstring, bool> g_schtaskCache;
+static std::atomic<bool> g_schtaskAlt{ false };   // eine Aufgabe von vor dem Umzug in den geschuetzten Ordner gefunden
 static bool schtaskPresent(const wchar_t* task) {
     ULONGLONG t0 = GetTickCount64();
     std::string out = runCaptureOutput(
-        std::wstring(L"powershell -NoProfile -Command \"$x=(Get-ScheduledTask -TaskName '") + task +
+        // Ausgabe ausdruecklich UTF-8: sonst kommt ein Umlaut im Benutzernamen in der Konsolen-Codepage an,
+        // der Pfadvergleich unten scheitert und die Aufgabe gilt nie als eingerichtet (gemessen 24.12.).
+        std::wstring(L"powershell -NoProfile -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8; $x=(Get-ScheduledTask -TaskName '") + task +
         L"' -ErrorAction SilentlyContinue).Actions; if ($x) { $x.Execute + '|' + $x.Arguments }\"", 8000);
     // Dauer festhalten: auf schwacher Hardware brauchte allein der PowerShell-Start ~8s,
     // bei einem Anwender kam offenbar nie etwas zurueck - genau das soll im Log sichtbar sein.
@@ -4894,6 +4970,7 @@ static bool schtaskPresent(const wchar_t* task) {
         da = !kopie.empty() && _wcsicmp(ex.c_str(), kopie.c_str()) == 0
              && lower(ar).find(lower(soll)) != std::wstring::npos
              && lucopy::copyServes(kopie, exeW);
+        if (!da && _wcsicmp(ex.c_str(), exeW) == 0) g_schtaskAlt = true;
         if (!da && _wcsicmp(ex.c_str(), exeW) == 0) bcLogStream("schtaskPresent(" + narrow(task) + "): alte Aufgabe startet die exe im Benutzerprofil - wird neu eingerichtet (geschuetzte Kopie)");
         else if (!da && !kopie.empty() && _wcsicmp(ex.c_str(), kopie.c_str()) == 0) bcLogStream("schtaskPresent(" + narrow(task) + "): geschuetzte Kopie kann diese exe nicht bedienen (anderer Stand, nicht gleich signiert) - wird neu eingerichtet");
     }
@@ -4946,14 +5023,39 @@ static std::wstring psBrokerCopy() {
         + sigCheck(L"($kx+'.neu')", L"Remove-Item -LiteralPath ($kx+'.neu') -Force; ")
         + L"if (Test-Path -LiteralPath $kx) { Move-Item -LiteralPath $kx -Destination (Join-Path $kd ('k-toolz.alt-' + [guid]::NewGuid().ToString('N') + '.exe')) -Force }; "
           L"Move-Item -LiteralPath ($kx+'.neu') -Destination $kx -Force; "
-          L"foreach ($m in 'AMDFamily17.bin','IntelMSR.bin') { $mq=Join-Path '" + q(srcDir) + L"' $m; if (Test-Path -LiteralPath $mq) { Copy-Item -LiteralPath $mq -Destination (Join-Path $kd $m) -Force } }; ";
+          L"foreach ($m in 'AMDFamily17.bin','IntelMSR.bin') { $mq=Join-Path '" + q(srcDir) + L"' $m; if (Test-Path -LiteralPath $mq) { Copy-Item -LiteralPath $mq -Destination (Join-Path $kd $m) -Force } }; "
+          // Alle schon vorhandenen Aufgaben, die noch die exe im Benutzerprofil mit Adminrechten starten,
+          // gleich mit umstellen - eine Bestaetigung genuegt fuer FPS, Sensoren und Analyse.
+          L"foreach ($kt in @(@('K-Toolz-FPS','--fps-broker'),@('K-Toolz-Sensors','--sensor-broker'),@('K-Toolz-Analyze','--analyze-broker'))) { "
+          L"$kv=Get-ScheduledTask -TaskName $kt[0] -ErrorAction SilentlyContinue; "
+          L"if ($kv -and (([string]@($kv.Actions)[0].Execute).Trim([char]34) -ieq $kq)) { "
+          L"Set-ScheduledTask -TaskName $kt[0] -Action (New-ScheduledTaskAction -Execute $kx -Argument ($kt[1] + ' --quelle \"' + $kq + '\"')) -ErrorAction SilentlyContinue | Out-Null } }; ";
+}
+// Begruendung in den Einrichtungsfenstern: wer schon eingerichtet hatte, soll verstehen, warum noch einmal.
+static std::wstring einrichtungWarum(bool en) {
+    if (!g_schtaskAlt.load()) return L"";
+    return en ? L"\n\nWhy again? The background service now runs from a protected Windows folder that other programs cannot modify. "
+                L"This one confirmation is needed for the move; services you have already set up are moved along with it."
+              : L"\n\nWarum noch einmal? Der Hintergrunddienst läuft jetzt aus einem geschützten Windows-Ordner, den andere Programme nicht verändern können. "
+                L"Für den Umzug ist diese eine Bestätigung nötig; bereits eingerichtete Dienste ziehen dabei mit um.";
 }
 // Aktion der Aufgabe: geschuetzte Kopie mit Modus + --quelle (PowerShell-Ausdruck)
 static std::wstring psBrokerAction(const wchar_t* var, const wchar_t* mode) {
     return std::wstring(L"$") + var + L"=New-ScheduledTaskAction -Execute $kx -Argument ('" + mode + L" --quelle \"' + $kq + '\"'); ";
 }
+static bool fpsNeedsSetup();
+static bool sensorsNeedSetup();
+// "Einrichtung abgelehnt" zuruecknehmen, sobald alles eingerichtet ist (z. B. ueber StutterHunter mit
+// umgestellt oder nach einer Zeitueberschreitung doch noch fertig geworden) - sonst blieben die Werte aus.
+static void osdAblehnungPruefen() {
+    if (!jv(loadSettings(), "osdSetupDeclined", false) || fpsNeedsSetup() || sensorsNeedSetup()) return;
+    settingsAendern([](json& s) { s["osdSetupDeclined"] = false; });
+    bcLogStream("osd-setup: alles eingerichtet - fruehere Ablehnung aufgehoben");
+    sendToUi("osd-setup-ok", nullptr);
+}
 static void migrateLegacyTasks() {
     fadenStart([]() {
+        osdAblehnungPruefen();
         for (const wchar_t* alt : { L"LumoraOSD-FPS", L"LumoraOSD-Sensors", L"LumoraOSD-Analyze" })
             if (schtaskPresent(alt)) bcLogStream("aufgaben: alte Aufgabe " + narrow(alt) + " vorhanden - wird bei der naechsten Einrichtung (erhoeht) ersetzt");
     }).detach();
@@ -4978,11 +5080,18 @@ static void netEnsureTask() {
     if (laeuft.exchange(true)) return;
     fadenStart([]() {
         if (fpsTaskPresent()) { laeuft = false; return; }
-        std::wstring dlg = L"Für die Netzwerk-Statistik richtet " + appDisplayName() + L" einmalig einen Hintergrunddienst ein\n"
-            L"(Windows-Leistungsdaten lesen: Netzwerk-Bytes des Spielprozesses).\n\n"
-            L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte).\n"
-            L"Es wird KEIN Treiber installiert.";
-        if (MessageBoxW(g_hwnd, dlg.c_str(), L"Netzwerk-Statistik einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
+        const bool en = uiLang() == L"en";
+        std::wstring dlg = (en
+            ? L"For the network statistics, " + appDisplayName() + L" sets up a background service once\n"
+              L"(reads Windows performance data: network bytes of the game process).\n\n"
+              L"Windows will ask for your confirmation ONCE (administrator rights).\n"
+              L"NO driver is installed."
+            : L"Für die Netzwerk-Statistik richtet " + appDisplayName() + L" einmalig einen Hintergrunddienst ein\n"
+              L"(Windows-Leistungsdaten lesen: Netzwerk-Bytes des Spielprozesses).\n\n"
+              L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte).\n"
+              L"Es wird KEIN Treiber installiert.") + einrichtungWarum(en) +
+            (en ? L"\n\nIf you cancel, the network statistics are turned off." : L"\n\nBei „Abbrechen“ wird die Netzwerk-Statistik ausgeschaltet.");
+        if (MessageBoxW(g_hwnd, dlg.c_str(), en ? L"Set up network statistics" : L"Netzwerk-Statistik einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
             // Schalter zuruecknehmen - sonst fragt jeder Spielstart erneut
             settingsAendern([&](json& s) { s["netStats"] = false; });
             sendToUi("net-stat-off", nullptr);
@@ -5005,6 +5114,7 @@ static void netEnsureTask() {
         bool ok = false;
         for (int i = 0; i < 30 && !ok; ++i) { if (fpsTaskPresent()) ok = true; else Sleep(1000); }
         bcLogStream(std::string("netstat: Aufgaben-Einrichtung ") + (ok ? "ok" : "NICHT abgeschlossen"));
+        if (ok) osdAblehnungPruefen();
         laeuft = false;
     }).detach();
 }
@@ -5024,14 +5134,24 @@ static void ensureOsdSetup() {
         if (!needFps && !needPawnio && !needSense) { g_osdSetupChecked = true; g_osdSetupRunning = false; return; }
         auto q = [](std::wstring s) { size_t p = 0; while ((p = s.find(L'\'', p)) != std::wstring::npos) { s.insert(p, 1, L'\''); p += 2; } return s; };
         // 0) Erklaer-Dialog - listet nur, was wirklich fehlt.
+        const bool en = uiLang() == L"en";
         std::wstring parts;
-        if (needFps)        parts += L"• FPS-Messung: kleiner Hintergrunddienst von " + appDisplayName() + L" (liest Windows-Leistungsdaten, kein Treiber)\n";
-        if (needPawnio)     parts += L"• CPU-Temperatur & -Verbrauch: signierter Open-Source-Treiber PawnIO (liegt dem Paket bei, Signatur wird geprüft)\n";
-        else if (needSense) parts += L"• CPU-Temperatur & -Verbrauch: Hintergrunddienst für den PawnIO-Treiber\n";
-        std::wstring dlg = L"Damit das OSD alle Werte anzeigen kann, richtet " + appDisplayName() + L" einmalig ein:\n\n" + parts +
-            L"\nGleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte). Danach läuft alles automatisch – ohne weitere Nachfragen.";
+        if (needFps)        parts += en ? L"• FPS measurement: small background service of " + appDisplayName() + L" (reads Windows performance data, no driver)\n"
+                                        : L"• FPS-Messung: kleiner Hintergrunddienst von " + appDisplayName() + L" (liest Windows-Leistungsdaten, kein Treiber)\n";
+        if (needPawnio)     parts += en ? L"• CPU temperature & power: signed open-source driver PawnIO (included in the package, signature is checked)\n"
+                                        : L"• CPU-Temperatur & -Verbrauch: signierter Open-Source-Treiber PawnIO (liegt dem Paket bei, Signatur wird geprüft)\n";
+        else if (needSense) parts += en ? L"• CPU temperature & power: background service for the PawnIO driver\n"
+                                        : L"• CPU-Temperatur & -Verbrauch: Hintergrunddienst für den PawnIO-Treiber\n";
+        std::wstring dlg = (en
+            ? L"So that the OSD can show all values, " + appDisplayName() + L" sets up once:\n\n" + parts +
+              L"\nWindows will ask for your confirmation ONCE (administrator rights). After that everything runs automatically – without further prompts."
+            : L"Damit das OSD alle Werte anzeigen kann, richtet " + appDisplayName() + L" einmalig ein:\n\n" + parts +
+              L"\nGleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte). Danach läuft alles automatisch – ohne weitere Nachfragen.")
+            + einrichtungWarum(en) +
+            (en ? L"\n\nIf you cancel, these values stay off until you make up for it via \"Set up now\"."
+                : L"\n\nBei „Abbrechen“ bleiben diese Werte aus, bis du es über „Jetzt einrichten“ nachholst.");
         // Bei offenem Live-Editor (topmost Vollbildfenster) lag der Dialog sonst unsichtbar dahinter.
-        if (MessageBoxW(g_hwnd, dlg.c_str(), L"PlainOSD einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND | (g_osdEdit ? MB_TOPMOST : 0)) != IDOK) {
+        if (MessageBoxW(g_hwnd, dlg.c_str(), en ? L"Set up PlainOSD" : L"PlainOSD einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND | (g_osdEdit ? MB_TOPMOST : 0)) != IDOK) {
             settingsAendern([&](json& s) { s["osdSetupDeclined"] = true; });
             sendToUi("osd-fps-off", nullptr);   // Schalter zurueck auf "aus", nicht staendig neu fragen
             g_osdSetupRunning = false; return;
@@ -5059,8 +5179,10 @@ static void ensureOsdSetup() {
             std::string out = runCaptureOutput(L"powershell -NoProfile -Command \"" + dl + L"\"", 180000);
             if (out.find("Valid") == std::string::npos) {
                 statusOff();
-                MessageBoxW(g_hwnd, L"Der PawnIO-Treiber konnte nicht geladen oder verifiziert werden.\nBitte Internetverbindung prüfen - die Einrichtung wird beim nächsten Einschalten des OSD erneut angeboten.",
-                    L"PawnIO-Download fehlgeschlagen", MB_OK | MB_ICONERROR);
+                MessageBoxW(g_hwnd, en
+                    ? L"The PawnIO driver could not be downloaded or verified.\nPlease check your internet connection - setup will be offered again the next time you turn on the OSD."
+                    : L"Der PawnIO-Treiber konnte nicht geladen oder verifiziert werden.\nBitte Internetverbindung prüfen - die Einrichtung wird beim nächsten Einschalten des OSD erneut angeboten.",
+                    en ? L"PawnIO download failed" : L"PawnIO-Download fehlgeschlagen", MB_OK | MB_ICONERROR);
                 g_osdSetupRunning = false; return;
             }
         }
@@ -5078,7 +5200,16 @@ static void ensureOsdSetup() {
                    L"Register-ScheduledTask -TaskName '" + task + L"' -Description '" + desc + L"' -Action $a" + v + L" -Principal $p" + v + L" -Settings $s" + v + L" -Force";
         };
         std::vector<std::wstring> ps;
-        if (needPawnio) ps.push_back(L"Start-Process -FilePath '" + q(setupExe) + L"' -ArgumentList '-install','-silent' -Wait");
+        // Wie bei ViGEmBus: die erhoehte Seite kopiert das Setup zuerst nach %ProgramFiles% (fuer normale
+        // Benutzer nur lesbar), prueft die KOPIE und startet nur sie - kein Tausch zwischen Pruefung und
+        // Bestaetigung. SHA-256 = Version 2.2.0, dieselbe wie in build-installer.ps1.
+        if (needPawnio) ps.push_back(
+            L"$pd = Join-Path $env:ProgramFiles ('K-Toolz-Setup-' + [guid]::NewGuid().ToString('N')); "
+            L"New-Item -ItemType Directory -Path $pd -Force | Out-Null; $pe = Join-Path $pd 'PawnIO_setup.exe'; "
+            L"try { Copy-Item -LiteralPath '" + q(setupExe) + L"' -Destination $pe -Force; "
+            L"if ((Get-AuthenticodeSignature -LiteralPath $pe).Status -eq 'Valid' -and (Get-FileHash -LiteralPath $pe -Algorithm SHA256).Hash -eq '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032') { "
+            L"Start-Process -FilePath $pe -ArgumentList '-install','-silent' -Wait } } "
+            L"finally { Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction SilentlyContinue }");
         if (needFps || needSense || needPawnio) ps.push_back(psBrokerCopy());   // geschuetzte Kopie fuer beide Aufgaben (H1)
         if (needFps)    ps.push_back(taskPs(L"K-Toolz-FPS", L"--fps-broker", L""));
         if (needSense || needPawnio) ps.push_back(taskPs(L"K-Toolz-Sensors", L"--sensor-broker", L"2"));
@@ -5378,6 +5509,7 @@ static void ensureAnalyzeSetup() {
               L"(Windows-Leistungsdaten lesen: Frametimes, Treiber-Latenzen, Prozess-Last).\n\n"
               L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte).\n"
               L"Es wird KEIN Treiber installiert.";
+        dlg += einrichtungWarum(en);
         if (MessageBoxW(g_hwnd, dlg.c_str(), en ? L"Set up StutterHunter" : L"StutterHunter einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
             g_anSetupRunning = false; analyzePushStatus(); return;
         }
@@ -5403,6 +5535,7 @@ static void ensureAnalyzeSetup() {
         bool ok = false;
         for (int i = 0; i < 30 && !ok && !abgelehnt; ++i) { if (analyzeTaskPresent()) ok = true; else Sleep(1000); }
         g_anReady = ok ? 1 : 0;
+        if (ok) osdAblehnungPruefen();   // FPS/Sensoren sind ggf. mit umgestellt worden
         g_anSetupRunning = false;
         analyzePushStatus();
         // KEIN Auto-Messstart: bewusst getrennter Schritt, damit der erste echte Lauf
@@ -7092,9 +7225,16 @@ static json handleChannel(const std::string& channel, const json& args) {
             luart::HttpResp r = luart::httpGet(g_updUrl, L"", 180000);   // Installer ist klein (~13 MB)
             if (r.status != 200 || r.body.empty()) { sendToUi("update-error", { {"message", "Download fehlgeschlagen"} }); g_updBusy = false; return; }
             wchar_t tmp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tmp);
-            g_updFile = narrow(tmp) + "K-Toolz-Update.exe";
-            HANDLE f = CreateFileW(widen(g_updFile).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-            if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, r.body.data(), (DWORD)r.body.size(), &w, nullptr); CloseHandle(f); }
+            const std::wstring ziel = std::wstring(tmp) + L"K-Toolz-Update.exe";
+            HANDLE f = CreateFileW(ziel.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            bool ok = false;
+            if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; ok = WriteFile(f, r.body.data(), (DWORD)r.body.size(), &w, nullptr) && w == r.body.size(); CloseHandle(f); }
+            // Abgebrochener Download oder gesperrte Datei: die Signatur passt dann nicht -> nicht anbieten
+            if (!ok || !luupd::verifySignature(ziel)) {
+                bcLogStream("update: Installer unvollstaendig oder Signatur ungueltig - nicht angeboten");
+                sendToUi("update-error", { {"message", "Download fehlgeschlagen"} }); g_updBusy = false; return;
+            }
+            g_updFile = narrow(ziel);
             sendToUi("update-progress", { {"percent", 100} });
             sendToUi("update-ready", { {"version", ""} });
             g_updBusy = false;
@@ -7105,7 +7245,9 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (g_updFile.empty()) return false;
         // /S = Silent-Update: Installer erkennt die Installation selbst (.onInit-UPDATE-Pfad),
         // installiert ohne Fragen drueber und startet die App danach wieder (installer.nsi).
-        ShellExecuteW(nullptr, L"open", widen(g_updFile).c_str(), L"/S", nullptr, SW_SHOWNORMAL);
+        if ((INT_PTR)ShellExecuteW(nullptr, L"open", widen(g_updFile).c_str(), L"/S", nullptr, SW_SHOWNORMAL) <= 32) {
+            sendToUi("update-error", { {"message", "Installer konnte nicht gestartet werden"} }); return false;   // App laeuft weiter
+        }
         g_quitting = true; PostMessageW(g_hwnd, WM_CLOSE, 0, 0);   // App beenden, Installer laeuft
         return true;
     }
@@ -9015,7 +9157,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         Profile p = parseProfile(json::parse(R"({"device":{"vid":"AAAA","pid":"0001"},
             "axes":[{"usagePage":1,"usage":48,"target":"LX","vid":"AAAA","pid":"0001"},{"usagePage":1,"usage":49,"target":"RT","vid":"BBBB","pid":"0002"}],
             "axisToButton":[{"usagePage":1,"usage":50,"target":"A","threshold":0.25,"below":true},{"usagePage":1,"usage":51,"target":"B","threshold":0.75}],
-            "buttonToAxis":[{"usage":3,"target":"LY","value":1},{"usage":4,"target":"LY","value":-1},{"usage":5,"target":"LX","value":-1}]})"));
+            "buttonToAxis":[{"usage":3,"target":"LY","value":1,"yOben":true},{"usage":4,"target":"LY","value":-1,"yOben":true},{"usage":6,"target":"LY","value":-1},{"usage":5,"target":"LX","value":-1}]})"));
         pruef("Geraete-Tags gesammelt (Lenkrad + Pedale)", p.devs.count("AAAA:0001") && p.devs.count("BBBB:0002") && p.devs.size() == 2);
         DevCache rad; rad.vid = "AAAA"; rad.pid = "0001";
         DevCache pedal; pedal.vid = "BBBB"; pedal.pid = "0002";
@@ -9044,6 +9186,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             rebuildReport();
             pruef("Knopf->Stick Y -1 drueckt nach UNTEN", g_report.sThumbLY < -30000);
             pruef("Knopf->Stick X -1 drueckt nach LINKS", g_report.sThumbLX < -30000);
+            g_btns.clear(); g_btns.insert(BtnKey{ "AAAA", "0001", 6 }); rebuildReport();
+            pruef("alter Eintrag ohne Kennzeichen: Y -1 bleibt OBEN wie in 4.1.0", g_report.sThumbLY > 30000);
+            {
+                const DWORD hatPu = (1u << 16) | 0x39;
+                g_vals[AxisKey{ "045E", "028E", hatPu }] = 0.0; g_vals[AxisKey{ "AAAA", "0001", hatPu }] = -1;
+                const bool vorher = g_feeding.exchange(true);
+                const double* h = findHatVal(1, 0x39);
+                pruef("Steuerkreuz: eigenes virtuelles Pad haelt keine Richtung fest", h && *h < 0);
+                g_feeding = false; h = findHatVal(1, 0x39);
+                pruef("Steuerkreuz: echtes Xbox-Pad zaehlt ohne laufendes virtuelles Pad", h && *h >= 0);
+                g_feeding = vorher;
+                g_vals.erase(AxisKey{ "045E", "028E", hatPu }); g_vals.erase(AxisKey{ "AAAA", "0001", hatPu });
+            }
             g_vals[key("AAAA", "0001", 50)] = -1;   // Hat-neutral-Marke: nie als "unter Schwelle" werten
             g_btns.clear(); rebuildReport();
             pruef("neutraler Wert (-1) loest 'unter' nicht aus", (g_report.wButtons & XUSB_GAMEPAD_A) == 0);
@@ -9228,11 +9383,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             else if (rq.path == "/gross") { r.status = 200; r.body = gross; }
             else if (rq.path == "/echo") { r.status = 200; r.body = std::to_string(rq.body.size()) + ":" + (rq.body.size() >= 3 ? rq.body.substr(rq.body.size() - 3) : ""); }
             else if (rq.path == "/sse") { r.status = 200; r.takeoverSse = true; }
+            else if (rq.path == "/herkunft") { r.status = bcHerkunftOk(rq, false) ? 200 : 403; }   // dieselbe Pruefung wie /whep
             return r;
         }, true);
         pruef("Testserver auf 127.0.0.1 gestartet", up);
         struct TR { int status = 0; std::string body, location; };
-        auto hole = [&](bool https, const wchar_t* method, const std::wstring& path, const std::string& body) {
+        auto hole = [&](bool https, const wchar_t* method, const std::wstring& path, const std::string& body, const std::wstring& kopf = L"") {
             TR r;
             HINTERNET ses = WinHttpOpen(L"K-Toolz-Selbsttest", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             if (!ses) return r;
@@ -9243,7 +9399,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
                 DWORD fl = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
                 if (https) WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &fl, sizeof(fl));
                 DWORD nr = WINHTTP_DISABLE_REDIRECTS; WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &nr, sizeof(nr));
-                if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)
+                if (WinHttpSendRequest(req, kopf.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : kopf.c_str(), kopf.empty() ? 0 : (DWORD)-1, body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)
                     && WinHttpReceiveResponse(req, nullptr)) {
                     DWORD st = 0, sz = sizeof(st);
                     WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz, WINHTTP_NO_HEADER_INDEX);
@@ -9274,6 +9430,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
                 pruef("TLS: 100-KB-Upload vollstaendig angekommen", t3.status == 200 && t3.body == std::to_string(up100.size()) + ":end");
                 TR p1 = hole(false, L"GET", L"/x", "");
                 pruef("TLS aktiv: Klartext aus dem eigenen Netz bleibt erlaubt (App-Vorschau)", p1.status == 200 && p1.body == "hallo");
+                const std::wstring eigen = L"://127.0.0.1:" + std::to_wstring(port);
+                pruef("TLS: Browser-Ursprung https://<Host> wird angenommen (Player-Verbindung)", hole(true, L"POST", L"/herkunft", "x", L"Origin: https" + eigen).status == 200);
+                pruef("TLS: Ursprung http://<Host> wird abgelehnt", hole(true, L"POST", L"/herkunft", "x", L"Origin: http" + eigen).status == 403);
+                pruef("TLS: fremder Ursprung wird abgelehnt", hole(true, L"POST", L"/herkunft", "x", L"Origin: https://example.org").status == 403);
+                pruef("Klartext: Ursprung http://<Host> wird angenommen", hole(false, L"POST", L"/herkunft", "x", L"Origin: http" + eigen).status == 200);
                 srv.testAlleExtern(true);
                 TR p2 = hole(false, L"GET", L"/x?a=1", "");
                 pruef("TLS aktiv: Klartext von aussen -> 301 auf https mit Pfad", p2.status == 301 && p2.location == "https://127.0.0.1:" + std::to_string(port) + "/x?a=1" && p2.body.empty());
@@ -9770,6 +9931,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         std::string g;
         pruef("Signatur A gueltig", !lucopy::signerThumbprint(A).empty(), lucopy::signerThumbprint(A));
         pruef("A->B gleich signiert: erlaubt", lucopy::updateAllowed(A, Bv, g), g);
+        pruef("Versionen lesbar, B neuer als A", lucopy::fileVersion(A) && lucopy::fileVersion(Bv) > lucopy::fileVersion(A), "");
+        pruef("B->A aeltere Version: verweigert", !lucopy::updateAllowed(Bv, A, g), g);
         pruef("A->C fremd signiert: verweigert", !lucopy::updateAllowed(A, C, g), g);
         pruef("A->Testbuild unsigniert: verweigert", !lucopy::updateAllowed(A, me, g), g);
         pruef("Testbuild als Kopie: nie Selbstaktualisierung", !lucopy::updateAllowed(me, A, g), g);
@@ -9945,7 +10108,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     int wwidth = MulDiv(jv(st, "width", 900), sdpi, 96), wheight = MulDiv(jv(st, "height", 600), sdpi, 96);
     int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT;
     if (st.contains("x") && st.contains("y")) {
-        RECT tr{ MulDiv(st["x"].get<int>(), sdpi, 96), MulDiv(st["y"].get<int>(), sdpi, 96), 0, 0 };
+        RECT tr{ MulDiv(jv(st, "x", 0), sdpi, 96), MulDiv(jv(st, "y", 0), sdpi, 96), 0, 0 };
         tr.right = tr.left + wwidth; tr.bottom = tr.top + wheight;
         if (MonitorFromRect(&tr, MONITOR_DEFAULTTONULL)) { wx = tr.left; wy = tr.top; }
     }

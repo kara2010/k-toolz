@@ -41,6 +41,7 @@ struct Request {
     std::string method, path, query;           // /whep?name=x -> path=/whep query=name=x
     std::map<std::string, std::string> headers;   // Schluessel lowercase
     std::string body, clientIp;
+    bool tls = false;                             // kam verschluesselt an (fuer den Vergleich mit dem Origin-Schema)
 };
 struct Response {
     int status = 404;
@@ -249,6 +250,7 @@ private:
                 if (!cred) return;   // TLS, aber fuer diese Familie kein Zertifikat
                 conn->cred = cred;
                 conn->tls.reset(new lutls::TlsConn(c));
+                conn->tls->frist(t0 + REQ_DEADLINE_MS);   // Gesamtfrist auch fuer Handshake und Teil-Records
                 if (!conn->tls->handshake(*cred, std::string(tmp, n))) { conn->tls.reset(); return; }
             } else buf.append(tmp, n);
         }
@@ -261,7 +263,7 @@ private:
             if (n <= 0 || buf.size() > 64 * 1024 || overdue()) return;
             buf.append(tmp, n);
         }
-        Request rq; rq.clientIp = ip;
+        Request rq; rq.clientIp = ip; rq.tls = (bool)conn->tls;
         {   // Request-Zeile + Header parsen
             size_t lineEnd = buf.find("\r\n");
             std::string line = buf.substr(0, lineEnd);
@@ -307,6 +309,7 @@ private:
             rq.body.append(tmp, n);
         }
         if (rq.body.size() > clen) rq.body.resize(clen);
+        if (conn->tls) conn->tls->frist(0);   // Anfrage vollstaendig: Antwort und Dauerverbindung ohne Frist
         // OPTIONS (CORS-Preflight) ohne Allow-Header beantworten: ein fremder Ursprung bekommt
         // damit keine Erlaubnis, same-origin braucht keinen Preflight.
         Response rs;

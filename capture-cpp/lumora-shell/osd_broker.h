@@ -462,6 +462,7 @@ inline int runAnalyzeBroker() {
     if (sensorThr.joinable()) sensorThr.join();
     if (jsonl) fclose(jsonl);
 
+    ana.berichtszielWaehlen();   // Hauptspiel statt "letztes Fenster"
     auto st = ana.stats();
     double durS = (GetTickCount() - startTick) / 1000.0;
     // Aggregat: Verdaechtige nach (kind,name) buendeln

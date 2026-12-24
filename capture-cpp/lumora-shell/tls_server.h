@@ -59,6 +59,10 @@ public:
     explicit TlsConn(SOCKET s) : s_(s) {}
     ~TlsConn() { if (haveCtx_) DeleteSecurityContext(&ctx_); }
 
+    // Gesamtfrist (GetTickCount64) fuers Lesen, 0 = keine. Das Socket-Zeitlimit gilt nur je recv - wer alle
+    // paar Sekunden ein Byte schickt, hielte den Thread sonst beliebig lange fest.
+    void frist(ULONGLONG bis) { frist_ = bis; }
+
     // pre: bereits gelesene Rohbytes (z.B. zur Protokollerkennung)
     bool handshake(TlsCred& cred, const std::string& pre = "") {
         cred_ = &cred;
@@ -66,6 +70,7 @@ public:
         bool first = true;
         for (int rounds = 0; rounds < 64; ++rounds) {
             if (enc_.empty() || needMore_) {
+                if (abgelaufen()) return false;
                 char b[16384]; int n = recv(s_, b, sizeof(b), 0);
                 if (n <= 0) return false;
                 enc_.append(b, n); needMore_ = false;
@@ -134,6 +139,7 @@ public:
                 if (ss == SEC_I_RENEGOTIATE && !postHandshake()) return -1;
                 continue;
             }
+            if (abgelaufen()) return -1;
             char buf[32768]; int n = recv(s_, buf, sizeof(buf), 0);
             if (n <= 0) return n;
             enc_.append(buf, n); needMore_ = false;
@@ -173,6 +179,7 @@ public:
     }
 
 private:
+    bool abgelaufen() const { return frist_ && GetTickCount64() > frist_; }
     // Post-Handshake-Nachricht verarbeiten (TLS 1.3); die Daten stehen in enc_ (SECBUFFER_EXTRA aus DecryptMessage)
     bool postHandshake() {
         if (!cred_) return false;
@@ -201,6 +208,7 @@ private:
         return true;
     }
     SOCKET s_;
+    ULONGLONG frist_ = 0;
     TlsCred* cred_ = nullptr;
     CtxtHandle ctx_{}; bool haveCtx_ = false;
     SecPkgContext_StreamSizes sizes_{};
