@@ -9168,6 +9168,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         std::wstring tdir = std::wstring(tmp) + L"\\k-toolz-tls-test";
         CreateDirectoryW(tdir.c_str(), nullptr);
         lucert::init(tdir, [&](const std::string& m) { res += "     log: " + m + "\n"; });
+        // Zertifikatsabruf: Let's Encrypt liefert direkt nach dem Abschluss gelegentlich noch 404
+        {
+            auto probe = [&](std::vector<int> antworten, int& abrufe, int& gewartet) {
+                abrufe = 0; gewartet = 0;
+                return lucert::Acme::zertifikatHolen([&]() { lucert::HttpResp r; r.status = antworten[(std::min)((size_t)abrufe, antworten.size() - 1)]; ++abrufe; return r; },
+                                                     [&](int ms) { gewartet += ms; }).status;
+            };
+            int n = 0, w = 0, st = probe({ 200 }, n, w);
+            pruef("Zertifikatsabruf: sofort da = ein Abruf ohne Wartezeit", st == 200 && n == 1 && w == 0);
+            st = probe({ 404, 404, 200 }, n, w);
+            pruef("Zertifikatsabruf: zweimal 404, dann da", st == 200 && n == 3 && w == 3000);
+            st = probe({ 0, 503, 200 }, n, w);
+            pruef("Zertifikatsabruf: Netz- und Serverfehler werden wiederholt", st == 200 && n == 3);
+            st = probe({ 403 }, n, w);
+            pruef("Zertifikatsabruf: endgueltige Ablehnung wird nicht wiederholt", st == 403 && n == 1);
+            st = probe({ 404 }, n, w);
+            pruef("Zertifikatsabruf: dauerhaft 404 endet nach 30 s", st == 404 && n == 8 && w == 30000);
+        }
         // Selbstsigniertes Testzertifikat fuer 127.0.0.1 (nur fuer diesen Test)
         std::string err;
         std::wstring keyName = L"K-Toolz-TLS-selbsttest-" + lucert::widen(lucert::randomToken(6));

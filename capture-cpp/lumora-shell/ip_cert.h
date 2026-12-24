@@ -484,11 +484,28 @@ public:
             Sleep(1500); fo = json::parse(post(orderUrl, "").body, nullptr, false);
         }
         if (!fo.is_object() || fo.value("status", "") != "valid") { deleteKey(keyName); return fail("ACME: Auftrag nicht gültig geworden"); }
-        HttpResp cr = post(fo.value("certificate", ""), "", false, "application/pem-certificate-chain");
+        std::string certUrl = fo.value("certificate", "");
+        HttpResp cr = zertifikatHolen([&]() { return post(certUrl, "", false, "application/pem-certificate-chain"); },
+                                      [](int ms) { Sleep(ms); });
         if (cr.status != 200) { deleteKey(keyName); return fail("Zertifikat herunterladen: " + problem(cr)); }
         if (!install(cr.body, keyName, ip, out)) { deleteKey(keyName); return fail("Zertifikat übernehmen fehlgeschlagen"); }
         step("Let's Encrypt: Zertifikat gespeichert");
         return out;
+    }
+
+    // Der Auftrag kann schon "valid" sein, waehrend der Zertifikatsabruf noch 404 "Certificate not found"
+    // liefert (beobachtet eine Sekunde nach dem Abschluss). Deshalb bei 404, Serverfehler und Netzfehler
+    // mit wachsender Pause wiederholen (zusammen hoechstens 30 s Wartezeit); andere Antworten sind endgueltig.
+    template <class Abruf, class Warten> static HttpResp zertifikatHolen(Abruf abruf, Warten warten) {
+        static const int pausen[] = { 1000, 2000, 3000, 4000, 5000, 7000, 8000 };
+        HttpResp r = abruf();
+        int versuche = 1;
+        for (int p : pausen) {
+            if (!(r.status == 404 || r.status >= 500 || r.status <= 0)) break;
+            warten(p); r = abruf(); ++versuche;
+        }
+        if (versuche > 1) logw_("Zertifikatsabruf: " + std::to_string(versuche) + " Versuche, zuletzt HTTP " + std::to_string(r.status));
+        return r;
     }
 
 private:
