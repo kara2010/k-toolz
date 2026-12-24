@@ -137,7 +137,9 @@ static void bcLogStream(const std::string& msg);       // Definition beim Stream
 // Thread mit Fangnetz: eine C++-Ausnahme, die aus einem std::thread entweicht, beendet den
 // ganzen Prozess (std::terminate). Alle Hintergrund-Threads der Shell starten deshalb hierueber;
 // die Ausnahme wird protokolliert, der Thread endet, die App laeuft weiter.
-template <class F> static std::thread fadenStart(F f) {
+// Rueckgabe IMMER .detach()en oder aufheben: ein fallengelassener std::thread ruft std::terminate - so brach
+// der Testbuild vom 15.12. bei jedem Start ab. [[nodiscard]] + /we4834 machen das zum Baufehler.
+template <class F> [[nodiscard]] static std::thread fadenStart(F f) {
     return std::thread([f = std::move(f)]() mutable {
         try { f(); }
         catch (const std::exception& ex) { bcLogStream(std::string("thread: Ausnahme abgefangen: ") + ex.what()); }
@@ -7194,7 +7196,7 @@ static json handleChannel(const std::string& channel, const json& args) {
                     { BC_LOCK; ip4 = g_bcLastRawV4; ip6 = g_bcLastRawV6; }
                     if (jv(loadSettings(), "streamForceIPv6", false)) ip4.clear();
                     bcTlsAnwenden(gen, ip4, jv(st, "reachV4", false), ip6, jv(st, "reachV6", false));
-                });
+                }).detach();
             }
             // Systemseitige Einstellungen sofort anwenden (wie der Electron-Handler)
             if (upd.contains("autostart") || upd.contains("startMinimized")) applyAutostart();
@@ -9903,7 +9905,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     if (isTestRun) return 2;
     // StreamToFriend-Verschluesselung: Ablageort + Protokoll setzen, Schluesselreste eines Absturzes entfernen
     lucert::init(dataDir(), [](const std::string& m) { bcLogStream("tls: " + m); });
-    fadenStart([]() { if (int n = lucert::cleanupKeystore()) bcLogStream("tls: " + std::to_string(n) + " Schluesselreste entfernt"); });
+    fadenStart([]() { if (int n = lucert::cleanupKeystore()) bcLogStream("tls: " + std::to_string(n) + " Schluesselreste entfernt"); }).detach();
     WNDCLASSW wc{}; wc.lpfnWndProc = wndProc; wc.hInstance = hInst; wc.lpszClassName = L"KToolzShell";
     wc.hIcon = appIcon(loadSettings(), GetSystemMetrics(SM_CXICON)); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);   // Anzeigename-Regel
     wc.hbrBackground = CreateSolidBrush(RGB(20, 20, 20));   // #141414 = Titelleiste: der obere Greifstreifen ist damit unsichtbar

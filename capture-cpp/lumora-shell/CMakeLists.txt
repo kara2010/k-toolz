@@ -15,6 +15,8 @@ set_target_properties(lumora_shell PROPERTIES OUTPUT_NAME "k-toolz")
 target_compile_options(lumora_shell PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 # /bigobj: main.cpp ueberschritt mit der Stream-Verschluesselung (15.12.2026) die Abschnittsgrenze (C1128).
 target_compile_options(lumora_shell PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
+# C4834 (verworfene [[nodiscard]]-Rueckgabe, z. B. fadenStart ohne .detach()) = Baufehler.
+target_compile_options(lumora_shell PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/we4834>)
 target_include_directories(lumora_shell PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/webview2/build/native/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/json"
