@@ -2132,6 +2132,7 @@ const I18N_EN = {
   '  ·  ⏳ Router wird geprüft…': '  ·  ⏳ Checking router…',
   '  ·  ⏳ Erreichbarkeit wird geprüft…': '  ·  ⏳ Checking reachability…',
   '⚠️ <b>Die Quelle liefert kein Bild</b> – das Fenster ist minimiert. Zuschauer sehen so lange Schwarz bzw. das letzte Bild. Stelle das Fenster wieder her, dann geht es sofort weiter.': '⚠️ <b>The source is not delivering a picture</b> – the window is minimized. Viewers see black or the last picture until then. Restore the window and it continues immediately.',
+  '⚠️ <b>Der gestreamte Bildschirm ist getrennt.</b> Zuschauer sehen so lange Schwarz. Schließe ihn wieder an oder wähle eine andere Quelle.': '⚠️ <b>The streamed screen is disconnected.</b> Viewers see black in the meantime. Reconnect it or choose another source.',
   '⚠️ <b>Die Quelle liefert gerade kein Bild.</b> Zuschauer sehen so lange Schwarz bzw. das letzte Bild. Läuft die Anwendung noch, und ist das Fenster sichtbar?': '⚠️ <b>The source is not delivering a picture right now.</b> Viewers see black or the last picture until then. Is the application still running and the window visible?',
   'Erreichbarkeit wird geprüft…': 'Checking reachability…',
   '  ·  ⛔ Von außen nicht erreichbar: Carrier-NAT ohne IPv6 – nur ein Relay (TURN, Einstellungen) hilft': '  ·  ⛔ Not reachable from outside: carrier-grade NAT without IPv6 – only a relay (TURN, settings) helps',
@@ -5663,7 +5664,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         else if (st.needsForward) net = window.tr('  ·  ⚠️ Ports (8787 TCP / 8189 UDP) am Router noch freigeben')
         else net = window.tr('  ·  nur im lokalen Netz')
         const idle = st.sourceIdle
-          ? '<div style="color:#f5b942; margin-top:8px; line-height:1.4">' + window.tr(st.sourceMinimized
+          ? '<div style="color:#f5b942; margin-top:8px; line-height:1.4">' + window.tr(st.sourceGone
+              ? '⚠️ <b>Der gestreamte Bildschirm ist getrennt.</b> Zuschauer sehen so lange Schwarz. Schließe ihn wieder an oder wähle eine andere Quelle.'
+              : st.sourceMinimized
               ? '⚠️ <b>Die Quelle liefert kein Bild</b> – das Fenster ist minimiert. Zuschauer sehen so lange Schwarz bzw. das letzte Bild. Stelle das Fenster wieder her, dann geht es sofort weiter.'
               : '⚠️ <b>Die Quelle liefert gerade kein Bild.</b> Zuschauer sehen so lange Schwarz bzw. das letzte Bild. Läuft die Anwendung noch, und ist das Fenster sichtbar?') + '</div>'
           : ''

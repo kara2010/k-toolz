@@ -2300,11 +2300,11 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
                     if (!line.empty()) bcLogStream(pfx + line);
                     // Quelle liefert kein Bild (Fenster minimiert) / wieder da: Hinweis im Stream-Tab (s. index.html sourceIdle)
                     if (pfx == "nat: " && line.rfind("SOURCE: kein Bild", 0) == 0) {
-                        { BC_LOCK; if (!jv(g_bcState, "active", false)) continue; g_bcState["sourceIdle"] = true; g_bcState["sourceMinimized"] = line.find("minimiert") != std::string::npos; }
+                        { BC_LOCK; if (!jv(g_bcState, "active", false)) continue; g_bcState["sourceIdle"] = true; g_bcState["sourceMinimized"] = line.find("minimiert") != std::string::npos; g_bcState["sourceGone"] = line.find("getrennt") != std::string::npos; }
                         bcPushState();
                     }
                     if (pfx == "nat: " && line.rfind("SOURCE: Bild wieder da", 0) == 0) {
-                        { BC_LOCK; if (!jv(g_bcState, "active", false)) continue; g_bcState["sourceIdle"] = false; }
+                        { BC_LOCK; if (!jv(g_bcState, "active", false)) continue; g_bcState["sourceIdle"] = false; g_bcState["sourceGone"] = false; }
                         bcPushState();
                     }
                     // Faehigkeitsmeldung des Capture-Helfers abgreifen (s. g_capAv1 oben).
@@ -2746,7 +2746,7 @@ static void bcApplyCfg(const json& cfg) {
     std::string hardOld = p1 == std::string::npos ? "" : capKey.substr(p1 + 1);
     bool capAlive; { std::lock_guard<std::mutex> lk(g_childMx); capAlive = g_cap.proc != nullptr; }
     if (capAlive && hardOld == hardNew) {
-        if (srcNew != srcOld) {   // Fenster <-> Bildschirm und Bildschirm <-> Bildschirm live (Steuerdatei)
+        if (srcNew != srcOld || bcBool("sourceGone", false)) {   // (Bildschirm getrennt: auch dieselbe Auswahl erneut anwenden) Fenster <-> Bildschirm und Bildschirm <-> Bildschirm live (Steuerdatei)
             bcWriteSourceControl(cfg);
             { BC_LOCK; g_bcCapKey = srcNew + "#" + hardNew; }
             bcLogStream("nat: Quelle live -> " + (jv(cfg, "mode", "") == "window" ? "Fenster " + std::to_string(jv(cfg, "hwnd", 0ll)) : "Monitor " + std::to_string(jv(cfg, "outputIdx", 0))) + " (kein Neustart)");

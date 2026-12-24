@@ -1236,6 +1236,23 @@ static HMONITOR monitorByIndex(int idx) {
     EnumDisplayMonitors(nullptr, nullptr, monPickProc, (LPARAM)&p);
     return p.hm ? p.hm : MonitorFromPoint({ 0,0 }, MONITOR_DEFAULTTOPRIMARY);
 }
+// Dauerhafte Kennung eines Bildschirms (Geraeteschnittstelle, sonst Anzeigename). Der Index taugt nicht
+// zum Wiederfinden: nach dem Abstecken ruecken die uebrigen Bildschirme nach.
+static std::wstring monitorKennung(HMONITOR hm) {
+    MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
+    if (!hm || !GetMonitorInfoW(hm, &mi)) return L"";
+    DISPLAY_DEVICEW dd{}; dd.cb = sizeof(dd);
+    if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME) && dd.DeviceID[0]) return dd.DeviceID;
+    return mi.szDevice;
+}
+struct MonSuche { const std::wstring* k; HMONITOR hm; };
+static BOOL CALLBACK monSucheProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
+    auto* p = (MonSuche*)lp; if (monitorKennung(hm) == *p->k) { p->hm = hm; return FALSE; } return TRUE;
+}
+static HMONITOR monitorByKennung(const std::wstring& k) {
+    if (k.empty()) return nullptr;
+    MonSuche s{ &k, nullptr }; EnumDisplayMonitors(nullptr, nullptr, monSucheProc, (LPARAM)&s); return s.hm;
+}
 // Exit-Codes (die Shell startet den Helfer nach JEDEM ungewollten Ende neu, s. lumora-shell
 // bcNativeExitWatch; ein gewolltes Ende erzwingt sie selbst per TerminateProcess(..., 0)):
 //   0 = normales Ende (--frames erreicht bzw. 60 s ohne erstes Bild)
@@ -1251,6 +1268,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) { std::string a = argv[i]; if (a == "--list") return listWindows(); if (a == "--hdr-check") return hdrCheck(); }
     int fps = 60, mbit = 20, port = 9998, maxFrames = 0, scaleH = 0, monIdx = 0; std::string host = "127.0.0.1", tsout, encName = "auto", codecName = "auto";
     HWND targetHwnd = nullptr; bool findWindow = false, forceHdr = false; DWORD audioPid = 0;
+    int testWegVon = 0, testWegBis = 0;   // Selbsttest: Bildschirm gilt von..bis Sekunde als getrennt
     for (int i = 1; i < argc; ++i) { std::string a = argv[i];
         if (a == "--fps" && i + 1 < argc) fps = atoi(argv[++i]); else if (a == "--bitrate" && i + 1 < argc) mbit = atoi(argv[++i]);
         else if (a == "--mtx-host" && i + 1 < argc) host = argv[++i]; else if (a == "--mtx-port" && i + 1 < argc) port = atoi(argv[++i]);
@@ -1261,6 +1279,7 @@ int main(int argc, char** argv) {
         else if (a == "--window") findWindow = true;
         else if (a == "--scale" && i + 1 < argc) scaleH = atoi(argv[++i]);
         else if (a == "--monitor" && i + 1 < argc) monIdx = atoi(argv[++i]);   // Bildschirm-Index (EnumDisplayMonitors-Reihenfolge wie die UI-Quellenliste)
+        else if (a == "--test-monitor-weg" && i + 2 < argc) { testWegVon = atoi(argv[++i]); testWegBis = atoi(argv[++i]); }
         else if (a == "--hdr-force") forceHdr = true;   // Diagnose: HDR-Pfad (FP16+Tonemap) auch ohne aktives HDR erzwingen
         else if (a == "--audio-pid" && i + 1 < argc) { audioPid = (DWORD)strtoul(argv[++i], nullptr, 0); g_withAudio = true; }
         else if (a == "--audio") g_withAudio = true;
@@ -1328,6 +1347,13 @@ int main(int argc, char** argv) {
     TonemapStage tonemap; bool tonemapReady = false;
     PreviewSnap preview; preview.setup(fps);   // lokale Vorschau als JPEG-Standbild (s. struct PreviewSnap)
     HWND curHwnd = nullptr; int W = 0, H = 0, outW = 0, outH = 0;
+    std::wstring monKennung;        // aktuell aufgenommener Bildschirm
+    HMONITOR monSoll = nullptr;     // gesetzt: genau diesen Bildschirm aufnehmen (Rueckkehr), sonst per Index
+    bool monWeg = false;            // Bildschirm getrennt: Schwarzbild, warten bis er wiederkommt
+    // Eingangstextur wurde leer neu angelegt, die Quelle laeuft aber weiter. WGC liefert nur bei
+    // Bildaenderung - ein stehendes Bild bliebe fuer die Zuschauer schwarz. Eine neue Sitzung liefert
+    // immer ein erstes Bild; die Hauptschleife stoesst sie an.
+    bool bildNeuHolen = false;
 
     // Scaler-Kette (VideoProcessor + Eingangstexturen) fuer die AKTUELLE Quellgroesse W x H
     // aufbauen; Ausgabe bleibt konstant outW x outH. Letterbox erhaelt das Seitenverhaeltnis.
@@ -1375,7 +1401,7 @@ int main(int argc, char** argv) {
                 if (FAILED(interop->CreateForWindow(hw, winrt::guid_of<wg::GraphicsCaptureItem>(), winrt::put_abi(nItem))) || !nItem) { printf("SOURCE: Fenster-Capture fehlgeschlagen (HWND ungueltig?)\n"); return false; }
                 hmon = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
             } else {
-                hmon = monitorByIndex(monIdx);   // gewaehlter Bildschirm (nicht mehr fest Hauptmonitor)
+                hmon = monSoll ? monSoll : monitorByIndex(monIdx);   // gewaehlter Bildschirm (nicht mehr fest Hauptmonitor)
                 if (FAILED(interop->CreateForMonitor(hmon, winrt::guid_of<wg::GraphicsCaptureItem>(), winrt::put_abi(nItem))) || !nItem) { printf("SOURCE: Monitor-Capture fehlgeschlagen\n"); return false; }
             }
             s2 = nItem.Size();
@@ -1415,7 +1441,7 @@ int main(int argc, char** argv) {
         W = s2.Width; H = s2.Height; hdr = nHdr; capFmt = nFmt;
         auto rollback = [&]() {
             W = oW; H = oH; hdr = oHdr; capFmt = oFmt;
-            if (!initial) rebuildScaler();   // Scaler wieder auf die weiterlaufende alte Quelle
+            if (!initial) { rebuildScaler(); bildNeuHolen = true; }   // Scaler wieder auf die weiterlaufende alte Quelle
             try { nSess.Close(); } catch (...) {}
             try { nPool.Close(); } catch (...) {}
         };
@@ -1433,6 +1459,8 @@ int main(int argc, char** argv) {
         if (session) { try { session.Close(); } catch (...) {} }
         if (framePool) { try { framePool.Close(); } catch (...) {} }
         item = nItem; framePool = nPool; session = nSess; curHwnd = hw;
+        bildNeuHolen = false; monWeg = false;
+        if (!hw) monKennung = monitorKennung(hmon);
         int gen = ++srcGen;
         try { closedRev = item.Closed(winrt::auto_revoke, [&closedGen, gen](auto&&, auto&&) { closedGen = gen; }); } catch (...) {}
         if (hw) { wchar_t t[128] = {}; GetWindowTextW(hw, t, 127); printf("Quelle: Fenster \"%ls\"\n", t); }
@@ -1605,6 +1633,7 @@ int main(int argc, char** argv) {
             reconcile(hadH264, hadAv1, curKbit);   // gleiche Codec-Menge in neuer Aufloesung
             return encoder != nullptr || encoderAv1 != nullptr;
         };
+        bildNeuHolen = true;   // Eingangstextur ist jetzt leer
         if (build(nW, nH)) { srcBaseW = W; srcBaseH = H; return true; }
         printf("SOURCE: Neuaufbau in %dx%d fehlgeschlagen -> zurueck auf %dx%d\n", nW, nH, oW, oH);
         return build(oW, oH);
@@ -1628,6 +1657,7 @@ int main(int argc, char** argv) {
                 if (!reinitPipeline(nW, nH)) fatal(EXIT_KEIN_ENCODER, "kein Encoder nach Quellwechsel lauffaehig", E_FAIL);
             } else { srcBaseW = W; srcBaseH = H; }
         }
+        bildNeuHolen = false;   // die Sitzung ist gerade neu, ihr erstes Bild steht noch aus
         if (g_withAudio) { audio->join(); delete audio; audio = new AudioCapture(); audio->targetPid = audioPidFor(curHwnd); audio->start(t0, basePts); }
         return true;
     };
@@ -1687,7 +1717,42 @@ int main(int argc, char** argv) {
             nextEncRetry = std::chrono::steady_clock::now() + std::chrono::seconds(retrySec);
         } else fatal(EXIT_DAUERFEHLER, nm[0] == 'H' ? "H.264-Encoder liefert dauerhaft Fehler" : "AV1-Encoder liefert dauerhaft Fehler", E_FAIL);
     };
+    // Neue Aufnahmesitzung fuer dieselbe Quelle (liefert sofort ein erstes Bild); alte erst danach schliessen.
+    auto sitzungNeu = [&]() {
+        if (!item || !framePool) return;
+        try {
+            auto nPool = wg::Direct3D11CaptureFramePool::CreateFreeThreaded(d3dDevice, capFmt, 3, { W, H });
+            auto nSess = nPool.CreateCaptureSession(item);
+            try { nSess.IsBorderRequired(false); } catch (...) {}
+            nSess.StartCapture();
+            if (session) { try { session.Close(); } catch (...) {} }
+            try { framePool.Close(); } catch (...) {}
+            framePool = nPool; session = nSess;
+            printf("SOURCE: frisches Bild angefordert\n");
+        } catch (winrt::hresult_error const& e) { printf("SOURCE: neue Sitzung fehlgeschlagen (0x%08X)\n", (unsigned)e.code()); }
+    };
+    bool resizeWartet = false; auto resizeAt = t0;   // nach Groessenwechsel: kommt von selbst ein Bild?
+    // Der aufgenommene Bildschirm ist weg: NICHT auf einen anderen wechseln (der Nutzer hat ihn nicht
+    // freigegeben), sondern Schwarz senden und auf genau diesen warten.
+    auto monitorDa = [&]() -> HMONITOR {
+        if (testWegBis) { double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); if (t >= testWegVon && t < testWegBis) return nullptr; }
+        return monitorByKennung(monKennung);
+    };
+    auto monitorVerloren = [&]() {
+        monWeg = true; bildNeuHolen = false; resizePending = false; resizeWartet = false;
+        closedRev.revoke();
+        if (session) { try { session.Close(); } catch (...) {} session = nullptr; }
+        if (framePool) { try { framePool.Close(); } catch (...) {} framePool = nullptr; }
+        haveFrame = false; lastFrameAt = std::chrono::steady_clock::now();
+        noPicture = true; noPictureSince = std::chrono::duration<double>(lastFrameAt - t0).count();
+        printf("SOURCE: kein Bild, Bildschirm getrennt -> Schwarzbild, warte auf ihn\n");
+    };
     while (maxFrames == 0 || (int)frameTick < maxFrames) {
+        if (resizeWartet && std::chrono::steady_clock::now() - resizeAt >= std::chrono::milliseconds(300)) { resizeWartet = false; bildNeuHolen = true; }
+        if (bildNeuHolen) {   // bis das frische Bild da ist, nichts kodieren (nach 1 s Schwarzbild)
+            bildNeuHolen = false; resizeWartet = false; haveFrame = false; lastFrameAt = std::chrono::steady_clock::now();
+            sitzungNeu();
+        }
         // 1) alle bereitliegenden WGC-Frames abholen, den NEUESTEN uebernehmen.
         //    WinRT-Aufrufe in try/catch (Pruefbericht): eine Ausnahme beendete frueher den Prozess.
         if (framePool) try {
@@ -1701,6 +1766,7 @@ int main(int argc, char** argv) {
                     printf("SOURCE: Groessenwechsel %dx%d -> %dx%d\n", W, H, cs.Width, cs.Height);
                     framePool.Recreate(d3dDevice, capFmt, 3, cs);
                     W = cs.Width; H = cs.Height; rebuildScaler();
+                    resizeWartet = true; resizeAt = std::chrono::steady_clock::now();
                     double ratio = ((double)W * H) / ((double)srcBaseW * srcBaseH);
                     if (ratio >= 1.5 || ratio <= 0.67) { resizePending = true; resizePendingAt = std::chrono::steady_clock::now(); }
                     break;   // diesen (alten) Frame verwerfen; die naechsten kommen in neuer Groesse
@@ -1711,7 +1777,7 @@ int main(int argc, char** argv) {
                 // sofort in eigene Textur (WGC recycelt den FramePool-Buffer): HDR -> FP16-Kopie
                 // der Tonemap-Stufe, SDR -> bgraIn. Von dort wird beim Takt-Tick gerendert/encodiert.
                 if (hdr) tonemap.update(ctx.get(), ft.get()); else ctx->CopyResource(bgraIn.get(), ft.get());
-                haveFrame = true; inFrame++; lastFrameAt = std::chrono::steady_clock::now();
+                haveFrame = true; resizeWartet = false; inFrame++; lastFrameAt = std::chrono::steady_clock::now();
                 if (noPicture) { noPicture = false; printf("SOURCE: Bild wieder da nach %.0f s\n", std::chrono::duration<double>(lastFrameAt - t0).count() - noPictureSince); }
             }
         } catch (winrt::hresult_error const& e) {
@@ -1733,7 +1799,7 @@ int main(int argc, char** argv) {
             if (!haveFrame) {
                 if (ohne < 1.0) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
                 quelleStumm(ohne);
-                if (ohne > 60.0 && !(curHwnd && IsIconic(curHwnd))) { printf("SOURCE: 60 s kein Bild und Fenster nicht minimiert -> Neustart\n"); break; }   // Aufnahme selbst kaputt? Shell startet neu
+                if (ohne > 60.0 && !monWeg && !(curHwnd && IsIconic(curHwnd))) { printf("SOURCE: 60 s kein Bild und Fenster nicht minimiert -> Neustart\n"); break; }   // Aufnahme selbst kaputt? Shell startet neu
             } else if (ohne >= 2.0 && curHwnd && IsIconic(curHwnd)) quelleStumm(ohne);
         }
         // 2) faellige Takt-Ticks encodieren (letzter Frame zaehlt - echt oder wiederholt).
@@ -1792,11 +1858,15 @@ int main(int argc, char** argv) {
             // Quellwechsel-Steuerdatei ("monitor" | "hwnd <id>")
             if (pollCtlFile(srcPath, srcMtime, c)) {
                 char what[16] = { 0 }; unsigned long long id = 0; int n = sscanf_s(c.c_str(), "%15s %llu", what, (unsigned)_countof(what), &id);
-                if (n >= 1 && _stricmp(what, "monitor") == 0) { int newIdx = (n >= 2) ? (int)id : 0; if (curHwnd != nullptr || newIdx != monIdx) { int oldIdx = monIdx; monIdx = newIdx; printf("SOURCE: Wechsel -> Bildschirm %d\n", monIdx); if (!switchSource(nullptr)) monIdx = oldIdx; } }
+                if (n >= 1 && _stricmp(what, "monitor") == 0) { int newIdx = (n >= 2) ? (int)id : 0; if (curHwnd != nullptr || newIdx != monIdx || monWeg) { int oldIdx = monIdx; monIdx = newIdx; printf("SOURCE: Wechsel -> Bildschirm %d\n", monIdx); if (!switchSource(nullptr)) monIdx = oldIdx; } }
                 else { HWND want = (n >= 2 && _stricmp(what, "hwnd") == 0) ? (HWND)(uintptr_t)id : nullptr; if (n >= 1 && want != curHwnd) { printf("SOURCE: Wechsel angefordert\n"); switchSource(want); } }
             }
             if (curHwnd && !IsWindow(curHwnd)) { printf("SOURCE: Fenster geschlossen -> Monitor\n"); switchSource(nullptr); }
-            else if (closedGen.load() == srcGen) { printf("SOURCE: Quelle geschlossen (%s) -> Monitor\n", curHwnd ? "Fenster" : "Bildschirm getrennt"); switchSource(nullptr); }
+            else if (curHwnd && closedGen.load() == srcGen) { printf("SOURCE: Quelle geschlossen (Fenster) -> Monitor\n"); switchSource(nullptr); }
+            else if (!curHwnd && !monWeg && (closedGen.load() == srcGen || !monitorDa())) monitorVerloren();
+            else if (monWeg) {
+                if (HMONITOR hm = monitorDa()) { printf("SOURCE: Bildschirm ist wieder da\n"); monSoll = hm; switchSource(nullptr); monSoll = nullptr; }
+            }
             if (exitCode) break;
             printf("  %llu Frames live (%.1fs, %s%s%s)%s\n", (unsigned long long)frameTick, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), g_h264 ? "H264" : "", (g_h264 && g_av1) ? "+" : "", g_av1 ? "AV1" : "", g_withAudio ? " +Ton" : "");
         }
