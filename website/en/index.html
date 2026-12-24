@@ -62,7 +62,7 @@
         "@type": "SoftwareApplication",
         "@id": "https://lumora-streaming.de/en/#app",
         "name": "Lumora",
-        "softwareVersion": "4.1.0",
+        "softwareVersion": "4.1.1",
         "operatingSystem": "Windows 10, Windows 11",
         "applicationCategory": "GameApplication",
         "license": "https://www.gnu.org/licenses/agpl-3.0.html",
@@ -1041,8 +1041,21 @@
     <div class="changelog">
       <div class="release">
         <div class="release-head">
-          <span class="release-ver">4.1.0</span>
+          <span class="release-ver">4.1.1</span>
           <span class="release-tag">current</span>
+        </div>
+        <ul>
+          <li><strong>K-Toolz</strong> – after an update, K-Toolz shows once what has changed the first time it starts.</li>
+          <li><strong>StreamToFriend</strong> – the connection setup to your PC can be encrypted via HTTPS; the free certificate comes from Let's Encrypt automatically. If the graphics driver fails, the stream restarts by itself, and short Wi-Fi drops are bridged. The player and the approval window are available in English.</li>
+          <li><strong>StutterHunter</strong> – the cause of a stutter is identified more accurately because all readings run in sync. With two graphics cards, the one running the game counts. The workbench is fully available in English and can be used with keyboard and gamepad.</li>
+          <li><strong>PlainOSD</strong> – more accurate FPS and sensor readings, for example load and memory of each graphics card. Linking a running program to a profile switches the overlay immediately.</li>
+          <li><strong>WheelToPad</strong> – a wheel and separate pedals work together in-game. A button can push the stick in any direction, and the Guide button can be mapped.</li>
+          <li><strong>Launcher</strong> – playtime is kept even if the PC shuts down while you are playing. Launch options and “Run as administrator” also work for shortcuts, and games with accented names find their cover more reliably.</li>
+        </ul>
+      </div>
+      <div class="release">
+        <div class="release-head">
+          <span class="release-ver">4.1.0</span>
         </div>
         <ul>
           <li><strong>PlainOSD profiles</strong> – save several OSD setups with their own design, colors, position and values – from templates such as “FPS only”, “Stutter hunt”, “Heat watch” or “Everything” – and switch with a click, a hotkey (Alt+P, also as a gamepad combo) or in the live editor on the overlay.</li>
@@ -1078,6 +1091,7 @@
           <li><strong>Live editor and settings in lockstep</strong> – the in-game editor can do everything the settings tab can – design, position, size, opacity, values, order, shape, font, presentation, palette and colors – and both always stay in sync. The tab is organized into seven cards, and menus preview their entries in the overlay while you hover.</li>
         </ul>
       </div>
+      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.2</span>
@@ -1088,7 +1102,6 @@
           <li><strong>Faster connection setup</strong> – viewers are only offered addresses they can actually reach.</li>
         </ul>
       </div>
-      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.1</span>
@@ -1552,7 +1565,7 @@
       </div>
       </div><!-- /#changelogRest -->
     </div>
-    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Show older versions (43)</button>
+    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Show older versions (44)</button>
   </div>
 </section>
 
@@ -1953,7 +1966,7 @@
     if (!rest || !btn) return;
     var open = rest.classList.toggle('open');
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    btn.textContent = open ? 'Show less' : 'Show older versions (43)';
+    btn.textContent = open ? 'Show less' : 'Show older versions (44)';
   }
 
   function toggleFeatures() {

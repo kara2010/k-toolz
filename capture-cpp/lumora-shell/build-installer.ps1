@@ -13,7 +13,8 @@ $stage = "$shell\stage"
 # osd-Rauchtest als Bau-Sperre (Schritt 0b). Die Nummer 3.2.6 bleibt verbrannt -
 # wer sie gezogen hatte, bekaeme dieselbe Nummer nie erneut als Update angeboten
 # (der Updater vergleicht nur die Versionsnummer, s. RELEASE.md 12).
-$version = "4.1.0"   # 4.1.0: PlainOSD-Profile (Vorlagen, Hotkey Alt+P, Live-Editor, "Gilt fuer" per Fensterliste/
+$version = "4.1.1"   # 4.1.1: HTTPS fuer StreamToFriend, StutterHunter-Messqualitaet, Robustheit in allen Produkten.
+# 4.1.0: PlainOSD-Profile (Vorlagen, Hotkey Alt+P, Live-Editor, "Gilt fuer" per Fensterliste/
                      #        Dateidialog/Bibliothek, Automatik ueber laufende Prozesse), Website-Demo mit Profilzeile.
 $prev_4_0_5 = ""  # 4.0.5: AMD-GPU-Auslastung aus dem 3D-Engine-Zaehler (Taskmanager-Metrik) statt der ADL-Momentaufnahme
 $prev_4_0_4 = ""  # 4.0.4: PlainOSD-Reiter: Farbwaehler nach Klick in der Vorschau neben dem Overlay

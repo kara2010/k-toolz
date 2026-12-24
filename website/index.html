@@ -75,7 +75,7 @@
         "@type": "SoftwareApplication",
         "@id": "https://lumora-streaming.de/#app",
         "name": "Lumora",
-        "softwareVersion": "4.1.0",
+        "softwareVersion": "4.1.1",
         "operatingSystem": "Windows 10, Windows 11",
         "applicationCategory": "GameApplication",
         "license": "https://www.gnu.org/licenses/agpl-3.0.html",
@@ -1054,8 +1054,21 @@
     <div class="changelog">
       <div class="release">
         <div class="release-head">
-          <span class="release-ver">4.1.0</span>
+          <span class="release-ver">4.1.1</span>
           <span class="release-tag">aktuell</span>
+        </div>
+        <ul>
+          <li><strong>K-Toolz</strong> – nach einem Update zeigt K-Toolz beim ersten Start einmal, was sich geändert hat.</li>
+          <li><strong>StreamToFriend</strong> – der Verbindungsaufbau zu deinem PC lässt sich per HTTPS verschlüsseln; das kostenlose Zertifikat kommt automatisch von Let's Encrypt. Fällt der Grafiktreiber aus, startet der Stream selbst neu, und kurze WLAN-Aussetzer werden überbrückt. Player und Freigabe-Fenster gibt es auf Englisch.</li>
+          <li><strong>StutterHunter</strong> – die Ursache eines Rucklers wird treffsicherer erkannt, weil alle Messwerte im Gleichtakt laufen. Bei zwei Grafikkarten zählt die, auf der das Spiel läuft. Die Werkbank ist komplett auf Englisch verfügbar und mit Tastatur und Gamepad bedienbar.</li>
+          <li><strong>PlainOSD</strong> – genauere FPS- und Sensorwerte, zum Beispiel Auslastung und Speicher jeder einzelnen Grafikkarte. Wird ein laufendes Programm mit einem Profil verknüpft, wechselt das Overlay sofort.</li>
+          <li><strong>WheelToPad</strong> – Lenkrad und separate Pedale arbeiten im Spiel zusammen. Ein Knopf kann den Stick in jede Richtung drücken, und die Guide-Taste lässt sich belegen.</li>
+          <li><strong>Launcher</strong> – die Spielzeit bleibt auch erhalten, wenn der PC während des Spielens herunterfährt. Startoptionen und „Als Administrator“ wirken auch bei Verknüpfungen, und Spiele mit Umlauten oder Akzenten finden besser ihr Cover.</li>
+        </ul>
+      </div>
+      <div class="release">
+        <div class="release-head">
+          <span class="release-ver">4.1.0</span>
         </div>
         <ul>
           <li><strong>PlainOSD-Profile</strong> – mehrere OSD-Einstellungen mit eigenem Design, eigenen Farben, eigener Position und eigenen Werten speichern – aus Vorlagen wie „Nur FPS“, „Ruckler-Suche“, „Hitze im Blick“ oder „Alles“ – und per Klick, Hotkey (Alt+P, auch als Gamepad-Kombination) oder im Live-Editor am Overlay wechseln.</li>
@@ -1091,6 +1104,7 @@
           <li><strong>Live-Editor und Einstellungen im Gleichschritt</strong> – der Editor im Spiel kann alles, was der Reiter kann – Design, Position, Größe, Deckkraft, Werte, Reihenfolge, Form, Schrift, Darstellung, Palette und Farben – und beide bleiben immer auf demselben Stand. Der Reiter ist in sieben Karten gegliedert, Menüs zeigen beim Überfahren eine Vorschau im Overlay.</li>
         </ul>
       </div>
+      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.2</span>
@@ -1101,7 +1115,6 @@
           <li><strong>Schnellerer Verbindungsaufbau</strong> – Zuschauer bekommen nur noch Adressen angeboten, die sie auch erreichen können.</li>
         </ul>
       </div>
-      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.1</span>
@@ -1565,7 +1578,7 @@
       </div>
       </div><!-- /#changelogRest -->
     </div>
-    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Ältere Versionen anzeigen (43)</button>
+    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Ältere Versionen anzeigen (44)</button>
   </div>
 </section>
 
@@ -1982,7 +1995,7 @@
     if (!rest || !btn) return;
     var open = rest.classList.toggle('open');
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    btn.textContent = open ? 'Weniger anzeigen' : 'Ältere Versionen anzeigen (43)';
+    btn.textContent = open ? 'Weniger anzeigen' : 'Ältere Versionen anzeigen (44)';
   }
 
   function toggleFeatures() {
