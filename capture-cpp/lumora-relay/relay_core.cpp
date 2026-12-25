@@ -107,6 +107,8 @@ struct RelayCore::Session {
     int h264Pt = -1;                // H.264-PT aus dem Offer (Fallback-Ziel; -1 = Browser kann kein H.264)
     std::atomic<uint32_t> pli{ 0 }; // PLI/FIR-Anfragen des Zuschauers (libdatachannel-Thread)
     uint32_t keySent = 0;           // Keyframes seit Toroeffnung
+    uint32_t pliAtKey = 0;          // PLI-Stand beim letzten Keyframe
+    uint32_t pliStreak = 0;         // Keyframe-Abstaende in Folge, in denen der Zuschauer ein Keyframe angefordert hat
     bool fallback = false;          // bereits von AV1 auf H.264 umgeschaltet
     uint32_t pliLogged = 0;         // letzter gemeldeter PLI-Stand (Diagnosezeile 1x je Anstieg)
     std::atomic<bool> connected{ false };   // PeerConnection war mindestens einmal "connected"
@@ -565,6 +567,7 @@ static bool av1HasSeqHdr(const uint8_t* d, size_t n) {
     return false;
 }
 
+static const uint32_t kWaechterFolge = 5;   // so viele Keyframe-Abstaende in Folge mit Keyframe-Anfrage -> H.264
 void RelayCore::sendVideoAuAv1(const uint8_t* tu, size_t len, uint64_t pts90k) {
     bool key = av1HasSeqHdr(tu, len);
     std::lock_guard<std::mutex> lk(mx_);
@@ -585,14 +588,22 @@ void RelayCore::sendVideoAuAv1(const uint8_t* tu, size_t len, uint64_t pts90k) {
     }
     for (auto& s : sessions_) {
         if (!s->vAv1 || !s->video || !s->video->isOpen() || !s->vCfg) continue;
-        if (s->vFirst) { if (!key) continue; s->vFirst = false; s->openedMs = nowMs(); s->keySent = 0; }   // sauberer Einstieg am Keyframe
+        if (s->vFirst) { if (!key) continue; s->vFirst = false; s->openedMs = nowMs(); s->keySent = 0; s->pliStreak = 0; s->pliAtKey = s->pli.load(); }   // sauberer Einstieg am Keyframe
         if (!s->gateLogged) { s->gateLogged = true; printf("relay: %s AV1 erstes Keyframe durchgelassen (%zu Bytes)\n", s->id.substr(0, 6).c_str(), len); }
-        if (key) ++s->keySent;
-        // AV1-Waechter: >= 3 Keyframes zugestellt und trotzdem >= 6 Keyframe-Anfragen in den
-        // ersten 15 s -> der Zuschauer kann diesen AV1-Strom nicht dekodieren. Normale
-        // Paketverluste erzeugen vereinzelte PLIs, nie diese Dichte direkt nach dem Start.
+        // AV1-Waechter: Wer diesen AV1-Strom nicht dekodieren kann, fordert PAUSENLOS Keyframes an -
+        // also in jedem Keyframe-Abstand aufs Neue. Darum zaehlt die ununterbrochene Folge solcher
+        // Abstaende (kWaechterFolge), nicht die Summe der Anfragen. Die Summe war falsch (Protokoll
+        // 25.12.2026): Anfragen werden hier nur gezaehlt, nicht beantwortet; der Browser wiederholt sie
+        // bis zum naechsten regulaeren Keyframe mehrmals je Sekunde. Ein Decoder-Anlauf (4 Anfragen in
+        // einer Sekunde) und zwei Verlustschuebe Sekunden spaeter ergaben 6 - bei einem Zuschauer, der
+        // dazwischen 45-60 Bilder/s dekodierte. Solche Vorfaelle haben Pausen, ein defekter Decoder nicht.
         uint32_t pli = s->pli.load();
-        if (!s->fallback && s->h264Pt >= 0 && s->keySent >= 3 && pli >= 6 && nowMs() - s->openedMs <= 15000) {
+        if (key) {
+            ++s->keySent;
+            if (s->keySent > 1) s->pliStreak = pli > s->pliAtKey ? s->pliStreak + 1 : 0;
+            s->pliAtKey = pli;
+        }
+        if (!s->fallback && s->h264Pt >= 0 && s->pliStreak >= kWaechterFolge && nowMs() - s->openedMs <= 15000) {
             fallbackToH264(*s);
             continue;
         }
@@ -638,8 +649,8 @@ static size_t av1SplitBeforeTileData(const uint8_t* d, size_t n) {
 // nummer und Zeitstempel laufen weiter; das Keyframe-Tor schliesst sich wieder, bis das
 // erste H.264-IDR da ist (der Capture faehrt H.264 ueber codecDemand bedarfsgesteuert hoch).
 void RelayCore::fallbackToH264(Session& s) {
-    printf("relay: %s AV1-WAECHTER: %u Keyframes zugestellt, trotzdem %u Keyframe-Anfragen in %lld ms - Zuschauer dekodiert kein AV1 -> Fallback auf H.264 (PT %d)\n",
-           s.id.substr(0, 6).c_str(), s.keySent, s.pli.load(), (long long)(nowMs() - s.openedMs), s.h264Pt);
+    printf("relay: %s AV1-WAECHTER: %u Keyframes zugestellt, Keyframe-Anfragen in %u Abstaenden in Folge (gesamt %u, %lld ms) - Zuschauer dekodiert kein AV1 -> Fallback auf H.264 (PT %d)\n",
+           s.id.substr(0, 6).c_str(), s.keySent, s.pliStreak, s.pli.load(), (long long)(nowMs() - s.openedMs), s.h264Pt);
     auto old = s.vCfg;
     auto cfg = make_shared<rtc::RtpPacketizationConfig>(old->ssrc, old->cname, (uint8_t)s.h264Pt, rtc::H264RtpPacketizer::ClockRate);
     cfg->sequenceNumber = old->sequenceNumber; cfg->timestamp = old->timestamp; cfg->startTimestamp = old->startTimestamp;
@@ -649,7 +660,7 @@ void RelayCore::fallbackToH264(Session& s) {
     pk->addToChain(make_shared<rtc::RtcpNackResponder>(kNackHistory));
     s.video->setMediaHandler(pk);
     s.vCfg = cfg;
-    s.fallback = true; s.vAv1 = false; s.vFirst = true; s.gateLogged = false; s.keySent = 0;
+    s.fallback = true; s.vAv1 = false; s.vFirst = true; s.gateLogged = false; s.keySent = 0; s.pliStreak = 0;
 }
 
 // Je Zuschauer eine Zeile. "wartet-auf-Keyframe" ist der entscheidende Zustand: steht ein
