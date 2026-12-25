@@ -315,11 +315,36 @@
     volIcon.textContent = v.muted ? '🔊' : (vol === 0 ? '🔇' : (vol < 0.5 ? '🔉' : '🔊'))
     soundHint.classList.toggle('show', _connected && v.muted)
   }
+  // --- Ereignisprotokoll des <video> (Diagnose fuers Streamer-Protokoll, Zeile "E...") ---
+  // Der Player pausiert nie selbst; trotzdem meldete das Handy zweimal "pausiert" kurz nach dem Start
+  // (Protokolle 25.12.2026). Festgehalten wird, WANN der Browser was meldet, jeweils mit Zehntelsekunden
+  // seit der Stream-Zuweisung: m = Metadaten, P = play, g = playing (Bild laeuft), p = pause, w = waiting,
+  // s = stalled, e = emptied (neuer Ladevorgang), x = ended, A/W = Stream neu angehaengt (Anzeige-Waechter /
+  // Pausen-Reaktion), R = play() abgelehnt (N = nicht erlaubt, A = durch Pause abgebrochen, L = durch neuen
+  // Ladevorgang abgebrochen, O = anderes). Hinter "p" steht der Zustand in diesem Moment:
+  // sichtbar, Fokus, Nutzeraktion erfolgt (je 1/0) und readyState.
+  var _ev = { t0: 0, t: [], ges: 0, zuletzt: false }
+  function evNeu() { _ev.t0 = Date.now(); _ev.t = []; _ev.ges = 0; _ev.zuletzt = false }
+  function ev(k, zusatz) { if (_ev.t0 && _ev.t.length < 80) _ev.t.push(k + Math.round((Date.now() - _ev.t0) / 100) + (zusatz || '')) }
+  function evOffen() { return _ev.t.length > _ev.ges }
+  function evZeile() {   // naechste noch nicht gemeldete Ereignisse, hoechstens 40 Zeichen (Grenze im Streamer)
+    var z = 'E'
+    while (_ev.ges < _ev.t.length && z.length + _ev.t[_ev.ges].length <= 40) z += _ev.t[_ev.ges++]
+    return z
+  }
+  ;[['loadedmetadata', 'm'], ['play', 'P'], ['playing', 'g'], ['waiting', 'w'], ['stalled', 's'], ['emptied', 'e'], ['ended', 'x']].forEach(function (a) {
+    v.addEventListener(a[0], function () { ev(a[1]) })
+  })
+  v.addEventListener('pause', function () {
+    var ua = navigator.userActivation
+    ev('p', ':' + (document.visibilityState === 'visible' ? 1 : 0) + (document.hasFocus && document.hasFocus() ? 1 : 0) + (ua ? (ua.hasBeenActive ? 1 : 0) : '-') + v.readyState)
+  })
   // Wiedergabe starten. Verweigert der Browser den Ton (keine Nutzeraktion), stumm weiter statt stehen
   // bleiben: ein pausiertes <video> zeigt ein Standbild, waehrend im Hintergrund alles normal ankommt.
   function abspielen() {
     var p = v.play()
     if (p && p.catch) p.catch(function (e) {
+      ev('R' + (!e ? 'O' : e.name === 'NotAllowedError' ? 'N' : e.name !== 'AbortError' ? 'O' : /pause/i.test(e.message || '') ? 'A' : /load/i.test(e.message || '') ? 'L' : 'O'))
       if (v.muted || !e || e.name !== 'NotAllowedError') return
       v.muted = true; v.play().catch(function () {}); applyVol()
     })
@@ -693,7 +718,10 @@
           fps: inb.framesPerSecond != null ? inb.framesPerSecond : null,
           // Diagnose (Streamer-Log qos-diag): Software-Dekodierung von AV1 sieht wie Netzverlust aus -
           // ohne Decoder-Angabe ist eine Ruckel-Ursache beim Zuschauer nicht von der Strecke zu trennen.
-          dec: (++_qosNr % 2 === 0) ? tonZeile(s, qosPc) : inb.decoderImplementation || (_diag + (v.muted ? ' stumm' : ' ton') + (bufZiel() !== _bufMs ? ' puffer' + bufZiel() : '')), hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
+          // Wechsel: Kurzangabe / Ton-Messwerte; stehen noch nicht gemeldete <video>-Ereignisse an, ersetzt die
+          // Ereigniszeile jede zweite Kurzangabe (die erste Meldung einer Verbindung traegt damit den Startablauf).
+          dec: (++_qosNr % 2 === 0) ? tonZeile(s, qosPc) : (evOffen() && !_ev.zuletzt) ? (_ev.zuletzt = true, evZeile())
+            : (_ev.zuletzt = false, inb.decoderImplementation || (_diag + (v.muted ? ' stumm' : ' ton') + (bufZiel() !== _bufMs ? ' puffer' + bufZiel() : ''))), hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
           w: inb.frameWidth || 0, h: inb.frameHeight || 0, rtt: rtt,
           ps: v.paused, ct: Math.round((cur.ct - _qosPrev.ct) * 1000),   // laeuft die ANZEIGE weiter? (Standbild trotz voller Datenrate)
         }) }).catch(function () {})
@@ -895,7 +923,7 @@
       // sofort abspielen statt erst beim ersten dekodierten Bild: das <video> ist dann von Beginn an
       // im Zustand "spielt" (gemessen 25.12.2026), ein verweigerter Ton faellt sofort auf.
       stream.addTrack(e.track)
-      if (v.srcObject !== stream) { v.srcObject = stream; abspielen() }
+      if (v.srcObject !== stream) { evNeu(); v.srcObject = stream; abspielen() }
       // Vom Streamer eingestellten Jitter-Puffer anwenden (siehe applyBuffer).
       applyBuffer(e.receiver)
     }
@@ -1136,11 +1164,31 @@
       if (window._pc !== pc || v.currentTime !== ct || n == null || n - _anz.dek < 10) return   // kommt nichts an, ist es kein Anzeigefehler
       _anz.stufe++; _anz.seit = Date.now(); _anz.dek = null; _diag += ' A' + _anz.stufe
       console.warn('[anzeige] Bild steht trotz dekodierter Frames -> Stufe ' + _anz.stufe)
-      if (_anz.stufe === 1) { var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen(); return }
+      if (_anz.stufe === 1) { ev('A'); var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen(); return }
       if (_anz.stufe === 3) try { sessionStorage.setItem('ktoolzForceH264', '1') } catch (e) {}
       retry()
     })
   }, 500)
+  // --- Unerwartete Pause in den ersten Sekunden: sofort reagieren -------------------------------------
+  // Gemessen 25.12.2026 (zweimal, Handy): der Browser pausiert das <video> rund 0,5 s nach dem Start. Der
+  // Watchdog rief erst bis zu 4 s spaeter play(); danach stand die Anzeige trotz 60 dekodierter Bilder je
+  // Sekunde weiter, bis der Anzeige-Waechter den Stream neu anhaengte - zusammen rund 5,5 s Standbild, in
+  // denen auch kein Ton lief. WARUM der Browser pausiert, ist nicht bekannt (siehe Ereignisprotokoll).
+  // Hier wird derselbe Schritt, der beide Male half, sofort ausgefuehrt: Stream neu anhaengen und
+  // abspielen. Hoechstens 2-mal je Verbindung und nur in den ersten 15 s; alles danach (Anruf, ein anderes
+  // Programm uebernimmt den Ton) bleibt wie bisher dem 4-s-Watchdog ueberlassen.
+  var _pw = { pc: null, n: 0 }
+  v.addEventListener('pause', function () {
+    var pc = window._pc
+    if (!pc || pc.connectionState !== 'connected' || document.visibilityState !== 'visible' || _halt || retrying || !v.srcObject) return
+    if (_pw.pc !== pc) { _pw.pc = pc; _pw.n = 0 }
+    if (_pw.n >= 2 || !_ev.t0 || Date.now() - _ev.t0 > 15000) return
+    _pw.n++; _diag += ' W' + _pw.n
+    setTimeout(function () {
+      if (window._pc !== pc || !v.paused || !v.srcObject) return
+      ev('W'); var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen()
+    }, 0)
+  })
   var _wdFrames = -1, _wdStall = 0
   window._wdStarted = Date.now()
   setInterval(function () {
