@@ -852,7 +852,11 @@
       }
     } catch (e) { console.log('[codec] Faehigkeits-Check nicht verfuegbar:', e && e.message) }
     pc.ontrack = function (e) {
-      stream.addTrack(e.track); v.srcObject = stream
+      // Den Stream dem <video> nur EINMAL zuweisen (frueher je Spur, also zweimal direkt nacheinander) und
+      // sofort abspielen statt erst beim ersten dekodierten Bild: das <video> ist dann von Beginn an
+      // im Zustand "spielt" (gemessen 25.12.2026), ein verweigerter Ton faellt sofort auf.
+      stream.addTrack(e.track)
+      if (v.srcObject !== stream) { v.srcObject = stream; abspielen() }
       // Vom Streamer eingestellten Jitter-Puffer anwenden (siehe applyBuffer).
       applyBuffer(e.receiver)
     }
@@ -985,12 +989,10 @@
   // Ton-Aufforderung. WICHTIG: das Stummschalten passiert ASYNCHRON im catch –
   // applyVol() muss dort NACH v.muted=true erneut laufen, sonst erscheint der
   // "Tippen fuer Ton"-Hinweis nie (genau der frueher fehlende Fall).
+  // EIN Startweg (abspielen): stumm nur, wenn der Browser den Ton verweigert. Frueher schaltete dieser
+  // Handler bei JEDEM Fehler von play() stumm, auch bei einem bloss abgebrochenen Ladevorgang.
   v.addEventListener('loadedmetadata', function () {
-    v.play().catch(function () {
-      v.muted = true
-      v.play().catch(function () {})
-      applyVol()
-    })
+    if (v.paused) abspielen()
     applyVol()   // Icon (🔊/🔇) an den tatsaechlichen Zustand angleichen
   })
   // Sicherheitsnetz: JEDE Mute-/Lautstaerke-Aenderung (egal woher) aktualisiert
