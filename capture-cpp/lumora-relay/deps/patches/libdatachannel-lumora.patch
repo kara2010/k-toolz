@@ -242,6 +242,22 @@ index b2e7877..caf4f7b 100644
  	} else {
  		return fragmentObu(data);
  	}
+diff --git a/src/impl/dtlssrtptransport.cpp b/src/impl/dtlssrtptransport.cpp
+index 24f7383..10a38cc 100644
+--- a/src/impl/dtlssrtptransport.cpp
++++ b/src/impl/dtlssrtptransport.cpp
+@@ -357,7 +357,10 @@ void DtlsSrtpTransport::postHandshake() {
+ 
+ 	outbound.ssrc.type = ssrc_any_outbound;
+ 	outbound.key = mIsClient ? mClientSessionKey.data() : mServerSessionKey.data();
+-	outbound.window_size = 1024;
++	// LUMORA-PATCH: Fenster fuer erneut gesendete Pakete. Mit 1024 lehnte srtp_protect jede
++	// Paketwiederholung (NACK) ab, die mehr als 1024 Pakete zurueckliegt - bei 25 Mbit/s sind das
++	// nur etwa 0,4 s. Der Nachsende-Speicher des Relays haelt 4096 Pakete; das Fenster muss groesser sein.
++	outbound.window_size = 8192;
+ 	outbound.allow_repeat_tx = true;
+ 	outbound.next = nullptr;
+ 
 diff --git a/src/impl/peerconnection.cpp b/src/impl/peerconnection.cpp
 index c9eefca..1588b27 100644
 --- a/src/impl/peerconnection.cpp
@@ -261,4 +277,27 @@ index c9eefca..1588b27 100644
 +
  	mProcessor.enqueue(&PeerConnection::trigger<Description>, shared_from_this(),
  	                   &localDescriptionCallback, std::move(description));
+ }
+diff --git a/src/rtcpnackresponder.cpp b/src/rtcpnackresponder.cpp
+index 4d810ff..a6d789e 100644
+--- a/src/rtcpnackresponder.cpp
++++ b/src/rtcpnackresponder.cpp
+@@ -46,9 +46,16 @@ void RtcpNackResponder::incoming(message_vector &messages, const message_callbac
+ 				                              newMissingSeqenceNumbers.end());
+ 			}
+ 
++			// LUMORA-PATCH: ein nicht mehr sendbares Paket darf die uebrigen derselben Anforderung
++			// nicht mitreissen. Die Liste ist aufsteigend sortiert - scheiterte das aelteste, wurde
++			// vorher keines der neueren nachgeliefert, solange der Empfaenger es weiter anforderte.
+ 			for (auto sequenceNumber : missingSequenceNumbers)
+-				if (auto packet = mStorage->get(sequenceNumber))
+-					send(packet);
++				if (auto packet = mStorage->get(sequenceNumber)) {
++					try {
++						send(packet);
++					} catch (const std::exception &) {
++					}
++				}
+ 		}
+ 	}
  }

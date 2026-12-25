@@ -346,18 +346,44 @@
   // bei zappelnder Leitung. Regelmaessig neu geholt, damit eine Regler-Aenderung
   // auch bereits verbundene Zuschauer live erreicht (ohne Neuladen).
   var _bufMs = 120
-  function applyBuffer(receiver) {
-    try { receiver.playoutDelayHint = _bufMs / 1000 } catch (err) {}
-    try { receiver.jitterBufferTarget = _bufMs } catch (err) {}
+  // Bei Paketverlust braucht eine Nachlieferung laenger, als der kleine Puffer wartet: die Bilder
+  // kommen dann in Schueben und werden groesstenteils uebersprungen (gemessen bei 15 % Verlust:
+  // 10-18 statt 48-52 Bilder/s). Deshalb den Puffer anheben, solange Pakete nachgefordert werden,
+  // und 30 s nach der letzten Nachforderung ueber 4 s in kleinen Schritten zurueck auf den Wert des
+  // Streamers (in einem Schritt zurueck gab einen sichtbaren Sprung von rund 170 ms - gemessen).
+  var BUF_HALTEN = 30000, BUF_VERLUST = 400, _verlustAt = 0, _bufZiel = 0, _nackAlt = -1, _nackPc = null
+  function bufZiel() {
+    var hoch = Math.max(_bufMs, BUF_VERLUST), t = Date.now() - _verlustAt
+    if (!_verlustAt || t >= BUF_HALTEN + 4000) return _bufMs
+    return t < BUF_HALTEN ? hoch : Math.round(hoch - (hoch - _bufMs) * (t - BUF_HALTEN) / 4000)
   }
+  function applyBuffer(receiver) {
+    var z = bufZiel()
+    try { receiver.playoutDelayHint = z / 1000 } catch (err) {}
+    try { receiver.jitterBufferTarget = z } catch (err) {}
+  }
+  function applyBufferAll() {
+    _bufZiel = bufZiel()
+    if (window._pc) window._pc.getReceivers().forEach(function (rc) { if (rc.track && rc.track.kind === 'video') applyBuffer(rc) })
+  }
+  setInterval(function () {
+    var pc = window._pc
+    if (!pc || pc.connectionState !== 'connected') return
+    pc.getStats().then(function (st) {
+      var n = -1
+      st.forEach(function (r) { if (r.type === 'inbound-rtp' && r.kind === 'video') n = r.nackCount || 0 })
+      if (n < 0 || window._pc !== pc) return
+      if (pc === _nackPc && n - _nackAlt >= 3) _verlustAt = Date.now()   // einzelne Nachforderungen (Reihenfolge) zaehlen nicht
+      _nackPc = pc; _nackAlt = n
+      if (bufZiel() !== _bufZiel) applyBufferAll()
+    }).catch(function () {})
+  }, 500)
   function refreshBuffer() {
     if (RELAY && !RELAY.id) return   // Mitglied noch nicht aufgeloest (macht connect())
     fetch(RELAY ? relayUrl('cfg') : '/cfg', { cache: 'no-store' }).then(function (r) { return r.json() }).then(function (c) {
       if (!c || typeof c.buffer !== 'number' || c.buffer === _bufMs) return
       _bufMs = c.buffer
-      if (window._pc) window._pc.getReceivers().forEach(function (rc) {
-        if (rc.track && rc.track.kind === 'video') applyBuffer(rc)
-      })
+      applyBufferAll()
     }).catch(function () {})
   }
   refreshBuffer()                 // initialen Wert holen (vor dem ersten Track)
@@ -665,7 +691,7 @@
           fps: inb.framesPerSecond != null ? inb.framesPerSecond : null,
           // Diagnose (Streamer-Log qos-diag): Software-Dekodierung von AV1 sieht wie Netzverlust aus -
           // ohne Decoder-Angabe ist eine Ruckel-Ursache beim Zuschauer nicht von der Strecke zu trennen.
-          dec: inb.decoderImplementation || (_diag + (v.muted ? ' stumm' : ' ton')), hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
+          dec: inb.decoderImplementation || (_diag + (v.muted ? ' stumm' : ' ton') + (bufZiel() !== _bufMs ? ' puffer' + bufZiel() : '')), hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
           w: inb.frameWidth || 0, h: inb.frameHeight || 0, rtt: rtt,
           ps: v.paused, ct: Math.round((cur.ct - _qosPrev.ct) * 1000),   // laeuft die ANZEIGE weiter? (Standbild trotz voller Datenrate)
         }) }).catch(function () {})

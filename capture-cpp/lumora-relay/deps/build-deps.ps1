@@ -12,6 +12,9 @@
 #                                   + SSRC-Cache aus lokaler SDP (sonst kein NACK/PLI-Empfang)
 #                                   + Kette reisst nicht bei grossem Folge-OBU an der Paketgrenze,
 #                                   leb128 ohne Shift-UB (Pruefbericht StreamToFriend, Relay)
+#                                   + Paketwiederholung: SRTP-Sendefenster 8192 statt 1024 (sonst lehnt
+#                                   die Verschluesselung Nachlieferungen ab, die aelter als ~0,4 s sind)
+#                                   und ein abgelehntes Paket bricht die restliche Anforderung nicht ab
 #   libjuice-registry-mutex-leak.patch  Kernel-Handle-Leak je ICE-Mux-Session-Zyklus und im
 #                                   Fehlerpfad von acquire_registry
 # Die geklonten Quellen liegen NICHT im Repo (zu gross) - ohne diese Patches baut man einen
