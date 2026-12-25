@@ -1615,7 +1615,7 @@ static json runConnectivityTest() {
 // --- Tuersteher (Knock->Approve->Token, Logik 1:1; Freigabe-UI: doorman-list-Push) ---
 extern std::string doormanAccessKey();   // = g_accessKey (Gruppen-Modul weiter unten)
 extern std::string groupViewKey();       // = g_groupKey, leer ohne aktive Gruppe
-struct Knock { std::string name; ULONGLONG at = 0, deniedAt = 0; std::string status; };
+struct Knock { std::string name; ULONGLONG at = 0, deniedAt = 0; std::string status; ULONGLONG klickAt = 0; };
 static std::mutex g_doorMx;
 static std::map<std::string, Knock> g_knocks;              // vid -> Anfrage
 static std::map<std::string, ULONGLONG> g_prevGrants;      // 15-Min-Karenz nach Stream-Neustart
@@ -1798,29 +1798,72 @@ static void bcSyncDoorman() {   // pending-Anfragen ans Freigabefenster; zeigen 
     }
     sendToUi("doorman-list", pend);   // Haupt-UI weiter mitinformieren
 }
-static std::string bcApproveGate(const std::string& vid, const std::string& nameRaw) {
-    if (!vidGueltig(vid)) return "denied";   // nur [a-zA-Z0-9]{1,32} - landet in Einstellungen und UI-Listen
+// Kennung fuers Protokoll: nur die ersten vier Zeichen (reicht zum Unterscheiden, der Name bleibt draussen).
+static std::string bcVidKurz(const std::string& vid) { return vid.empty() ? "ohne Kennung" : "Kennung " + vid.substr(0, 4) + ".."; }
+// Protokollzeile zur Beitrittskontrolle. 'art' stammt aus bcApproveGate/bcZutrittPruefen. Zustaende, die
+// der Player im Sekundentakt wiederholt (warten, abgewiesen), erscheinen je Kennung hoechstens alle 10 Minuten.
+static void bcTuerLog(const std::string& vid, const std::string& art) {
+    if (art.empty() || art == "wartet" || art == "gruppe") return;   // wartet = schon gemeldete Anfrage; Gruppe hat ihre eigene Zeile
+    std::string text; bool selten = true;
+    if (art == "wartet-neu") { text = "Anfrage wartet auf Freigabe - Freigabe-Fenster angefordert"; selten = false; }
+    else if (art == "wartet-ohne-namen") text = "Anfrage wartet auf Freigabe - ohne Namen, kein Freigabe-Fenster";
+    else if (art.rfind("freigegeben:", 0) == 0) { text = "Zutritt nach Freigabe - Anfrage " + art.substr(12) + " ms nach dem Klick"; selten = false; }
+    else if (art == "schon-freigegeben") { text = "Zutritt - in diesem Stream bereits freigegeben"; selten = false; }
+    else if (art == "stammgast") { text = "Zutritt als Stammgast"; selten = false; }
+    else if (art == "karenz") { text = "Zutritt in der 15-Minuten-Karenz"; selten = false; }
+    else if (art == "abgelehnt") text = "abgewiesen - abgelehnt (60 s Sperre)";
+    else if (art == "gesperrt") text = "abgewiesen - dauerhaft gesperrt";
+    else if (art == "ungueltig") text = "abgewiesen - ungueltige Kennung";
+    else if (art == "kein-nachweis") text = "abgewiesen - kein gueltiger Nachweis der Vermittlung";
+    else text = art;
+    if (selten) {
+        static std::mutex mx; static std::map<std::string, ULONGLONG> zuletzt;
+        std::lock_guard<std::mutex> lk(mx);
+        // Abweisungen ohne gepruefte Kennung zaehlen gemeinsam; insgesamt hoechstens 64 verschiedene Eintraege
+        // je 10 Minuten, damit wechselnde Kennungen das Protokoll nicht fluten koennen.
+        ULONGLONG now = GetTickCount64();
+        std::string k = (art == "kein-nachweis" || art == "ungueltig" ? std::string() : vid.substr(0, 32)) + "|" + art;
+        auto z = zuletzt.find(k);
+        if (z != zuletzt.end() && now - z->second < 10 * 60 * 1000ull) return;
+        if (z == zuletzt.end() && zuletzt.size() >= 64) {
+            for (auto e = zuletzt.begin(); e != zuletzt.end();) e = (now - e->second >= 10 * 60 * 1000ull) ? zuletzt.erase(e) : std::next(e);
+            if (zuletzt.size() >= 64) return;
+        }
+        zuletzt[k] = now;
+    }
+    bcLogStream("tuer: " + text + " (" + bcVidKurz(vid) + ")");
+}
+static std::string bcApproveGate(const std::string& vid, const std::string& nameRaw, std::string* art = nullptr) {
+    auto A = [&](const char* a) { if (art) *art = a; };
+    if (!vidGueltig(vid)) { A("ungueltig"); return "denied"; }   // nur [a-zA-Z0-9]{1,32} - landet in Einstellungen und UI-Listen
     json s = loadSettings();
-    if (jv(s, "streamBanned", json::object()).contains(vid)) return "banned";     // dauerhaft gesperrt
-    if (jv(s, "streamRegulars", json::object()).contains(vid)) return "granted";  // Stammgast
+    if (jv(s, "streamBanned", json::object()).contains(vid)) { A("gesperrt"); return "banned"; }     // dauerhaft gesperrt
+    if (jv(s, "streamRegulars", json::object()).contains(vid)) { A("stammgast"); return "granted"; }  // Stammgast
     std::lock_guard<std::mutex> lk(g_doorMx);
     auto it = g_knocks.find(vid);
-    if (it != g_knocks.end() && it->second.status == "granted") return "granted";
+    if (it != g_knocks.end() && it->second.status == "granted") {
+        if (art) {   // erste Anfrage nach dem Klick: Abstand zum Klick festhalten (danach "schon freigegeben")
+            if (it->second.klickAt) { *art = "freigegeben:" + std::to_string(GetTickCount64() - it->second.klickAt); it->second.klickAt = 0; }
+            else *art = "schon-freigegeben";
+        }
+        return "granted";
+    }
     auto pg = g_prevGrants.find(vid);                                   // 15-Min-Karenz
     if (pg != g_prevGrants.end() && GetTickCount64() - pg->second < 15 * 60 * 1000ull) {
         std::string gn = utf8Kuerzen(nameRaw, 24);
         g_knocks[vid] = { gn.empty() ? "Gast" : gn, GetTickCount64(), 0, "granted" };
+        A("karenz");
         return "granted";
     }
     if (it != g_knocks.end() && it->second.status == "denied") {        // 60s-Ablehnungs-Cooldown
-        if (GetTickCount64() - it->second.deniedAt < 60000) return "denied";
+        if (GetTickCount64() - it->second.deniedAt < 60000) { A("abgelehnt"); return "denied"; }
         g_knocks.erase(it); it = g_knocks.end();
     }
     std::string nm = utf8Kuerzen(nameRaw, 24);   // Zeichen statt Bytes, ungueltiges UTF-8/Steuerzeichen raus
     size_t a = nm.find_first_not_of(' '); if (a == std::string::npos) nm.clear(); else { size_t b = nm.find_last_not_of(' '); nm = nm.substr(a, b - a + 1); }
-    if (nm.empty()) return "pending";                                   // ohne Namen KEIN Popup (nur Link geoeffnet)
-    if (it == g_knocks.end()) { g_knocks[vid] = { nm, GetTickCount64(), 0, "pending" }; }
-    else if (it->second.status == "pending" && it->second.name != nm) it->second.name = nm;
+    if (nm.empty()) { A("wartet-ohne-namen"); return "pending"; }       // ohne Namen KEIN Popup (nur Link geoeffnet)
+    if (it == g_knocks.end()) { g_knocks[vid] = { nm, GetTickCount64(), 0, "pending" }; A("wartet-neu"); }
+    else { A("wartet"); if (it->second.status == "pending" && it->second.name != nm) it->second.name = nm; }
     PostMessageW(g_hwnd, WM_SHELL_DOORSYNC, 0, 0);   // Fenster-Erstellung+Sync im UI-Thread
     return "pending";
 }
@@ -1830,15 +1873,17 @@ static std::string bcApproveGate(const std::string& vid, const std::string& name
 //    Zutrittsgrenze - keine Einzelfreigabe; dauerhaft gesperrte Kennungen bleiben draussen.
 //  - mit dem Einzelstream-Schluessel: Einzelfreigabe je Person wie bisher.
 static int bcZutrittPruefen(const std::string& body, const std::string& sig2, const std::string& ts,
-                            const std::string& vid, const std::string& name, std::string& grund, bool& ueberGruppe) {
+                            const std::string& vid, const std::string& name, std::string& grund, bool& ueberGruppe,
+                            std::string* art = nullptr) {
     ueberGruppe = bcVerifySigMit(groupViewKey(), body, sig2, ts, vid, name);
     if (ueberGruppe) {
-        if (vidGueltig(vid) && jv(loadSettings(), "streamBanned", json::object()).contains(vid)) { grund = "banned"; return 403; }
+        if (vidGueltig(vid) && jv(loadSettings(), "streamBanned", json::object()).contains(vid)) { if (art) *art = "gesperrt"; grund = "banned"; return 403; }
+        if (art) *art = "gruppe";
         grund = "granted";
         return 0;
     }
-    if (!bcVerifyDoormanSig(body, sig2, ts, vid, name)) { grund = "unauthorized"; return 401; }
-    grund = bcApproveGate(vid, name);
+    if (!bcVerifyDoormanSig(body, sig2, ts, vid, name)) { if (art) *art = "kein-nachweis"; grund = "unauthorized"; return 401; }
+    grund = bcApproveGate(vid, name, art);
     return grund == "granted" ? 0 : 403;
 }
 
@@ -1976,12 +2021,13 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
         }
         // Tuersteher: POST braucht HMAC-Nachweis der Vermittlung (?sig2=&ts=) + individuelle Freigabe (?vid=).
         if (isOffer && !local && jv(loadSettings(), "streamDoorman", false)) {
-            std::string grund; bool ueberGruppe = false;
-            int abl = bcZutrittPruefen(rq.body, queryRaw(rq.query, "sig2"), queryRaw(rq.query, "ts"), vid, nameDec, grund, ueberGruppe);
+            std::string grund, art; bool ueberGruppe = false;
+            int abl = bcZutrittPruefen(rq.body, queryRaw(rq.query, "sig2"), queryRaw(rq.query, "ts"), vid, nameDec, grund, ueberGruppe, &art);
+            bcTuerLog(vid, art);
             if (abl) { rs.status = abl; rs.body = grund; return rs; }
             if (ueberGruppe) bcLogStream("whep: Zutritt ueber den Gruppenraum (Raumcode statt Einzelfreigabe)");
             BC_LOCK; if (g_grantedIps.size() < 256) g_grantedIps.insert(rq.clientIp);
-        }
+        } else if (isOffer && !local) bcLogStream("tuer: Beitrittskontrolle aus - Zutritt ohne Freigabe (" + bcVidKurz(vid) + ")");
         if (isOffer && !local) {   // Diagnose: welche Adressfamilien bietet der Zuschauer an?
             bool hasV4 = false, hasV6 = false;
             std::string sum = bcSdpCandidateSummary(rq.body, hasV4, hasV6);
@@ -7584,16 +7630,20 @@ static json handleChannel(const std::string& channel, const json& args) {
         std::string vid = args[0].get<std::string>(), mode = args[1].get<std::string>();
         if (!vidGueltig(vid)) return false;
         std::string nm = "Gast";
+        long long gewartet = -1;   // ms von der ersten Anfrage bis zu dieser Entscheidung (-1 = keine offene Anfrage)
         // Sperrreihenfolge: g_doorMx nur fuer den Klopf-Eintrag, die Einstellungen danach OHNE g_doorMx
         // (vorher Einstellungs-Sperre unter g_doorMx genommen).
         { std::lock_guard<std::mutex> lk(g_doorMx);
           auto it = g_knocks.find(vid);
           if (it != g_knocks.end() && !it->second.name.empty()) nm = it->second.name;
           if (it != g_knocks.end()) {
-              if (mode == "allow" || mode == "always") it->second.status = "granted";
+              if (it->second.status == "pending") gewartet = (long long)(GetTickCount64() - it->second.at);
+              if (mode == "allow" || mode == "always") { it->second.status = "granted"; it->second.klickAt = GetTickCount64(); }
               else if (mode == "deny" || mode == "ban") { it->second.status = "denied"; it->second.deniedAt = GetTickCount64(); }
           }
         }
+        bcLogStream(std::string("tuer: Entscheidung \"") + (mode == "allow" ? "Zulassen" : mode == "always" ? "Immer zulassen" : mode == "deny" ? "Ablehnen" : mode == "ban" ? "Sperren" : "unbekannt")
+            + "\" (" + bcVidKurz(vid) + (gewartet >= 0 ? ", " + std::to_string(gewartet) + " ms nach der Anfrage" : ", ohne offene Anfrage") + ")");
         nm = utf8Kuerzen(nm, 24);
         if (mode == "always" || mode == "ban") {
             long long now = (long long)time(nullptr) * 1000;
@@ -8767,12 +8817,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         std::string testVid = "testvid" + std::to_string(GetTickCount64());   // nur [a-zA-Z0-9] (Schnittstelle vid)
         std::string mac = hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog");
         bool macOk = mac == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
-        std::string g1 = bcApproveGate(testVid, "");        // ohne Name -> pending, KEIN Eintrag
-        std::string g2 = bcApproveGate(testVid, "Testgast"); // mit Name -> pending + Anfrage
+        std::string a1, a2, a2b, a3, a3b, a4;                // Art je Schritt (Grundlage der Protokollzeilen)
+        std::string g1 = bcApproveGate(testVid, "", &a1);        // ohne Name -> pending, KEIN Eintrag
+        std::string g2 = bcApproveGate(testVid, "Testgast", &a2); // mit Name -> pending + Anfrage
+        bcApproveGate(testVid, "Testgast", &a2b);                 // Wiederholung derselben Anfrage
         json dec = handleChannel("doorman-decide", json::array({ testVid, "allow" }));
-        std::string g3 = bcApproveGate(testVid, "Testgast"); // nach allow -> granted
+        std::string g3 = bcApproveGate(testVid, "Testgast", &a3); // nach allow -> granted
+        bcApproveGate(testVid, "Testgast", &a3b);                 // spaetere Verbindung desselben Zuschauers
         json dec2 = handleChannel("doorman-decide", json::array({ testVid, "ban" }));
-        std::string g4 = bcApproveGate(testVid, "Testgast"); // nach ban -> banned
+        std::string g4 = bcApproveGate(testVid, "Testgast", &a4); // nach ban -> banned
+        for (const std::string& a : { a1, a1, a2, a2b, a3, a3b, a4, a4 }) bcTuerLog(testVid, a);   // Zeilen landen im Stream-Protokoll (Wiederholungen nur einmal)
+        bool artOk = a1 == "wartet-ohne-namen" && a2 == "wartet-neu" && a2b == "wartet" && a3.rfind("freigegeben:", 0) == 0 && a3b == "schon-freigegeben" && a4 == "gesperrt";
         handleChannel("doorman-remove", json::array({ "banned", testVid }));   // Settings sauber hinterlassen
         // Signatur v2 mit eigenem Schluessel (ohne laufenden Stream: g_accessKey direkt setzen)
         { BC_LOCK; g_accessKey = "0123456789abcdef0123456789abcdef"; }
@@ -8833,7 +8888,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             " urlDecode=" + ok(dec1) + " vid=" + ok(vidOk) + " utf8=" + ok(k1 && k2) + " jdump=" + ok(jd) + " linkServer=" + ok(linkOk) + " codeFormat=" + ok(codeOk) + " codeEingabe=" + ok(eingabeOk && eingabeFalsch) + " beitrittAbgelehnt=" + ok(joinFalsch) + "\n" +
             "zutritt: ohneGruppe=" + ok(zOhneGruppe) + " gruppe=" + ok(zGruppe) + " gruppeMitKennung=" + ok(zGruppeVid) + " einzellink=" + ok(zEinzel) +
             " fremderSchluessel=" + ok(zFremd) + " kennungGetauscht=" + ok(zTausch) + " gesperrt=" + ok(zGesperrt) + " jeRaumEigenerSchluessel=" + ok(zEintrag) +
-            " nachGruppenende=" + ok(zNachEnde) + "\n";
+            " nachGruppenende=" + ok(zNachEnde) + " protokollArt=" + ok(artOk) + "\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
         return 0;
