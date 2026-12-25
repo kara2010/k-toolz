@@ -29,9 +29,9 @@ static std::map<std::string, std::pair<std::string, ULONGLONG>> g_groups;   // c
 static std::mutex g_selfMx;                                         // schuetzt g_code/g_name/g_id
 static std::string g_code, g_name, g_id;
 
-// Gueltiger Raumcode: 6 Zeichen A-Z/2-9 (wie main.js).
+// Gueltiger Raumcode: 10 Zeichen A-Z/2-9 (neu, 2^50 Moeglichkeiten) oder 6 Zeichen (Raeume aelterer Apps).
 inline bool validCode(const std::string& c) {
-    if (c.size() != 6) return false;
+    if (c.size() != 10 && c.size() != 6) return false;
     for (char ch : c) if (!((ch >= 'A' && ch <= 'Z') || (ch >= '2' && ch <= '9'))) return false;
     return true;
 }

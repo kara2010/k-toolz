@@ -3413,6 +3413,19 @@ static std::string groupRelayUrl() {
     while (!u.empty() && (u.back() == ' ')) u.pop_back();
     return u.empty() ? GROUP_RELAY_DEFAULT : u;
 }
+// Raumcode aus einer Eingabe lesen: Gruppenlink (?code=), Einzelstream-Link (stream.php?s=) oder nackter
+// Code. 10 Zeichen (neu) oder 6 Zeichen (Raeume aelterer Apps); im nackten Code sind Leerzeichen und
+// Bindestriche erlaubt (abgetippt oder diktiert in Gruppen wie "TG7KP 2MX4Q"). "" = kein gueltiger Code.
+static std::string groupCodeAusEingabe(const std::string& eingabe) {
+    std::string raw = eingabe; for (auto& ch : raw) ch = (char)toupper((unsigned char)ch);
+    std::string nackt; for (char ch : raw) if (!isspace((unsigned char)ch) && ch != '-') nackt.push_back(ch);
+    std::smatch m; std::string code;
+    try {
+        if (std::regex_search(raw, m, std::regex("[?&](?:CODE|S)=([A-Z2-9]{10}|[A-Z2-9]{6})(?![A-Z0-9])"))) code = m[1];
+        else if (std::regex_match(nackt, m, std::regex("([A-Z2-9]{10}|[A-Z2-9]{6})"))) code = m[1];
+    } catch (const std::regex_error&) { return std::string(); }
+    return lulan::validCode(code) ? code : std::string();
+}
 // Beitritt per Link: Vermittlungsserver aus dem Link ermitteln. linkRelay bleibt leer, wenn der Text
 // kein Link ist oder auf den eigenen Server zeigt (gleicher Host; die beiden Produkt-Domains gelten als
 // derselbe Server - gleiche Docroot). Rueckgabe: Fehlercode oder "". Nur https (die Vermittlung
@@ -3606,7 +3619,7 @@ static json groupStart() {
     }
     for (int i = 0; i < 40 && bcActive() && bcBool("opening", true); ++i) Sleep(500);   // Router-Phase abwarten (linkV4/V6!)
     json empty = json::object();
-    json c = groupRelay("create", json::object(), &empty);
+    json c = groupRelay("create", { {"len", "10"} }, &empty);   // 10-Zeichen-Code anfordern (aeltere Vermittlungen liefern weiter 6)
     std::string code = (c.is_object() && c.contains("code") && c["code"].is_string()) ? c["code"].get<std::string>() : "";
     if (!relayOk(c) || !lulan::validCode(code)) return { {"active", false}, {"error", relayErr(c)} };
     groupKeyNeu();
@@ -3664,7 +3677,7 @@ static void bcRegisterWatchLink() {
     unsigned gen = g_bcGen.load();
     if (bcHasWatchCode()) { std::string su = bcShareUrl(); if (!su.empty() && bcSetIfGen(gen, { {"link", su} })) bcPushState(); return; }
     if (bcStr("linkV4").empty() && bcStr("linkV6").empty()) return;   // nur LAN
-    json params = json::object();
+    json params = { {"len", "10"} };   // 10-Zeichen-Code anfordern (aeltere Vermittlungen liefern weiter 6)
     { BC_LOCK; if (!g_prevWatchCode.empty() && GetTickCount64() - g_prevWatchAt < 300000) params["want"] = g_prevWatchCode; }
     json empty = json::object();
     json c = groupRelay("create", params, &empty);
@@ -7649,12 +7662,8 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (groupIsActive()) return { {"active", false}, {"error", "already-in-group"} };
         std::string orig = args[0].get<std::string>();
         if (orig.size() > 2048) return { {"active", false}, {"error", "bad-code"} };
-        std::string raw = orig; for (auto& ch : raw) ch = (char)toupper((unsigned char)ch);
-        std::smatch m; std::string code;
-        // Gruppenlink (?code=) ODER Einzelstream-Link (stream.php?s=) ODER nackter Code
-        if (std::regex_search(raw, m, std::regex("[?&](?:CODE|S)=([A-Z2-9]{6})(?![A-Z0-9])"))) code = m[1];
-        else if (std::regex_match(raw, m, std::regex("\\s*([A-Z2-9]{6})\\s*"))) code = m[1];
-        if (!lulan::validCode(code)) return { {"active", false}, {"error", "bad-code"} };
+        std::string code = groupCodeAusEingabe(orig);
+        if (code.empty()) return { {"active", false}, {"error", "bad-code"} };
         // Link von einem ANDEREN Vermittlungsserver: dessen Server uebernehmen - aber erst nach
         // Bestaetigung in der UI (zweiter Aufruf mit {acceptServer:true}); vorher lief der Beitritt
         // still gegen den eigenen Server und endete in no-room.
@@ -8805,11 +8814,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         groupLinkServer("ABCDEF", lr2);
         std::string le3 = groupLinkServer("http://example.org/gruppe.php?code=ABCDEF", lr3);
         bool linkOk = le.empty() && lr == "https://example.org/gruppe.php" && lr2.empty() && le3 == "bad-server";
+        // Raumcode: 10 Zeichen (neu) und 6 Zeichen (aeltere Apps) gueltig, alles andere nicht
+        bool codeOk = lulan::validCode("TG7KP2MX4Q") && lulan::validCode("TG7KP2") && !lulan::validCode("TG7KP2M") && !lulan::validCode("TG7KP2MX4") &&
+                      !lulan::validCode("TG7KP2MX4QA") && !lulan::validCode("TG7KP2MX40") && !lulan::validCode("tg7kp2mx4q") && !lulan::validCode("");
+        bool eingabeOk = groupCodeAusEingabe("tg7kp2mx4q") == "TG7KP2MX4Q" && groupCodeAusEingabe(" TG7KP 2MX4Q ") == "TG7KP2MX4Q" && groupCodeAusEingabe("TG7KP-2MX4Q") == "TG7KP2MX4Q" &&
+                         groupCodeAusEingabe("TG7KP2") == "TG7KP2" &&
+                         groupCodeAusEingabe("https://k-toolz.de/gruppe.php?code=TG7KP2MX4Q") == "TG7KP2MX4Q" && groupCodeAusEingabe("https://k-toolz.de/stream.php?s=tg7kp2mx4q") == "TG7KP2MX4Q" &&
+                         groupCodeAusEingabe("https://k-toolz.de/gruppe.php?code=TG7KP2") == "TG7KP2" && groupCodeAusEingabe("https://k-toolz.de/gruppe.php?x=1&code=TG7KP2MX4Q&y=2") == "TG7KP2MX4Q";
+        bool eingabeFalsch = groupCodeAusEingabe("TG7KP2M").empty() && groupCodeAusEingabe("TG7KP2MX4QA").empty() && groupCodeAusEingabe("TG7KP2MX40").empty() && groupCodeAusEingabe("").empty() &&
+                             groupCodeAusEingabe("https://k-toolz.de/gruppe.php?code=TG7KP2MX4QA").empty() && groupCodeAusEingabe("https://k-toolz.de/gruppe.php?code=TG7KP2M").empty() &&
+                             groupCodeAusEingabe(std::string(2048, 'A')).empty();
+        json joinR = handleChannel("group-join", json::array({ "TG7KP2M" }));   // ungueltig -> Ablehnung vor jeder Netz- oder Stream-Aktion
+        bool joinFalsch = jv(joinR, "error", "") == "bad-code";
         auto ok = [](bool b) { return std::string(b ? "OK" : "FALSCH"); };
         std::string s = std::string("hmac=") + (macOk ? "OK" : ("FALSCH:" + mac)) +
             " gate:" + g1 + "/" + g2 + "/" + g3 + "/" + g4 + " (erwartet pending/pending/granted/banned)\n" +
             "sig2=" + ok(sOk) + " vidTausch=" + ok(sVidX) + " nameTausch=" + ok(sNameX) + " veraltet=" + ok(sAlt) +
-            " urlDecode=" + ok(dec1) + " vid=" + ok(vidOk) + " utf8=" + ok(k1 && k2) + " jdump=" + ok(jd) + " linkServer=" + ok(linkOk) + "\n" +
+            " urlDecode=" + ok(dec1) + " vid=" + ok(vidOk) + " utf8=" + ok(k1 && k2) + " jdump=" + ok(jd) + " linkServer=" + ok(linkOk) + " codeFormat=" + ok(codeOk) + " codeEingabe=" + ok(eingabeOk && eingabeFalsch) + " beitrittAbgelehnt=" + ok(joinFalsch) + "\n" +
             "zutritt: ohneGruppe=" + ok(zOhneGruppe) + " gruppe=" + ok(zGruppe) + " gruppeMitKennung=" + ok(zGruppeVid) + " einzellink=" + ok(zEinzel) +
             " fremderSchluessel=" + ok(zFremd) + " kennungGetauscht=" + ok(zTausch) + " gesperrt=" + ok(zGesperrt) + " jeRaumEigenerSchluessel=" + ok(zEintrag) +
             " nachGruppenende=" + ok(zNachEnde) + "\n";

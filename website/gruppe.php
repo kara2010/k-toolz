@@ -29,6 +29,11 @@ define('TTL_S', 45);              // Mitglied gilt nach so langer Funkstille als
 define('MAX_MEMBERS', 16);
 define('MAX_PER_SOURCE', 12);     // hoechstens so viele Mitglieder EINES Raums von derselben Client-Adresse: eine Quelle allein kann den Raum nicht fuellen ("16 erfundene Mitglieder -> room-full"), 10 Freunde hinter einer IP passen mit Reserve
 define('CODE_CHARS', 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789');   // ohne 0/O/1/I - diktierbar
+// Laenge neuer Raumcodes: 10 Zeichen = 2^50 Moeglichkeiten. Apps, die das koennen, fordern sie mit
+// a=create&len=10 an. Ohne den Parameter (aeltere Apps, die nur 6 Zeichen annehmen) gibt es weiter
+// 6 Zeichen = 2^30; solche Raeume und Links bleiben gueltig.
+define('CODE_LEN_NEU', 10);
+define('CODE_LEN_ALT', 6);
 define('MAX_ACTIVE_ROOMS', 300);  // gleichzeitig AKTIVE Raeume (mit lebendem Mitglied oder frischem Platzhalter)
 define('MAX_ROOM_FILES', 3000);   // harte Grenze fuer Raumdateien insgesamt (Plattenschutz)
 define('PLACEHOLDER_S', 120);     // Raum ohne echtes Mitglied wird nach so langer Zeit verworfen
@@ -66,8 +71,11 @@ define('RL_UNWHEP', 300);
 // Zugriffe auf NICHT vorhandene Raeume (alle Wege mit Code: API, ?s=, ?p=). Ist die
 // Grenze erreicht, wird bis zum Fensterende JEDER Code-Zugriff dieser Adresse mit
 // rate-limit beantwortet - auch fuer vorhandene Raeume, sonst verriete die Antwort
-// weiter, welche Codes es gibt. 2^30 Codes / 100 aktive Raeume / 300 je Minute
-// = rund 25 Tage Ausprobieren je Adresse. Normalbetrieb: 10 offene Offline-Seiten
+// weiter, welche Codes es gibt. Die Grenze zaehlt JE ADRESSE (IPv6 je /64) - wer viele
+// Adressen hat, vervielfacht seine Versuche. Darum sind neue Codes 10 Zeichen lang:
+// 2^50 Codes / 100 aktive Raeume / 300 je Minute = rund 71.000 Jahre je Adresse, und auch
+// mit 65.536 Adressen (ein IPv6-/48) noch rund ein Jahr. 6-Zeichen-Codes aelterer Apps:
+// 2^30 / 100 / 300 = rund 25 Tage je Adresse. Normalbetrieb: 10 offene Offline-Seiten
 // (?s=, alle 6 s) = 100/min; das Grid fragt nach no-room nur noch alle 20 s.
 define('RL_MISS', 300);
 
@@ -79,7 +87,14 @@ if (!is_dir($dir)) {
 }
 
 function jout($o) { header('Content-Type: application/json; charset=utf-8'); echo json_encode($o); exit; }
-function code_ok($c) { return is_string($c) && preg_match('/^[A-Z2-9]{6}$/', $c); }
+function code_ok($c) { return is_string($c) && preg_match('/^(?:[A-Z2-9]{' . CODE_LEN_ALT . '}|[A-Z2-9]{' . CODE_LEN_NEU . '})$/', $c); }
+// Raumcode aus einem Dateinamen im Datenordner (alles vor dem ersten Punkt).
+function code_of_file($f) { $c = strstr(basename($f), '.', true); return is_string($c) ? $c : ''; }
+// Dateien im Datenordner fuer beide Codelaengen: $suffix z. B. '.php' oder '.json.lock'.
+function room_glob($suffix) {
+  global $dir;
+  return array_merge((array)@glob($dir . '/' . str_repeat('?', CODE_LEN_ALT) . $suffix), (array)@glob($dir . '/' . str_repeat('?', CODE_LEN_NEU) . $suffix));
+}
 // GET-Parameter NUR als Zeichenkette (?a[]=x liefert ein Array -> sonst TypeError in trim/preg/isset).
 function gstr($k) { return (isset($_GET[$k]) && is_string($_GET[$k])) ? $_GET[$k] : ''; }
 // Mitglieds-/Zuschauer-Kennung: nur [a-zA-Z0-9], hoechstens 32 Zeichen; alles andere -> ''.
@@ -362,10 +377,10 @@ function rl_cleanup() {
 function housekeeping() {
   global $dir;
   $now = time(); $alive = 0; $total = 0;
-  $files = array_merge((array)@glob($dir . '/??????.php'), (array)@glob($dir . '/??????.json'));
+  $files = array_merge(room_glob('.php'), room_glob('.json'));
   foreach ($files as $f) {
     if (!is_string($f) || $f === '') continue;
-    $c = substr(basename($f), 0, 6);
+    $c = code_of_file($f);
     if (!code_ok($c)) continue;
     $st = room_state($f);
     if ($st['dead']) {
@@ -379,13 +394,13 @@ function housekeeping() {
     $total++;
     if ($st['alive']) $alive++;
   }
-  foreach ((array)@glob($dir . '/??????.json.lock') as $f) {   // verwaiste Sperrdateien (Raum weg, 10 min unbenutzt)
+  foreach (room_glob('.json.lock') as $f) {   // verwaiste Sperrdateien (Raum weg, 10 min unbenutzt)
     if (!is_string($f) || $f === '') continue;
-    $c = substr(basename($f), 0, 6);
+    $c = code_of_file($f);
     $mt = @filemtime($f);
     if (code_ok($c) && !room_exists($c) && $mt !== false && $now - $mt > 600) @unlink($f);
   }
-  foreach ((array)@glob($dir . '/??????.tmp*.php') as $f) {    // Reste abgebrochener Schreibvorgaenge
+  foreach (room_glob('.tmp*.php') as $f) {    // Reste abgebrochener Schreibvorgaenge
     if (!is_string($f) || $f === '') continue;
     $mt = @filemtime($f);
     if ($mt !== false && $now - $mt > 120) @unlink($f);
@@ -523,9 +538,10 @@ if ($a === 'create') {
     }
     room_unlock($lk);
   }
+  $len = gstr('len') === (string)CODE_LEN_NEU ? CODE_LEN_NEU : CODE_LEN_ALT;
   for ($i = 0; $i < 50; $i++) {
     $c = '';
-    for ($k = 0; $k < 6; $k++) $c .= CODE_CHARS[random_int(0, strlen(CODE_CHARS) - 1)];
+    for ($k = 0; $k < $len; $k++) $c .= CODE_CHARS[random_int(0, strlen(CODE_CHARS) - 1)];
     if (!room_exists($c)) {
       $lk = room_lock($c);
       if (room_exists($c)) { room_unlock($lk); continue; }   // Recheck unter der Sperre

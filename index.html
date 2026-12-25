@@ -937,7 +937,7 @@
               </p>
               <div class="osd-field" id="groupCodeRow" style="border-radius:8px">
                 <span class="osd-field-label">Code</span>
-                <input type="text" id="groupCode" class="sort-select" style="flex:0 0 130px; font-family:monospace; font-size:16px; font-weight:700; letter-spacing:2px; text-align:center" readonly onclick="this.select()">
+                <input type="text" id="groupCode" class="sort-select" style="flex:0 0 190px; font-family:monospace; font-size:16px; font-weight:700; letter-spacing:2px; text-align:center" readonly onclick="this.select()">
                 <input type="text" id="groupLink" class="sort-select" style="flex:1; font-family:monospace" readonly onclick="this.select()">
                 <button class="btn-browse" onclick="copyGroupLink()">Link kopieren</button>
               </div>
@@ -2150,7 +2150,7 @@ const I18N_EN = {
   // Toasts
   '⚠️ Streaming braucht eine GPU mit Video-Encoder (NVIDIA, AMD oder Intel).': '⚠️ Streaming needs a GPU with a video encoder (NVIDIA, AMD or Intel).',
   '❌ Dein Stream konnte nicht gestartet werden – prüfe den Stream-Bereich oben.': '❌ Your stream could not be started – check the stream section above.',
-  '❌ Das sieht nicht wie ein Gruppen-Code oder -Link aus (Code: 6 Zeichen, z. B. TG7KP2).': '❌ That does not look like a group code or link (code: 6 characters, e.g. TG7KP2).',
+  '❌ Das sieht nicht wie ein Gruppen-Code oder -Link aus (Code: 10 Zeichen, z. B. TG7KP2MX4Q).': '❌ That does not look like a group code or link (code: 10 characters, e.g. TG7KP2MX4Q).',
   '❌ Diese Gruppe gibt es nicht (mehr) – Code prüfen oder eine neue starten.': '❌ This group does not exist (anymore) – check the code or start a new one.',
   '❌ Vermittlungs-Server nicht erreichbar – Internet prüfen (oder die Skript-URL unter „Eigener Vermittlungs-Server").': '❌ Coordination server unreachable – check your internet (or the script URL under "Custom coordination server").',
   '❌ Das hat nicht geklappt – bitte nochmal versuchen.': '❌ That did not work – please try again.',
@@ -6010,7 +6010,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const e = st && st.error
       if (e === 'no-encoder') streamToast(window.tr('⚠️ Streaming braucht eine GPU mit Video-Encoder (NVIDIA, AMD oder Intel).'))
       else if (e === 'stream-start-failed') streamToast(window.tr('❌ Dein Stream konnte nicht gestartet werden – prüfe den Stream-Bereich oben.'))
-      else if (e === 'bad-code') streamToast(window.tr('❌ Das sieht nicht wie ein Gruppen-Code oder -Link aus (Code: 6 Zeichen, z. B. TG7KP2).'))
+      else if (e === 'bad-code') streamToast(window.tr('❌ Das sieht nicht wie ein Gruppen-Code oder -Link aus (Code: 10 Zeichen, z. B. TG7KP2MX4Q).'))
       else if (e === 'no-room') streamToast(window.tr('❌ Diese Gruppe gibt es nicht (mehr) – Code prüfen oder eine neue starten.'))
       else if (e === 'already-in-group') streamToast(window.tr('ℹ️ Du bist bereits in einer Gruppe – erst die aktuelle verlassen.'))
       else if (e === 'room-full') streamToast(window.tr('❌ Diese Gruppe ist voll – es kann erst jemand beitreten, wenn ein anderes Mitglied geht.'))
