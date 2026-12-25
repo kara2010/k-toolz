@@ -1077,11 +1077,21 @@ echo <<<'HTMLJS'
   // Document-PiP in ein anderes Fenster/Dokument verschoben wird (getElementById
   // im Haupt-document faende es dann nicht mehr).
   var gridEl = document.getElementById('grid')
+  // Zuschauer-Kennung und Name: dieselben Speicher-Eintraege wie im Einzel-Player (gleiche Herkunft).
+  // Beide reisen bei a=whep mit - der Streamer sieht unter "Wer schaut zu", wer es ist, und eine
+  // gesperrte Kennung bleibt auch im Grid draussen. Vorher schickte das Grid keines von beiden.
+  var VID = (function () {
+    var v = ''; try { v = localStorage.getItem('ktoolz_vid') || localStorage.getItem('lumora_vid') || '' } catch (e) {}
+    if (!v) v = (Date.now().toString(36) + Math.random().toString(36).slice(2, 12)).replace(/[^a-z0-9]/g, '')
+    try { localStorage.setItem('ktoolz_vid', v); localStorage.removeItem('lumora_vid') } catch (e) {}
+    return v
+  })()
+  function viewerName() { try { return (localStorage.getItem('ktoolz_name') || localStorage.getItem('lumora_name') || '').trim() } catch (e) { return '' } }
   // --- Sprache: folgt der BROWSER-Sprache des Zuschauers (nicht der App-Einstellung
   // des Streamers) - Zuschauer koennen irgendwo sitzen. de* -> Deutsch, sonst Englisch.
   var IS_DE = String(navigator.language || '').toLowerCase().indexOf('de') === 0
   var T = IS_DE ? {
-    connecting: 'Verbindet…', lost: 'Verbindung unterbrochen…', paused: '⏸ Streamt gerade nicht',
+    connecting: 'Verbindet…', lost: 'Verbindung unterbrochen…', noAccess: 'Kein Zutritt zu diesem Stream', waitOk: 'Wartet auf Freigabe…', paused: '⏸ Streamt gerade nicht',
     player: 'Spieler', fs: 'Vollbild', fsExit: 'Beenden', spot: 'Spotlight', grid: 'Raster',
     dock: 'Abdocken', undock: 'Zurückholen',
     emptyBig: 'Noch niemand im Grid…', emptySub: 'Wartet auf Mitglieder der Gruppe.',
@@ -1095,7 +1105,7 @@ echo <<<'HTMLJS'
     statsTitle: 'Infoanzeige ein/aus', volTitle: 'Lautstärke',
     pipTitle: 'Bild-in-Bild: schwebendes Mini-Fenster über allen Programmen – ideal, um nebenbei selbst zu zocken'
   } : {
-    connecting: 'Connecting…', lost: 'Connection lost…', paused: '⏸ Not streaming right now',
+    connecting: 'Connecting…', lost: 'Connection lost…', noAccess: 'No access to this stream', waitOk: 'Waiting for approval…', paused: '⏸ Not streaming right now',
     player: 'Player', fs: 'Fullscreen', fsExit: 'Exit', spot: 'Spotlight', grid: 'Grid',
     dock: 'Pop out', undock: 'Bring back',
     emptyBig: 'Nobody in the grid yet…', emptySub: 'Waiting for group members.',
@@ -1337,6 +1347,7 @@ echo <<<'HTMLJS'
       gen: 0,            // Verbindungs-Generation: entwertet Events/Fortsetzungen alter Verbindungen
       connecting: false, // genau EIN Aufbau zur Zeit
       startedAt: 0,      // Beginn des aktuellen Aufbaus (Watchdog: haengt der Aufbau?)
+      retryAt: 0,        // vom Streamer abgewiesen: fruehester Zeitpunkt der naechsten Anfrage
       lastFrames: -1, stallCount: 0,   // Watchdog: kommen wirklich neue Bilder an?
     }
     var ico = el.querySelector('.statsIco')
@@ -1452,6 +1463,7 @@ echo <<<'HTMLJS'
     killPc(t)
     var gen = t.gen
     t.startedAt = Date.now()
+    t.retryAt = 0
     t.lastFrames = -1; t.stallCount = 0
     t.wait.textContent = T.connecting; t.wait.classList.add('connecting'); t.wait.style.display = 'flex'; t.dot.className = 'dot'
     try {
@@ -1510,7 +1522,7 @@ echo <<<'HTMLJS'
         pc.addEventListener('icegatheringstatechange', function () { if (pc.iceGatheringState === 'complete') { clearTimeout(to); res() } })
       })
       if (gen !== t.gen) { try { pc.close() } catch (e) {}; return }
-      var resp = await fetch(API + '&a=whep&id=' + encodeURIComponent(t.id), { method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: pc.localDescription.sdp })
+      var resp = await fetch(API + '&a=whep&id=' + encodeURIComponent(t.id) + '&vid=' + encodeURIComponent(VID) + '&name=' + encodeURIComponent(viewerName()), { method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: pc.localDescription.sdp })
       var j = await resp.json()
       if (gen !== t.gen) { try { pc.close() } catch (e) {}; return }
       if (!j || !j.ok || !j.sdp) {
@@ -1518,7 +1530,15 @@ echo <<<'HTMLJS'
         // Watchdog es weiter versucht - eine liegengebliebene pc-Leiche blockierte
         // frueher jeden weiteren Aufbau ("kommt nie wieder auf die Beine").
         killPc(t)
-        t.dot.className = 'dot err'; t.wait.textContent = T.lost; t.wait.classList.remove('connecting'); t.wait.style.display = 'flex'
+        // Vom Streamer BEWUSST abgewiesen (gesperrt, abgelehnt, Einzelfreigabe einer aelteren App):
+        // Grund anzeigen und mit Abstand erneut anfragen, statt im 4-s-Takt Verbindungen auf- und
+        // abzubauen. Auf eine Freigabe wartet nur, wer einen Namen hat - ohne Namen fragt die App
+        // den Streamer gar nicht erst.
+        var err = j && j.error
+        var abgewiesen = err === 'pending' || err === 'denied' || err === 'banned' || err === 'blocked'
+        var wartet = err === 'pending' && viewerName() !== ''
+        if (abgewiesen) t.retryAt = Date.now() + (wartet ? 8000 : 30000)
+        t.dot.className = 'dot err'; t.wait.textContent = abgewiesen ? (wartet ? T.waitOk : T.noAccess) : T.lost; t.wait.classList.remove('connecting'); t.wait.style.display = 'flex'
         return
       }
       t.session = j.session || null
@@ -1550,7 +1570,7 @@ echo <<<'HTMLJS'
   async function watchTile(t) {
     if (t.streaming === false || t.connecting) return
     if (document.visibilityState !== 'visible') return   // im Hintergrund kein Akku-Verbrennen; Rueckkehr triggert sofort
-    if (!t.pc) { connectTile(t); return }
+    if (!t.pc) { if (Date.now() >= t.retryAt) connectTile(t); return }
     var st = t.pc.connectionState
     if (st === 'failed' || st === 'closed') { connectTile(t); return }
     if (st === 'new' || st === 'connecting') {

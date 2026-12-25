@@ -1614,6 +1614,7 @@ static json runConnectivityTest() {
 
 // --- Tuersteher (Knock->Approve->Token, Logik 1:1; Freigabe-UI: doorman-list-Push) ---
 extern std::string doormanAccessKey();   // = g_accessKey (Gruppen-Modul weiter unten)
+extern std::string groupViewKey();       // = g_groupKey, leer ohne aktive Gruppe
 struct Knock { std::string name; ULONGLONG at = 0, deniedAt = 0; std::string status; };
 static std::mutex g_doorMx;
 static std::map<std::string, Knock> g_knocks;              // vid -> Anfrage
@@ -1644,9 +1645,8 @@ static std::atomic<bool> g_srvTimeKnown{ false };
 // Signatur v2 (Schnittstelle zu gruppe.php): sig2 = HMAC_SHA256_hex(vk, sdp|ts|vid|name), vid und name
 // in DEKODIERTER Form. v1 deckte nur sdp|ts ab - vid/name liessen sich zu einer gueltigen Signatur
 // beliebig austauschen (XSS-Kette ueber die Stammgast-Liste). KEIN Rueckfall auf v1.
-static bool bcVerifyDoormanSig(const std::string& body, const std::string& sig, const std::string& ts,
-                               const std::string& vid, const std::string& name) {
-    std::string key = doormanAccessKey();
+static bool bcVerifySigMit(const std::string& key, const std::string& body, const std::string& sig, const std::string& ts,
+                           const std::string& vid, const std::string& name) {
     if (key.empty() || sig.empty() || ts.empty()) return false;
     long long t = atoll(ts.c_str());
     long long jetzt = (long long)time(nullptr) + (g_srvTimeKnown ? g_srvTimeOffset.load() : 0);
@@ -1656,6 +1656,10 @@ static bool bcVerifyDoormanSig(const std::string& body, const std::string& sig, 
     unsigned char diff = 0;                                             // zeitkonstanter Vergleich
     for (size_t i = 0; i < expect.size(); ++i) diff |= (unsigned char)(expect[i] ^ sig[i]);
     return diff == 0;
+}
+static bool bcVerifyDoormanSig(const std::string& body, const std::string& sig, const std::string& ts,
+                               const std::string& vid, const std::string& name) {
+    return bcVerifySigMit(doormanAccessKey(), body, sig, ts, vid, name);
 }
 // --- Tuersteher-Freigabefenster (kleines Always-on-top mit doorman.html, wie Electron) ---
 #define WM_SHELL_DOORMSG (WM_APP + 4)
@@ -1820,6 +1824,23 @@ static std::string bcApproveGate(const std::string& vid, const std::string& name
     PostMessageW(g_hwnd, WM_SHELL_DOORSYNC, 0, 0);   // Fenster-Erstellung+Sync im UI-Thread
     return "pending";
 }
+// Beitrittskontrolle fuer eine Zuschaueranfrage von aussen. Rueckgabe 0 = zugelassen, sonst der
+// HTTP-Status der Ablehnung (Grund in 'grund'). Die Vermittlung kann zwei Nachweise liefern:
+//  - mit dem Gruppenschluessel: die Anfrage kam ueber den GRUPPENRAUM. Dort ist der Raumcode die
+//    Zutrittsgrenze - keine Einzelfreigabe; dauerhaft gesperrte Kennungen bleiben draussen.
+//  - mit dem Einzelstream-Schluessel: Einzelfreigabe je Person wie bisher.
+static int bcZutrittPruefen(const std::string& body, const std::string& sig2, const std::string& ts,
+                            const std::string& vid, const std::string& name, std::string& grund, bool& ueberGruppe) {
+    ueberGruppe = bcVerifySigMit(groupViewKey(), body, sig2, ts, vid, name);
+    if (ueberGruppe) {
+        if (vidGueltig(vid) && jv(loadSettings(), "streamBanned", json::object()).contains(vid)) { grund = "banned"; return 403; }
+        grund = "granted";
+        return 0;
+    }
+    if (!bcVerifyDoormanSig(body, sig2, ts, vid, name)) { grund = "unauthorized"; return 401; }
+    grund = bcApproveGate(vid, name);
+    return grund == "granted" ? 0 : 403;
+}
 
 // TURN-URL aus den Einstellungen pruefen und normalisieren, BEVOR sie an Relay, YAML oder Player geht.
 // Eine IPv6-Adresse (turn:2001:db8::1) legte im Relay jede neue Zuschauer-Session lahm
@@ -1955,9 +1976,10 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
         }
         // Tuersteher: POST braucht HMAC-Nachweis der Vermittlung (?sig2=&ts=) + individuelle Freigabe (?vid=).
         if (isOffer && !local && jv(loadSettings(), "streamDoorman", false)) {
-            if (!bcVerifyDoormanSig(rq.body, queryRaw(rq.query, "sig2"), queryRaw(rq.query, "ts"), vid, nameDec)) { rs.status = 401; rs.body = "unauthorized"; return rs; }
-            std::string gate = bcApproveGate(vid, nameDec);
-            if (gate != "granted") { rs.status = 403; rs.body = gate; return rs; }
+            std::string grund; bool ueberGruppe = false;
+            int abl = bcZutrittPruefen(rq.body, queryRaw(rq.query, "sig2"), queryRaw(rq.query, "ts"), vid, nameDec, grund, ueberGruppe);
+            if (abl) { rs.status = abl; rs.body = grund; return rs; }
+            if (ueberGruppe) bcLogStream("whep: Zutritt ueber den Gruppenraum (Raumcode statt Einzelfreigabe)");
             BC_LOCK; if (g_grantedIps.size() < 256) g_grantedIps.insert(rq.clientIp);
         }
         if (isOffer && !local) {   // Diagnose: welche Adressfamilien bietet der Zuschauer an?
@@ -3365,6 +3387,11 @@ static json g_group = nullptr;
 static std::mutex g_groupOpMx;
 #define GROUP_LOCK std::lock_guard<std::recursive_mutex> grpLk_(g_groupMx)
 static std::string g_accessKey, g_watchCode, g_prevWatchCode;   // unter g_bcMx
+// Eigener Nachweis-Schluessel fuer den GRUPPENRAUM (unter g_bcMx): Einzelstream-Raum und Gruppenraum
+// bekamen vorher denselben Schluessel - die App konnte nicht erkennen, ueber welchen Raum ein Zuschauer
+// kommt. Mit getrennten Schluesseln gilt bei eingeschalteter Beitrittskontrolle: Einzellink = Einzelfreigabe,
+// Gruppenraum = der Raumcode ist die Zutrittsgrenze. Neu bei jedem Beitritt/jeder Gruendung, leer ohne Gruppe.
+static std::string g_groupKey;
 static ULONGLONG g_prevWatchAt = 0;                             // unter g_bcMx
 static std::atomic<bool> g_groupTickBusy{ false };
 static std::atomic<bool> g_lastCodeAlive{ false };   // gemerkter Code existiert beim Server noch (einmal beim Start geprueft)
@@ -3501,8 +3528,12 @@ static std::string relayErr(const json& r) {
 }
 static bool relayOk(const json& r) { return r.is_object() && r.contains("ok") && r["ok"] == true; }
 static std::string ensureAccessKey() { BC_LOCK; if (g_accessKey.empty()) g_accessKey = randHex(16); return g_accessKey; }   // Tuersteher-Schluessel je Session
-static json groupSelfEntry() {
-    std::string vk = ensureAccessKey();
+static std::string ensureGroupKey() { BC_LOCK; if (g_groupKey.empty()) g_groupKey = randHex(16); return g_groupKey; }
+static void groupKeyNeu() { BC_LOCK; g_groupKey = randHex(16); }
+static void groupKeyWeg() { BC_LOCK; g_groupKey.clear(); }
+// fuerGruppe: Eintrag fuer den Gruppenraum (eigener Schluessel), sonst fuer den Einzelstream-Raum.
+static json groupSelfEntry(bool fuerGruppe) {
+    std::string vk = fuerGruppe ? ensureGroupKey() : ensureAccessKey();
     std::string l4 = bcStr("linkV4"), l6 = bcStr("linkV6");
     return { {"id", groupMemberId()}, {"mk", groupMemberKey()}, {"name", groupDisplayName()},
              {"linkV4", l4.empty() ? json(nullptr) : json(l4)}, {"linkV6", l6.empty() ? json(nullptr) : json(l6)},
@@ -3558,7 +3589,8 @@ static json groupJoinCode(const std::string& code) {
     if (!lulan::validCode(code)) return { {"active", false}, {"error", "bad-code"} };
     std::lock_guard<std::mutex> op(g_groupOpMx);
     if (groupIsActive()) return { {"active", false}, {"error", "already-in-group"} };
-    json self = groupSelfEntry();
+    groupKeyNeu();
+    json self = groupSelfEntry(true);
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!relayOk(r)) return { {"active", false}, {"error", relayErr(r)} };   // u.a. bad-key, rate-limit, no-room, room-full
     return groupAdopt(code, jv(r, "members", json::array()));
@@ -3577,7 +3609,8 @@ static json groupStart() {
     json c = groupRelay("create", json::object(), &empty);
     std::string code = (c.is_object() && c.contains("code") && c["code"].is_string()) ? c["code"].get<std::string>() : "";
     if (!relayOk(c) || !lulan::validCode(code)) return { {"active", false}, {"error", relayErr(c)} };
-    json self = groupSelfEntry();
+    groupKeyNeu();
+    json self = groupSelfEntry(true);
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!relayOk(r)) return { {"active", false}, {"error", relayErr(r)} };
     return groupAdopt(code, jv(r, "members", json::array()));
@@ -3586,7 +3619,7 @@ static json groupStart() {
 static void groupTickOnce() {
     std::string code = groupCode();
     if (code.empty()) return;
-    json self = groupSelfEntry();
+    json self = groupSelfEntry(true);
     json r = groupRelay("update", { {"code", code} }, &self);
     bool ende = false;
     {
@@ -3601,7 +3634,7 @@ static void groupTickOnce() {
         else if (r.is_object() && err == "rate-limit") return;                            // spaeter erneut (naechster Takt), kein Zaehler
         else g_group["relayFails"] = jv(g_group, "relayFails", 0) + 1;
     }
-    if (ende) { uiTimer(TIMER_GROUP, 0); lulan::beaconStop(); }   // LAN-Beacon einstellen (weiter lauschen)
+    if (ende) { groupKeyWeg(); uiTimer(TIMER_GROUP, 0); lulan::beaconStop(); }   // LAN-Beacon einstellen (weiter lauschen)
     groupPushState();
 }
 static void groupTickGuarded() {
@@ -3613,6 +3646,7 @@ static void groupTickGuarded() {
 static json groupLeave(bool synchron, DWORD limitMs) {
     std::string code;
     { GROUP_LOCK; if (g_group.is_null()) return groupPublicState(); code = jv(g_group, "code", ""); g_group = nullptr; }
+    groupKeyWeg();
     uiTimer(TIMER_GROUP, 0); lulan::beaconStop();   // LAN-Beacon einstellen (weiter lauschen)
     json leave = groupLeaveBody();
     auto fertig = std::make_shared<std::atomic<bool>>(false);
@@ -3636,7 +3670,7 @@ static void bcRegisterWatchLink() {
     json c = groupRelay("create", params, &empty);
     std::string code = (c.is_object() && c.contains("code") && c["code"].is_string()) ? c["code"].get<std::string>() : "";
     if (!relayOk(c) || code.empty()) { bcLogStream("watch-link: Vermittlung nicht erreichbar (" + relayErr(c) + ") -> IP-Link bleibt"); return; }
-    json self = groupSelfEntry();
+    json self = groupSelfEntry(false);
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!relayOk(r)) { bcLogStream("watch-link: Registrierung fehlgeschlagen (" + relayErr(r) + ") -> IP-Link bleibt"); return; }
     bool ok;
@@ -3654,7 +3688,7 @@ static std::string bcWatchCode() { BC_LOCK; return g_watchCode; }
 static void bcRoomSyncSelf() {   // eigenen Raumeintrag (Links) sofort nachziehen
     std::string wc = bcWatchCode();
     if (wc.empty()) return;
-    json self = groupSelfEntry(); json r = groupRelay("update", { {"code", wc} }, &self);
+    json self = groupSelfEntry(false); json r = groupRelay("update", { {"code", wc} }, &self);
     if (r.is_object() && !relayOk(r)) bcLogStream("watch-link: update -> " + relayErr(r));
 }
 static void bcProbeOutside(int& p4, int& p6) {
@@ -3669,6 +3703,7 @@ static void bcProbeOutside(int& p4, int& p6) {
 // /instanz-Identitaet + Tuersteher-Schluessel (Vorwaertsdeklarationen; nicht-static wegen extern)
 std::string instanzId() { return groupMemberId(); }
 std::string instanzGroup() { return groupCode(); }
+std::string groupViewKey() { if (!groupIsActive()) return std::string(); BC_LOCK; return g_groupKey; }
 std::string doormanAccessKey() { BC_LOCK; if (g_accessKey.empty() && jv(g_bcState, "active", false)) g_accessKey = randHex(16); return g_accessKey; }
 static void bcUnregisterWatchLink(bool synchron) {
     std::string code;
@@ -8739,6 +8774,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         bool sVidX = !bcVerifyDoormanSig(sdp, sig2, ts, "abc124", nm);      // vid getauscht -> ungueltig
         bool sNameX = !bcVerifyDoormanSig(sdp, sig2, ts, "abc123", "Gast"); // Name getauscht -> ungueltig
         bool sAlt = !bcVerifyDoormanSig(sdp, sig2, std::to_string(atoll(ts.c_str()) - 600), "abc123", nm);   // veraltet
+        // Zutritt je Nachweis: Gruppenschluessel -> ohne Einzelfreigabe, Einzelstream-Schluessel -> Einzelfreigabe
+        std::string gk = "fedcba9876543210fedcba9876543210", zg; bool zGrp = false;
+        auto sigMit = [&](const std::string& key, const std::string& v, const std::string& n) { return hmacSha256Hex(key, sdp + "|" + ts + "|" + v + "|" + n); };
+        std::string vidZ = testVid + "z";
+        bool zOhneGruppe = bcZutrittPruefen(sdp, sigMit(gk, "", ""), ts, "", "", zg, zGrp) == 401 && !zGrp;   // keine Gruppe aktiv -> Gruppenschluessel gilt nicht
+        { GROUP_LOCK; g_group = { {"code", "ABCDEF"}, {"members", json::array()}, {"relayFails", 0} }; }
+        { BC_LOCK; g_groupKey = gk; }
+        bool zGruppe = bcZutrittPruefen(sdp, sigMit(gk, "", ""), ts, "", "", zg, zGrp) == 0 && zGrp;           // Gruppenraum, ohne Kennung und Namen
+        bool zGruppeVid = bcZutrittPruefen(sdp, sigMit(gk, vidZ, "Gast"), ts, vidZ, "Gast", zg, zGrp) == 0 && zGrp;
+        bool zEinzel = bcZutrittPruefen(sdp, sigMit("0123456789abcdef0123456789abcdef", vidZ, ""), ts, vidZ, "", zg, zGrp) == 403 && zg == "pending" && !zGrp;   // Einzellink bleibt bei der Einzelfreigabe
+        bool zFremd = bcZutrittPruefen(sdp, sigMit("00000000000000000000000000000000", vidZ, "Gast"), ts, vidZ, "Gast", zg, zGrp) == 401 && zg == "unauthorized";
+        bool zTausch = bcZutrittPruefen(sdp, sigMit(gk, vidZ, "Gast"), ts, vidZ + "x", "Gast", zg, zGrp) == 401;   // Kennung nach dem Signieren getauscht
+        handleChannel("doorman-decide", json::array({ vidZ, "ban" }));
+        bool zGesperrt = bcZutrittPruefen(sdp, sigMit(gk, vidZ, "Gast"), ts, vidZ, "Gast", zg, zGrp) == 403 && zg == "banned";   // dauerhaft gesperrt -> auch ueber die Gruppe draussen
+        handleChannel("doorman-remove", json::array({ "banned", vidZ }));
+        { GROUP_LOCK; g_group = nullptr; }
+        bool zEintrag = groupSelfEntry(true).value("vk", "") == gk && groupSelfEntry(false).value("vk", "") == "0123456789abcdef0123456789abcdef";   // je Raum der eigene Schluessel
+        groupKeyWeg();
+        bool zNachEnde = bcZutrittPruefen(sdp, sigMit(gk, "", ""), ts, "", "", zg, zGrp) == 401;
         { BC_LOCK; g_accessKey.clear(); }
         bool dec1 = urlDecode("G%C3%A4st+1") == nm;                          // '+' bleibt '+'
         bool vidOk = vidGueltig("abc123") && !vidGueltig("a-b") && !vidGueltig("") && !vidGueltig(std::string(33, 'a'));
@@ -8755,7 +8809,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         std::string s = std::string("hmac=") + (macOk ? "OK" : ("FALSCH:" + mac)) +
             " gate:" + g1 + "/" + g2 + "/" + g3 + "/" + g4 + " (erwartet pending/pending/granted/banned)\n" +
             "sig2=" + ok(sOk) + " vidTausch=" + ok(sVidX) + " nameTausch=" + ok(sNameX) + " veraltet=" + ok(sAlt) +
-            " urlDecode=" + ok(dec1) + " vid=" + ok(vidOk) + " utf8=" + ok(k1 && k2) + " jdump=" + ok(jd) + " linkServer=" + ok(linkOk) + "\n";
+            " urlDecode=" + ok(dec1) + " vid=" + ok(vidOk) + " utf8=" + ok(k1 && k2) + " jdump=" + ok(jd) + " linkServer=" + ok(linkOk) + "\n" +
+            "zutritt: ohneGruppe=" + ok(zOhneGruppe) + " gruppe=" + ok(zGruppe) + " gruppeMitKennung=" + ok(zGruppeVid) + " einzellink=" + ok(zEinzel) +
+            " fremderSchluessel=" + ok(zFremd) + " kennungGetauscht=" + ok(zTausch) + " gesperrt=" + ok(zGesperrt) + " jeRaumEigenerSchluessel=" + ok(zEintrag) +
+            " nachGruppenende=" + ok(zNachEnde) + "\n";
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
         return 0;
