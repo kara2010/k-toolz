@@ -322,9 +322,22 @@
   // s = stalled, e = emptied (neuer Ladevorgang), x = ended, A/W = Stream neu angehaengt (Anzeige-Waechter /
   // Pausen-Reaktion), R = play() abgelehnt (N = nicht erlaubt, A = durch Pause abgebrochen, L = durch neuen
   // Ladevorgang abgebrochen, O = anderes). Hinter "p" steht der Zustand in diesem Moment:
-  // sichtbar, Fokus, Nutzeraktion erfolgt (je 1/0) und readyState.
-  var _ev = { t0: 0, t: [], ges: 0, zuletzt: false }
-  function evNeu() { _ev.t0 = Date.now(); _ev.t = []; _ev.ges = 0; _ev.zuletzt = false }
+  // sichtbar, Fokus, Nutzeraktion erfolgt (je 1/0) und readyState. v/h = Seite wird sichtbar/unsichtbar
+  // (auch aus den letzten 30 s VOR der Stream-Zuweisung, dann mit negativer Zeit; "h0" = bei der Zuweisung
+  // unsichtbar).
+  var _ev = { t0: 0, t: [], ges: 0, zuletzt: false, vor: [] }
+  function evNeu() {
+    _ev.t0 = Date.now(); _ev.t = []; _ev.ges = 0; _ev.zuletzt = false
+    _ev.vor.forEach(function (x) { if (_ev.t0 - x[1] < 30000) _ev.t.push(x[0] + Math.round((x[1] - _ev.t0) / 100)) })
+    _ev.vor = []
+    if (document.visibilityState !== 'visible') _ev.t.push('h0')
+  }
+  document.addEventListener('visibilitychange', function () {
+    var k = document.visibilityState === 'visible' ? 'v' : 'h'
+    if (_ev.vor.length >= 4) _ev.vor.shift()
+    _ev.vor.push([k, Date.now()])
+    ev(k)
+  })
   function ev(k, zusatz) { if (_ev.t0 && _ev.t.length < 80) _ev.t.push(k + Math.round((Date.now() - _ev.t0) / 100) + (zusatz || '')) }
   function evOffen() { return _ev.t.length > _ev.ges }
   function evZeile() {   // naechste noch nicht gemeldete Ereignisse, hoechstens 40 Zeichen (Grenze im Streamer)
@@ -691,7 +704,7 @@
   // und welche Stufen des Anzeige-Waechters noetig waren (A1..A3)
   var _diag = (function () {
     var u = navigator.userAgent, b = /(Firefox|FxiOS|SamsungBrowser|EdgA?|OPR|CriOS|Chrome|Version)\/(\d+)/.exec(u.replace(/Chrome\/\d+(?=.*(EdgA?|OPR|SamsungBrowser)\/)/, ''))
-    var s = /Android \d+|iPhone OS \d+|iPad|Windows|Mac OS|Linux/.exec(u)
+    var s = /Android \d+/.exec(u) || /iPhone OS \d+|iPad|Windows|Mac OS|Linux/.exec(u)   // Android zuerst: der UA-String nennt davor "Linux"
     return (b ? b[1] + b[2] : '?') + '/' + (s ? s[0].replace(/ OS|\s/g, '') : '?')
   })()
   setInterval(async function () {
@@ -770,7 +783,7 @@
         if (inb.codecId) { var c = s.get(inb.codecId); if (c && c.mimeType) codec = c.mimeType.replace('video/', '') }
         var cur = { r: inb.packetsReceived || 0, l: inb.packetsLost || 0, n: inb.nackCount || 0, p: inb.pliCount || 0,
           k: inb.keyFramesDecoded || 0, d: inb.framesDecoded || 0, f: inb.freezeCount || 0, ct: v.currentTime }
-        var p = _sd.prev || { r: 0, l: 0, n: 0, p: 0, k: 0, d: 0, f: 0, ct: cur.ct }
+        var p = _sd.prev || { r: 0, l: 0, n: 0, p: 0, k: 0, d: 0, f: 0, ct: 0 }   // ct ab 0: S1 = Wiedergabe seit der Stream-Zuweisung (vorher immer 0 ms)
         _sd.n++
         fetch(RELAY ? relayUrl('qos') : '/qos', { method: 'POST', body: JSON.stringify({
           id: _qosId + 's' + (_sd.n % 4), recv: 0, lost: 0, drop: 0, frz: 0,
@@ -820,7 +833,10 @@
   async function gateWarten(gen, pc) {
     showGate('pending'); _gatePc = pc
     if (!viewerName()) _halt = 'name'
-    var bis = Date.now() + 2500
+    // Nachfragen im Sekundentakt: nach dem Klick auf "Zulassen" vergeht so hoechstens rund 1 s bis zur
+    // naechsten Anfrage (vorher bis zu 2,5 s - gemessen 25.12.2026: Anfragen im Abstand von 2,57 s). Es ist
+    // dieselbe Verbindung und dasselbe Angebot; die Vermittlung erlaubt 1200 Anfragen je Minute und Adresse.
+    var bis = Date.now() + 1000
     while (gen === _gen && window._pc === pc && (_halt === 'name' || Date.now() < bis)) {
       window._wdStarted = Date.now(); _retryAt = Date.now() + 1500   // Watchdog: das ist kein haengender Aufbau
       await new Promise(function (r) { setTimeout(r, 250) })
@@ -1116,7 +1132,16 @@
     if (_halt) return   // abgelehnt/gesperrt/Name fehlt: nicht von selbst neu anfragen
     if (_gatePc && _gatePc === window._pc) return   // wartet auf Freigabe: die Verbindung steht absichtlich noch nicht
     var st = window._pc && window._pc.connectionState
-    if (!window._pc || st === 'failed' || st === 'disconnected' || st === 'closed') { retry(); return }
+    // Laeuft der Aufbau gerade (noch kein pc waehrend der Abfragen, oder new/connecting), wird NICHT
+    // eingegriffen: frueher loeste ein Sichtbarkeits-Ereignis in diesem Moment nach 2 s einen Neuaufbau aus,
+    // weil es noch keinen Bildzaehler gab (before == null) - die gerade gestartete, gesunde Verbindung wurde
+    // abgerissen (gemessen 25.12.2026: zweite Anfrage 3,9 s nach der ersten). Haengt der Aufbau wirklich,
+    // gilt dieselbe Frist wie im Watchdog unten.
+    if (!window._pc || st === 'new' || st === 'connecting') {
+      if (Date.now() - (window._wdStarted || 0) > (_v6Warn ? 45000 : 15000)) retry()
+      return
+    }
+    if (st === 'failed' || st === 'disconnected' || st === 'closed') { retry(); return }
     // Status meldet "gesund" – trotzdem gegenpruefen, ob wirklich wieder Bild kommt.
     var hGen = _gen
     framesDecoded().then(function (before) {
@@ -1124,7 +1149,7 @@
       _healthTimer = setTimeout(function () {
         if (document.visibilityState !== 'visible' || hGen !== _gen) return
         framesDecoded().then(function (after) {
-          if (before == null || after == null || after <= before) retry()   // kein neuer Frame in ~2s -> neu verbinden
+          if (after == null || after <= (before || 0)) retry()   // kein neuer Frame in ~2s -> neu verbinden (before fehlt direkt nach dem Verbinden: zaehlt als 0)
         })
       }, 2000)
     })
@@ -1185,7 +1210,7 @@
     if (_pw.n >= 2 || !_ev.t0 || Date.now() - _ev.t0 > 15000) return
     _pw.n++; _diag += ' W' + _pw.n
     setTimeout(function () {
-      if (window._pc !== pc || !v.paused || !v.srcObject) return
+      if (window._pc !== pc || !v.paused || !v.srcObject || document.visibilityState !== 'visible') return
       ev('W'); var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen()
     }, 0)
   })
