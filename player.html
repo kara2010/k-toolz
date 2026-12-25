@@ -322,9 +322,11 @@
   // s = stalled, e = emptied (neuer Ladevorgang), x = ended, A/W = Stream neu angehaengt (Anzeige-Waechter /
   // Pausen-Reaktion), R = play() abgelehnt (N = nicht erlaubt, A = durch Pause abgebrochen, L = durch neuen
   // Ladevorgang abgebrochen, O = anderes). Hinter "p" steht der Zustand in diesem Moment:
-  // sichtbar, Fokus, Nutzeraktion erfolgt (je 1/0) und readyState. v/h = Seite wird sichtbar/unsichtbar
+  // sichtbar, Fokus, Nutzeraktion erfolgt (je 1/0), readyState, Fehlercode des <video> (0 = keiner),
+  // Herkunft der Seite (siehe evHerkunft) und Zahl der Spuren im Stream. v/h = Seite wird sichtbar/unsichtbar
   // (auch aus den letzten 30 s VOR der Stream-Zuweisung, dann mit negativer Zeit; "h0" = bei der Zuweisung
-  // unsichtbar).
+  // unsichtbar). t = weitere Spur kam zum laufenden Stream dazu (die Wiedergabe startet mit der ersten
+  // Spur), f = Fehler des <video> mit Code, z/u = Seite vom Browser eingefroren/fortgesetzt.
   var _ev = { t0: 0, t: [], ges: 0, zuletzt: false, vor: [] }
   function evNeu() {
     _ev.t0 = Date.now(); _ev.t = []; _ev.ges = 0; _ev.zuletzt = false
@@ -349,9 +351,25 @@
     v.addEventListener(a[0], function () { ev(a[1]) })
   })
   v.addEventListener('pause', function () {
-    var ua = navigator.userActivation
-    ev('p', ':' + (document.visibilityState === 'visible' ? 1 : 0) + (document.hasFocus && document.hasFocus() ? 1 : 0) + (ua ? (ua.hasBeenActive ? 1 : 0) : '-') + v.readyState)
+    var ua = navigator.userActivation, so = v.srcObject
+    ev('p', ':' + (document.visibilityState === 'visible' ? 1 : 0) + (document.hasFocus && document.hasFocus() ? 1 : 0) + (ua ? (ua.hasBeenActive ? 1 : 0) : '-') + v.readyState +
+      (v.error ? v.error.code : 0) + evHerkunft() + (so && so.getTracks ? so.getTracks().length : 0))
   })
+  v.addEventListener('error', function () { ev('f', ':' + (v.error ? v.error.code : 0)) })
+  document.addEventListener('freeze', function () { ev('z') })
+  document.addEventListener('resume', function () { ev('u') })
+  // Wie die Seite in den Vordergrund kam: 0 = normal geladen, 1 = wird gerade vorab geladen (noch nicht
+  // angezeigt), 2 = wurde vorab geladen und dann angezeigt, 3 = aus dem Vor/Zurueck-Zwischenspeicher geholt.
+  var _ausSpeicher = false
+  window.addEventListener('pageshow', function (e) { if (e.persisted) _ausSpeicher = true })
+  function evHerkunft() {
+    try {
+      if (document.prerendering) return 1
+      var n = performance.getEntriesByType && performance.getEntriesByType('navigation')[0]
+      if (n && n.activationStart > 0) return 2
+    } catch (err) {}
+    return _ausSpeicher ? 3 : 0
+  }
   // Wiedergabe starten. Verweigert der Browser den Ton (keine Nutzeraktion), stumm weiter statt stehen
   // bleiben: ein pausiertes <video> zeigt ein Standbild, waehrend im Hintergrund alles normal ankommt.
   function abspielen() {
@@ -939,7 +957,7 @@
       // sofort abspielen statt erst beim ersten dekodierten Bild: das <video> ist dann von Beginn an
       // im Zustand "spielt" (gemessen 25.12.2026), ein verweigerter Ton faellt sofort auf.
       stream.addTrack(e.track)
-      if (v.srcObject !== stream) { evNeu(); v.srcObject = stream; abspielen() }
+      if (v.srcObject !== stream) { evNeu(); v.srcObject = stream; abspielen() } else ev('t')
       // Vom Streamer eingestellten Jitter-Puffer anwenden (siehe applyBuffer).
       applyBuffer(e.receiver)
     }
