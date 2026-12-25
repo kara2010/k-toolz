@@ -661,7 +661,7 @@
   // _qosId wird je Verbindung neu vergeben (connect()): der Streamer erkennt so einen
   // Reconnect als neuen Zuschauer, und sein Anlaufschutz der Regelung greift wieder.
   var _qosId = Math.random().toString(36).slice(2, 8)
-  var _qosPrev = null
+  var _qosPrev = null, _qosNr = 0
   // Kurzangabe fuers Streamer-Protokoll, wenn der Browser seinen Decoder nicht nennt: Browser/System
   // und welche Stufen des Anzeige-Waechters noetig waren (A1..A3)
   var _diag = (function () {
@@ -693,7 +693,7 @@
           fps: inb.framesPerSecond != null ? inb.framesPerSecond : null,
           // Diagnose (Streamer-Log qos-diag): Software-Dekodierung von AV1 sieht wie Netzverlust aus -
           // ohne Decoder-Angabe ist eine Ruckel-Ursache beim Zuschauer nicht von der Strecke zu trennen.
-          dec: inb.decoderImplementation || (_diag + (v.muted ? ' stumm' : ' ton') + (bufZiel() !== _bufMs ? ' puffer' + bufZiel() : '')), hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
+          dec: (++_qosNr % 2 === 0) ? tonZeile(s, qosPc) : inb.decoderImplementation || (_diag + (v.muted ? ' stumm' : ' ton') + (bufZiel() !== _bufMs ? ' puffer' + bufZiel() : '')), hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
           w: inb.frameWidth || 0, h: inb.frameHeight || 0, rtt: rtt,
           ps: v.paused, ct: Math.round((cur.ct - _qosPrev.ct) * 1000),   // laeuft die ANZEIGE weiter? (Standbild trotz voller Datenrate)
         }) }).catch(function () {})
@@ -707,6 +707,23 @@
   // Streamer-Protokoll unsichtbar. Darum 10 s lang jede Sekunde eine Zeile. Die Zaehlerfelder bleiben 0
   // und die Kennungen sind eigene (<id>s0..s3, reihum): die Bitratenregelung sieht darin nie Verlust.
   // dec: S<Sekunde> r<Pakete> l<verloren> n<NACK> p<PLI> k<Keyframes> d<dekodiert> f<Einfrierer> <Codec>
+  // Ton-Messzeile (25.12.2026: "kein Ton", obwohl der Player nicht stumm war - das Protokoll enthielt
+  // bis dahin keinen einzigen Tonwert). Unterscheidet: kommt Ton an (p = Pakete), traegt er Signal
+  // (e = Energie x1000; die Zahl hinter T = Sekunden seit der vorigen Tonzeile, 0 = seit Beginn), wird er abgespielt (a = an das Ausgabegeraet gegebene Samples in Tausend,
+  // c = davon kuenstlich aufgefuellt), und in welchem Zustand sind Element und Spur
+  // (m = stumm, v = Lautstaerke, t = Spur aktiv, n = Anzahl Tonspuren am <video>). "-" = Browser nennt den Wert nicht.
+  var _tonPrev = null, _tonPc = null
+  function tonZeile(s, pc) {
+    var au = null, po = null
+    s.forEach(function (r) { if (r.type === 'inbound-rtp' && r.kind === 'audio') au = r; if (r.type === 'media-playout') po = r })
+    var cur = { p: au ? au.packetsReceived || 0 : 0, e: au ? au.totalAudioEnergy || 0 : 0, c: au ? au.concealedSamples || 0 : 0, a: po ? po.totalSamplesCount || 0 : 0, z: Date.now() }
+    var p = (_tonPc === pc && _tonPrev) || { p: 0, e: 0, c: 0, a: 0, z: 0 }
+    _tonPc = pc; _tonPrev = cur
+    var spuren = v.srcObject && v.srcObject.getAudioTracks ? v.srcObject.getAudioTracks() : [], sp = spuren[0]
+    return 'T' + (p.z ? Math.round((cur.z - p.z) / 1000) : 0) + ' p' + (au ? cur.p - p.p : '-') + ' e' + (au && au.totalAudioEnergy != null ? Math.round((cur.e - p.e) * 1000) : '-')
+      + ' a' + (po ? Math.round((cur.a - p.a) / 1000) : '-') + ' c' + (au ? Math.round((cur.c - p.c) / 1000) : '-')
+      + ' m' + (v.muted ? 1 : 0) + ' v' + Math.round(v.volume * 100) + ' t' + (sp ? (sp.enabled && !sp.muted && sp.readyState === 'live' ? 1 : 0) : '-') + ' n' + spuren.length
+  }
   var _sd = { pc: null, n: 0, prev: null, laeuft: false }
   setInterval(async function () {
     var pc = window._pc
@@ -731,7 +748,7 @@
           id: _qosId + 's' + (_sd.n % 4), recv: 0, lost: 0, drop: 0, frz: 0,
           jit: inb.jitter != null ? Math.round(inb.jitter * 1000) : 0,
           fps: inb.framesPerSecond != null ? inb.framesPerSecond : null,
-          dec: 'S' + _sd.n + ' r' + (cur.r - p.r) + ' l' + (cur.l - p.l) + ' n' + (cur.n - p.n) + ' p' + (cur.p - p.p)
+          dec: _sd.n % 5 === 0 ? tonZeile(s, pc) : 'S' + _sd.n + ' r' + (cur.r - p.r) + ' l' + (cur.l - p.l) + ' n' + (cur.n - p.n) + ' p' + (cur.p - p.p)
             + ' k' + (cur.k - p.k) + ' d' + (cur.d - p.d) + ' f' + (cur.f - p.f) + ' ' + codec,
           hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
           w: inb.frameWidth || 0, h: inb.frameHeight || 0, rtt: rtt,
