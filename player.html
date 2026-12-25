@@ -700,6 +700,47 @@
     } catch (e) {}
   }, 5000)
 
+  // Startdiagnose: Die regulaere Meldung kommt erst nach 10 s - was in den ersten Sekunden einer
+  // Verbindung geschieht (Verlust, Nachforderungen, Keyframe-Anfragen, dekodierte Bilder), war im
+  // Streamer-Protokoll unsichtbar. Darum 10 s lang jede Sekunde eine Zeile. Die Zaehlerfelder bleiben 0
+  // und die Kennungen sind eigene (<id>s0..s3, reihum): die Bitratenregelung sieht darin nie Verlust.
+  // dec: S<Sekunde> r<Pakete> l<verloren> n<NACK> p<PLI> k<Keyframes> d<dekodiert> f<Einfrierer> <Codec>
+  var _sd = { pc: null, n: 0, prev: null, laeuft: false }
+  setInterval(async function () {
+    var pc = window._pc
+    if (!pc || pc.connectionState !== 'connected') return
+    if (pc !== _sd.pc) { _sd.pc = pc; _sd.n = 0; _sd.prev = null }
+    if (_sd.n >= 10 || _sd.laeuft) return
+    if (document.visibilityState !== 'visible') { _sd.n = 10; return }
+    _sd.laeuft = true
+    try {
+      var s = await pc.getStats(), inb = null, rtt = null, codec = ''
+      s.forEach(function (r) {
+        if (r.type === 'inbound-rtp' && r.kind === 'video') inb = r
+        if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded' && r.currentRoundTripTime != null) rtt = Math.round(r.currentRoundTripTime * 1000)
+      })
+      if (inb && window._pc === pc) {
+        if (inb.codecId) { var c = s.get(inb.codecId); if (c && c.mimeType) codec = c.mimeType.replace('video/', '') }
+        var cur = { r: inb.packetsReceived || 0, l: inb.packetsLost || 0, n: inb.nackCount || 0, p: inb.pliCount || 0,
+          k: inb.keyFramesDecoded || 0, d: inb.framesDecoded || 0, f: inb.freezeCount || 0, ct: v.currentTime }
+        var p = _sd.prev || { r: 0, l: 0, n: 0, p: 0, k: 0, d: 0, f: 0, ct: cur.ct }
+        _sd.n++
+        fetch(RELAY ? relayUrl('qos') : '/qos', { method: 'POST', body: JSON.stringify({
+          id: _qosId + 's' + (_sd.n % 4), recv: 0, lost: 0, drop: 0, frz: 0,
+          jit: inb.jitter != null ? Math.round(inb.jitter * 1000) : 0,
+          fps: inb.framesPerSecond != null ? inb.framesPerSecond : null,
+          dec: 'S' + _sd.n + ' r' + (cur.r - p.r) + ' l' + (cur.l - p.l) + ' n' + (cur.n - p.n) + ' p' + (cur.p - p.p)
+            + ' k' + (cur.k - p.k) + ' d' + (cur.d - p.d) + ' f' + (cur.f - p.f) + ' ' + codec,
+          hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
+          w: inb.frameWidth || 0, h: inb.frameHeight || 0, rtt: rtt,
+          ps: v.paused, ct: Math.round((cur.ct - p.ct) * 1000),
+        }) }).catch(function () {})
+        _sd.prev = cur
+      }
+    } catch (e) {}
+    _sd.laeuft = false
+  }, 1000)
+
   function iceComplete(pc) {
     return new Promise(function (r) {
       if (pc.iceGatheringState === 'complete') return r()
