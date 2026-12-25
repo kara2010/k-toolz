@@ -634,6 +634,13 @@
   // Reconnect als neuen Zuschauer, und sein Anlaufschutz der Regelung greift wieder.
   var _qosId = Math.random().toString(36).slice(2, 8)
   var _qosPrev = null
+  // Kurzangabe fuers Streamer-Protokoll, wenn der Browser seinen Decoder nicht nennt: Browser/System
+  // und welche Stufen des Anzeige-Waechters noetig waren (A1..A3)
+  var _diag = (function () {
+    var u = navigator.userAgent, b = /(Firefox|FxiOS|SamsungBrowser|EdgA?|OPR|CriOS|Chrome|Version)\/(\d+)/.exec(u.replace(/Chrome\/\d+(?=.*(EdgA?|OPR|SamsungBrowser)\/)/, ''))
+    var s = /Android \d+|iPhone OS \d+|iPad|Windows|Mac OS|Linux/.exec(u)
+    return (b ? b[1] + b[2] : '?') + '/' + (s ? s[0].replace(/ OS|\s/g, '') : '?')
+  })()
   setInterval(async function () {
     if (!window._pc || window._pc.connectionState !== 'connected') { _qosPrev = null; return }
     var qosPc = window._pc, qosId = _qosId
@@ -658,7 +665,7 @@
           fps: inb.framesPerSecond != null ? inb.framesPerSecond : null,
           // Diagnose (Streamer-Log qos-diag): Software-Dekodierung von AV1 sieht wie Netzverlust aus -
           // ohne Decoder-Angabe ist eine Ruckel-Ursache beim Zuschauer nicht von der Strecke zu trennen.
-          dec: inb.decoderImplementation || '', hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
+          dec: inb.decoderImplementation || (_diag + (v.muted ? ' stumm' : ' ton')), hw: inb.powerEfficientDecoder != null ? !!inb.powerEfficientDecoder : null,
           w: inb.frameWidth || 0, h: inb.frameHeight || 0, rtt: rtt,
           ps: v.paused, ct: Math.round((cur.ct - _qosPrev.ct) * 1000),   // laeuft die ANZEIGE weiter? (Standbild trotz voller Datenrate)
         }) }).catch(function () {})
@@ -991,7 +998,38 @@
   // (stiller Tod, z. B. Sender-Absturz) -> neu. Damit erholt sich der Player
   // selbst dann, wenn ein Einzelpfad (Event verpasst, Retry-Kette gerissen,
   // Hintergrund-Timing) versagt hat.
-  var _wdFrames = -1, _wdStall = 0, _wdZeit = -1, _wdBild = 0
+  // --- Anzeige-Waechter: Bilder werden dekodiert, das <video> bleibt aber stehen (gemessen 25.12.2026:
+  // 57 fps dekodiert, 0 ms Wiedergabe, nicht pausiert; eine neue Verbindung lief sofort). Stufen:
+  // 1 = Stream neu anhaengen, 2 = neu verbinden, 3 = neu verbinden mit H.264. Danach Schluss, keine
+  // Endlosschleife; laeuft das Bild 10 s am Stueck, beginnt es wieder bei Stufe 1.
+  var _anz = { pc: null, ct: -1, seit: 0, lauf: 0, dek: null, stufe: 0, prueft: false }
+  setInterval(function () {
+    var pc = window._pc, t = Date.now(), ct = v.currentTime
+    if (!pc || pc.connectionState !== 'connected' || document.visibilityState !== 'visible' || _halt || retrying || v.paused || pc !== _anz.pc || ct !== _anz.ct) {
+      if (pc !== _anz.pc || v.paused || document.visibilityState !== 'visible' || t - _anz.seit > 1500) _anz.lauf = t
+      if (_anz.stufe && t - _anz.lauf > 10000) _anz.stufe = 0
+      _anz.pc = pc; _anz.ct = ct; _anz.seit = t; _anz.dek = null
+      return
+    }
+    if (_anz.prueft || _anz.stufe >= 3) return
+    if (_anz.dek == null) {   // Stand ab Beginn des Stillstands
+      _anz.prueft = true
+      framesDecoded().then(function (n) { _anz.prueft = false; if (window._pc === pc && v.currentTime === ct) _anz.dek = n || 0 })
+      return
+    }
+    if (t - _anz.seit < 1500) return
+    _anz.prueft = true
+    framesDecoded().then(function (n) {
+      _anz.prueft = false
+      if (window._pc !== pc || v.currentTime !== ct || n == null || n - _anz.dek < 10) return   // kommt nichts an, ist es kein Anzeigefehler
+      _anz.stufe++; _anz.seit = Date.now(); _anz.dek = null; _diag += ' A' + _anz.stufe
+      console.warn('[anzeige] Bild steht trotz dekodierter Frames -> Stufe ' + _anz.stufe)
+      if (_anz.stufe === 1) { var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen(); return }
+      if (_anz.stufe === 3) try { sessionStorage.setItem('ktoolzForceH264', '1') } catch (e) {}
+      retry()
+    })
+  }, 500)
+  var _wdFrames = -1, _wdStall = 0
   window._wdStarted = Date.now()
   setInterval(function () {
     // _halt: nach Ablehnung NIE selbst neu anfragen. _retryAt: ein geplanter Neuaufbau
@@ -1010,11 +1048,6 @@
     if (v.paused) abspielen()
     framesDecoded().then(function (n) {
       if (n == null || window._pc !== pc) return
-      // Es wird dekodiert, die Anzeige laeuft aber nicht weiter: Stream am <video> neu anhaengen
-      var ct = v.currentTime
-      if (n > _wdFrames && ct === _wdZeit) { if (++_wdBild >= 2) { _wdBild = 0; var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen() } }
-      else _wdBild = 0
-      _wdZeit = ct
       if (n === _wdFrames) {
         _wdStall++
         if (_wdStall >= 3) { _wdStall = 0; retry() }
