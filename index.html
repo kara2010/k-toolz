@@ -1961,7 +1961,6 @@ const I18N_EN = {
   'Verschlüsselt den Verbindungsaufbau zu deinem PC mit einem kostenlosen Zertifikat von Let\'s Encrypt – Bild und Ton sind ohnehin immer verschlüsselt. Für die Prüfung öffnet K-Toolz beim Streamstart kurz Port 80 am Router. Klappt das nicht, läuft der Stream unverschlüsselt weiter, und K-Toolz zeigt den Grund an. Let\'s Encrypt erhält dabei deine öffentliche IP-Adresse; jedes ausgestellte Zertifikat steht mit dieser Adresse dauerhaft in öffentlichen Listen. Mit dem Einschalten stimmst du den Nutzungsbedingungen von Let\'s Encrypt zu.': 'Encrypts the connection setup to your PC with a free certificate from Let\'s Encrypt – video and audio are always encrypted anyway. For the check, K-Toolz briefly opens port 80 on your router when the stream starts. If that fails, the stream keeps running unencrypted and K-Toolz shows the reason. Let\'s Encrypt receives your public IP address; every certificate issued is permanently listed in public logs with that address. By turning this on you agree to the Let\'s Encrypt terms of service.',
   '  ·  ⏳ Verschlüsselung wird eingerichtet…': '  ·  ⏳ Setting up encryption…',
   '  ·  🔒 verschlüsselt': '  ·  🔒 encrypted',
-  'von außen nicht erreichbar': 'not reachable from outside',
   'Let\'s Encrypt ist kürzlich gescheitert – neuer Versuch in {n} Min.': 'Let\'s Encrypt failed recently – next attempt in {n} min',
   'Let\'s Encrypt hat kein Zertifikat ausgestellt': 'Let\'s Encrypt did not issue a certificate',
   'Zertifikat konnte nicht geladen werden': 'Certificate could not be loaded',
@@ -5690,14 +5689,16 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           if (tl.laeuft) net += window.tr('  ·  ⏳ Verschlüsselung wird eingerichtet…')
           else {
             if (tl.v4 || tl.v6) net += window.tr('  ·  🔒 verschlüsselt')
-            const grund = (code, det) => code === 'unerreichbar' ? window.tr('von außen nicht erreichbar')
-              : code === 'sperre' ? window.tr('Let\'s Encrypt ist kürzlich gescheitert – neuer Versuch in {n} Min.').replace('{n}', () => String(det || '60'))
+            const grund = (code, det) => code === 'sperre' ? window.tr('Let\'s Encrypt ist kürzlich gescheitert – neuer Versuch in {n} Min.').replace('{n}', () => String(det || '60'))
               : code === 'le' ? window.tr('Let\'s Encrypt hat kein Zertifikat ausgestellt') + (det ? ' (' + det + ')' : '')
               : code === 'tls' ? window.tr('Zertifikat konnte nicht geladen werden') + (det ? ' (' + det + ')' : '')
               : ''
+            // Ein von aussen nicht erreichbarer Weg steht in keinem Link und in keiner Verbindungsadresse -
+            // ueber ihn kommt kein Zuschauer, er zaehlt deshalb nicht als unverschluesselt.
+            const offen = (ok, code) => !ok && code && code !== 'keine' && code !== 'unerreichbar'
             const zeilen = []
-            if (!tl.v6 && tl.code6 && tl.code6 !== 'keine') zeilen.push('IPv6: ' + grund(tl.code6, tl.grund6))
-            if (!tl.v4 && tl.code4 && tl.code4 !== 'keine') zeilen.push('IPv4: ' + grund(tl.code4, tl.grund4))
+            if (offen(tl.v6, tl.code6)) zeilen.push('IPv6: ' + grund(tl.code6, tl.grund6))
+            if (offen(tl.v4, tl.code4)) zeilen.push('IPv4: ' + grund(tl.code4, tl.grund4))
             if (zeilen.length) tlsHtml = '<div style="color:#f5b942; margin-top:8px; line-height:1.4">' + esc(window.tr((tl.v4 || tl.v6) ? '⚠️ Teilweise unverschlüsselt:' : '⚠️ Unverschlüsselt:')) + '<br>' + zeilen.map(esc).join('<br>') + '</div>'
           }
         }
