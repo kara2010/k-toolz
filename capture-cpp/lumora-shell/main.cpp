@@ -1353,8 +1353,39 @@ static std::set<std::string> g_blockedIps;    // kick mit Sperre (bis App-Ende),
 static std::set<std::string> g_blockedVids;   // dito ueber die Zuschauer-Kennung - wirkt auch ueber die Vermittlung
 static std::set<std::string> g_grantedIps;    // Quelladressen, die den Tuersteher bestanden haben (fuer /cfg-TURN-Daten)
 static std::mutex g_qosMx;
-struct QosEntry { ULONGLONG t; bool bad; double lossRate; int badStreak; ULONGLONG first; long long pkts; std::string ip; };
+struct QosEntry { ULONGLONG t; bool bad; double lossRate; int badStreak; ULONGLONG first; long long pkts; std::string ip; int schwerStreak = 0; };
 static std::map<std::string, QosEntry> g_qosMap;   // Zuschauer-QoS fuer die adaptive Bitrate
+// Rechenkern der Verlustregelung, ohne Uhr und globalen Zustand (Selbsttest --test-regelung).
+static const double QOS_SCHWER = 0.12;            // ab diesem Verlust Notabstieg
+static const long long QOS_MIN_PKTS = 500;        // kleinere Fenster tragen keine Aussage (9 von 16 sind 56%, aber kein Signal)
+static const ULONGLONG QOS_SCHONFRIST = 12000;    // ms ab der ersten Meldung eines Zuschauers
+// Neues Messfenster eines Zuschauers. first = Zeitpunkt seiner ersten Meldung (bleibt erhalten).
+static QosEntry qosFenster(const QosEntry* prev, ULONGLONG now, long long recv, long long lost, long long drop, long long frz, const std::string& ip) {
+    QosEntry e{};
+    e.t = now; e.ip = ip; e.pkts = lost + recv; e.first = prev ? prev->first : now;
+    e.lossRate = e.pkts > 0 ? (double)lost / (double)e.pkts : 0.0;
+    e.bad = e.lossRate > 0.02 || ((frz > 0 || drop > 15) && e.lossRate > 0.005);
+    e.badStreak = e.bad ? (prev ? prev->badStreak : 0) + 1 : 0;
+    e.schwerStreak = (e.lossRate >= QOS_SCHWER && e.pkts >= QOS_MIN_PKTS) ? (prev ? prev->schwerStreak : 0) + 1 : 0;
+    return e;
+}
+// Gesamturteil ueber alle Zuschauer; veraltete Eintraege fallen heraus. bad = normale Stufe runter,
+// worstLoss = hoechster BESTAETIGTER Verlust (>= QOS_SCHWER -> Notabstieg).
+// Schonfrist: Verlust in den ersten 12 s zaehlt nicht, weil ein einzelnes schlechtes Startfenster
+// (Decoder-Anlauf, Pufferaufbau) den Stream sonst minutenlang grundlos drosselt. Ausnahme: ZWEI
+// schwere Fenster in Folge sind kein Anlauf-Effekt mehr, sondern eine ueberlastete Strecke.
+static void qosBewerten(std::map<std::string, QosEntry>& m, ULONGLONG now, bool& bad, double& worstLoss) {
+    bad = false; worstLoss = 0;
+    for (auto it = m.begin(); it != m.end();) {
+        const QosEntry& e = it->second;
+        if (now - e.t > 15000) { it = m.erase(it); continue; }
+        bool schonfrist = now - e.first < QOS_SCHONFRIST;
+        if (!schonfrist && e.badStreak >= 2) bad = true;
+        bool bestaetigt = schonfrist ? e.schwerStreak >= 2 : e.badStreak >= 2;
+        if (now - e.t <= 8000 && bestaetigt && e.pkts >= QOS_MIN_PKTS && e.lossRate > worstLoss) worstLoss = e.lossRate;
+        ++it;
+    }
+}
 
 // Kurzlebige Prozess-weite Log-Sperre: Rotation (Umbenennen) und Anhaengen duerfen sich nicht kreuzen.
 static std::mutex g_logMx;
@@ -1427,8 +1458,6 @@ static void bcQosReport(const std::string& ip, const json& q) {
     { BC_LOCK; if (g_blockedIps.count(ip)) return; }
     auto num = [&](const char* k) -> long long { auto it = q.find(k); return (it != q.end() && it->is_number()) ? (std::max)(0ll, it->get<long long>()) : 0ll; };
     long long recv = num("recv"), lost = num("lost"), drop = num("drop"), frz = num("frz");
-    double lossRate = (lost + recv) > 0 ? (double)lost / (double)(lost + recv) : 0.0;
-    bool bad = lossRate > 0.02 || ((frz > 0 || drop > 15) && lossRate > 0.005);
     std::string key;
     if (q.contains("id") && q["id"].is_string()) for (unsigned char c : q["id"].get<std::string>()) { if (isalnum(c) && key.size() < 40) key.push_back((char)c); }
     key = ip + "#" + key;   // Kennung je Quelladresse (fremde Adresse kann keine fremde Kennung ueberschreiben)
@@ -1440,14 +1469,9 @@ static void bcQosReport(const std::string& ip, const json& q) {
         int perIp = 0; for (auto& [k, e] : g_qosMap) if (e.ip == ip) perIp++;
         if (perIp >= 16 || g_qosMap.size() >= 64) return;
     }
-    int streak = bad ? ((prev != g_qosMap.end() ? prev->second.badStreak : 0) + 1) : 0;
-    // first = Beitrittszeit dieses Zuschauers (bleibt ueber Meldungen erhalten): seine ersten
-    // Messfenster sind konstruktionsbedingt Muell (Decoder-Anlauf, Puffer-Fuellung, Wi-Fi-
-    // Ratenanpassung) und duerfen die Regelung nicht ausloesen. pkts = Fenstergroesse fuer
-    // die statistische Untergrenze.
-    ULONGLONG first = prev != g_qosMap.end() ? prev->second.first : nowT;
-    g_qosMap[key] = { nowT, bad, lossRate, streak, first, lost + recv, ip };
-    if (bad) bcLogStream("qos: " + key + " lost=" + std::to_string(lost) + "/" + std::to_string(lost + recv) + " !");
+    QosEntry neu = qosFenster(prev != g_qosMap.end() ? &prev->second : nullptr, nowT, recv, lost, drop, frz, ip);
+    g_qosMap[key] = neu;
+    if (neu.bad) bcLogStream("qos: " + key + " lost=" + std::to_string(lost) + "/" + std::to_string(lost + recv) + " !");
     // Diagnosezeile JEDER Meldung (alle 5 s je Zuschauer): vorher nur schlechte Fenster und nur der
     // Verlust - Bildrate, verworfene/eingefrorene Frames und Decoder des Zuschauers gingen verloren,
     // Schwankungen ohne Paketverlust waren im Log unsichtbar.
@@ -2848,27 +2872,11 @@ static void bcAdaptTick() {
     if (!jv(s, "streamAdaptive", true)) return;
     ULONGLONG now = GetTickCount64();
     bool bad = false; double worstLoss = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_qosMx);
-        for (auto it = g_qosMap.begin(); it != g_qosMap.end();) {
-            if (now - it->second.t > 15000) { it = g_qosMap.erase(it); continue; }
-            // Schonfrist: die ersten 12s nach Beitritt zaehlen nicht (Beitritts-Schub:
-            // Decoder-Anlauf/Pufferaufbau erzeugte 20% "Verlust" und loeste den Notabstieg
-            // aus - der Stream lief dann 2 min unnoetig auf halber Bitrate, s. Log 20:22).
-            if (now - it->second.first < 12000) { ++it; continue; }
-            if (it->second.badStreak >= 2) bad = true;
-            // Notabstieg nur auf BESTAETIGTEN Verlust: >=2 schlechte Fenster in Folge und
-            // ein statistisch tragfaehiges Fenster (>=500 Pakete; 9 verloren von 16 sind
-            // 56%, aber kein Signal).
-            if (now - it->second.t <= 8000 && it->second.badStreak >= 2 && it->second.pkts >= 500
-                && it->second.lossRate > worstLoss) worstLoss = it->second.lossRate;
-            ++it;
-        }
-    }
+    { std::lock_guard<std::mutex> lk(g_qosMx); qosBewerten(g_qosMap, now, bad, worstLoss); }
     const int maxLevel = (int)(sizeof(BC_ADAPT_F) / sizeof(int)) - 1;
     int base = (std::max)(1000, jv(s, "streamUploadKbit", 8000));
     auto lvKbit = [&](int lv) { return lv <= 0 ? base : (std::max)(3000, (int)(base * BC_ADAPT_F[lv] / 100.0 / 100.0 + 0.5) * 100); };
-    if (worstLoss >= 0.12 && g_adaptLevel < maxLevel && now - g_adaptLastChange >= 6000) {   // NOTABSTIEG
+    if (worstLoss >= QOS_SCHWER && g_adaptLevel < maxLevel && now - g_adaptLastChange >= 6000) {   // NOTABSTIEG
         int target = (std::min)(maxLevel, g_adaptLevel + (worstLoss >= 0.30 ? 3 : 2));
         if (lvKbit(target) < lvKbit(g_adaptLevel)) {
             // Anti-Pendel gilt AUCH hier: ein Notabstieg kurz nach einer Rauf-Probe heisst
@@ -9681,6 +9689,82 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             pruef("Thread-Fangnetz: Ausnahmen aus zwei Threads ueberlebt", lief.load() == 2);
         }
         res = "robust-Selbsttest: " + std::string(fehler ? "FEHLER" : "ok") + "\n" + res;
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return fehler ? 1 : 0;
+    }
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-regelung") == 0) {
+        // Verlustregelung mit nachgestellter Uhr: Meldungen alle 5 s, Regeltakt alle 5 s in jeder Phasenlage.
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* was, bool ok) {
+            res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler;
+        };
+        struct F { long long lost, ges; };
+        struct Erg { int notAb = -1; double verlust = 0; int schlecht = -1; };   // Sekunden/Millisekunden ab der ersten Meldung, -1 = nie
+        auto lauf = [](const std::vector<std::vector<F>>& zuschauer, int phase) {
+            std::map<std::string, QosEntry> m; Erg r; const ULONGLONG t0 = 1000000;
+            size_t n = 0; for (auto& z : zuschauer) n = (std::max)(n, z.size());
+            for (int ms = 0; ms < (int)n * 5000 + 20000; ms += 100) {
+                if (ms % 5000 == 0) for (size_t z = 0; z < zuschauer.size(); ++z) {
+                    size_t k = ms / 5000; if (k >= zuschauer[z].size()) continue;
+                    std::string key = std::to_string(z); auto p = m.find(key);
+                    F f = zuschauer[z][k];
+                    QosEntry e = qosFenster(p != m.end() ? &p->second : nullptr, t0 + ms, f.ges - f.lost, f.lost, 0, 0, "x");
+                    m[key] = e;
+                }
+                if (ms % 5000 == phase) {
+                    bool bad; double w; qosBewerten(m, t0 + ms, bad, w);
+                    if (bad && r.schlecht < 0) r.schlecht = ms;
+                    if (w >= QOS_SCHWER && r.notAb < 0) { r.notAb = ms; r.verlust = w; }
+                }
+            }
+            return r;
+        };
+        // Alle Phasenlagen: fruehester und spaetester Notabstieg (-1 = in mindestens einer Lage keiner)
+        auto alle = [&](const std::vector<std::vector<F>>& z, int& frueh, int& spaet, bool& jemals, bool& jemalsSchlecht) {
+            frueh = 1 << 30; spaet = 0; jemals = false; jemalsSchlecht = false; bool immer = true;
+            for (int ph = 100; ph < 5000; ph += 100) {
+                Erg r = lauf(z, ph); if (r.schlecht >= 0) jemalsSchlecht = true;
+                if (r.notAb < 0) { immer = false; continue; }
+                jemals = true; frueh = (std::min)(frueh, r.notAb); spaet = (std::max)(spaet, r.notAb);
+            }
+            if (!immer) spaet = -1;
+        };
+        int fr, sp; bool je, js;
+        const F ok{ 0, 12000 };
+        alle({ { { 2259, 13882 }, { 2430, 13120 }, { 822, 12220 }, { 4812, 15916 } } }, fr, sp, je, js);
+        pruef("Starker Verlust ab Beitritt: Senkung nach dem zweiten Fenster, hoechstens 10 s nach der ersten Meldung", je && fr >= 5000 && sp > 0 && sp < 10000);
+        pruef("Starker Verlust ab Beitritt: gemeldeter Verlust = letztes Fenster", lauf({ { { 2259, 13882 }, { 2430, 13120 } } }, 1000).verlust > 0.18 && lauf({ { { 2259, 13882 }, { 2430, 13120 } } }, 1000).verlust < 0.19);
+        alle({ { { 2400, 12000 }, ok, ok, ok, ok } }, fr, sp, je, js);
+        pruef("Ein schlechtes Startfenster (20 %), danach sauber: keine Senkung", !je && !js);
+        alle({ { { 5000, 12000 }, ok, ok, ok, ok } }, fr, sp, je, js);
+        pruef("Ein sehr schlechtes Startfenster (42 %), danach sauber: keine Senkung", !je && !js);
+        alle({ { { 2400, 12000 }, ok, { 2400, 12000 }, ok, ok } }, fr, sp, je, js);
+        pruef("Schwere Fenster mit sauberem dazwischen: keine Senkung", !je && !js);
+        alle({ { { 1158, 11139 }, { 1568, 12749 }, { 46, 11409 }, ok, ok } }, fr, sp, je, js);
+        pruef("Nur eines der beiden Startfenster ueber 12 %: keine Senkung", !je && !js);
+        alle({ { { 100, 499 }, { 100, 499 }, ok, ok } }, fr, sp, je, js);
+        pruef("Zwei schwere Fenster mit zu wenigen Paketen: keine Senkung", !je);
+        alle({ { { 600, 12000 }, { 600, 12000 }, ok, ok, ok } }, fr, sp, je, js);
+        pruef("Maessiger Verlust (5 %) nur in der Schonfrist: keine Senkung", !je && !js);
+        alle({ { ok, ok, ok, ok, { 600, 12000 }, { 600, 12000 }, { 600, 12000 } } }, fr, sp, je, js);
+        pruef("Maessiger Verlust nach der Schonfrist: normale Stufe, kein Notabstieg", !je && js);
+        alle({ { ok, ok, ok, ok, { 600, 12000 }, { 2400, 12000 }, ok } }, fr, sp, je, js);
+        pruef("Nach der Schonfrist wie bisher: maessig, dann schwer -> Notabstieg", je && fr >= 25000 && sp > 0 && sp < 30000);
+        alle({ { ok, ok, ok, ok, { 3600, 12000 }, ok, ok } }, fr, sp, je, js);
+        pruef("Nach der Schonfrist wie bisher: ein einzelnes schweres Fenster senkt nicht", !je && !js);
+        alle({ { ok, ok, ok, ok }, { { 2400, 12000 }, { 2400, 12000 }, ok, ok } }, fr, sp, je, js);
+        pruef("Zwei Zuschauer: der gestoerte loest aus, der saubere verdeckt ihn nicht", je && sp > 0 && sp < 10000);
+        alle({ { { 2400, 12000 }, ok, ok, ok }, { ok, { 2400, 12000 }, ok, ok } }, fr, sp, je, js);
+        pruef("Zwei Zuschauer mit je einem schweren Fenster: wird nicht zusammengezaehlt", !je && !js);
+        {
+            std::map<std::string, QosEntry> m; bool bad; double w;
+            QosEntry a = qosFenster(nullptr, 1000, 9600, 2400, 0, 0, "x"); m["a"] = qosFenster(&a, 6000, 9600, 2400, 0, 0, "x");
+            qosBewerten(m, 14001, bad, w); pruef("Meldung aelter als 8 s loest keinen Notabstieg aus", w == 0);
+            qosBewerten(m, 21001, bad, w); pruef("Meldung aelter als 15 s faellt heraus", m.empty() && !bad);
+            QosEntry leer = qosFenster(nullptr, 1000, 0, 0, 0, 5, "x"); pruef("Leeres Fenster zaehlt nicht als Verlust", !leer.bad && leer.lossRate == 0 && leer.schwerStreak == 0);
+        }
+        res = "regelung-Selbsttest: " + std::string(fehler ? "FEHLER" : "ok") + "\n" + res;
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
         return fehler ? 1 : 0;
     }
