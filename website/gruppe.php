@@ -1366,6 +1366,7 @@ echo <<<'HTMLJS'
       retryAt: 0,        // vom Streamer abgewiesen: fruehester Zeitpunkt der naechsten Anfrage
       lastFrames: -1, stallCount: 0,   // Watchdog: kommen wirklich neue Bilder an?
     }
+    t.video.addEventListener('error', function () { setTimeout(function () { tileFehler(t) }, 0) })
     var ico = el.querySelector('.statsIco')
     ico.onclick = function (e) { e.stopPropagation(); t.statsOn = !t.statsOn; el.classList.toggle('stats-on', t.statsOn) }
     ico.ondblclick = function (e) { e.stopPropagation() }
@@ -1566,6 +1567,18 @@ echo <<<'HTMLJS'
       else t.connecting = false
     }
   }
+  // Fehler des <video>: Faellt die Tonausgabe des Geraets aus, haelt Chrome Bild UND Ton an. play() bewirkt
+  // dann nichts, und weil weiter Bilder dekodiert werden, haelt der Watchdog die Kachel fuer gesund - sie
+  // blieb dauerhaft stehen. Nur neues Anhaengen des Streams loescht den Fehler (hoechstens 3-mal je Minute).
+  function tileFehler(t) {
+    var v = t.video, so = v.srcObject, jetzt = Date.now()
+    if (!v.error || !so || (document.visibilityState !== 'visible' && !pipWin)) return
+    t.fehler = (t.fehler || []).filter(function (x) { return jetzt - x < 60000 })
+    if (t.fehler.length >= 3) return
+    t.fehler.push(jetzt)
+    v.srcObject = null; v.srcObject = so
+    v.play().catch(function () {})
+  }
   function framesDecoded(t) {
     return new Promise(function (res) {
       if (!t.pc) return res(null)
@@ -1593,6 +1606,7 @@ echo <<<'HTMLJS'
       if (Date.now() - t.startedAt > 15000) connectTile(t)
       return
     }
+    if (t.video.error) tileFehler(t)   // Bremse abgelaufen oder Fehler im Hintergrund: hier nachholen
     if (t.video.paused) t.video.play().catch(function () {})
     var n = await framesDecoded(t)
     if (n == null || t.connecting || !t.pc) return
