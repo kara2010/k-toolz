@@ -319,8 +319,8 @@
   // Der Player pausiert nie selbst; trotzdem meldete das Handy zweimal "pausiert" kurz nach dem Start
   // (Protokolle 25.12.2026). Festgehalten wird, WANN der Browser was meldet, jeweils mit Zehntelsekunden
   // seit der Stream-Zuweisung: m = Metadaten, P = play, g = playing (Bild laeuft), p = pause, w = waiting,
-  // s = stalled, e = emptied (neuer Ladevorgang), x = ended, A/W = Stream neu angehaengt (Anzeige-Waechter /
-  // Pausen-Reaktion), R = play() abgelehnt (N = nicht erlaubt, A = durch Pause abgebrochen, L = durch neuen
+  // s = stalled, e = emptied (neuer Ladevorgang), x = ended, A/W/F = Stream neu angehaengt (Anzeige-Waechter /
+  // Pausen-Reaktion / nach Fehler des <video>), R = play() abgelehnt (N = nicht erlaubt, A = durch Pause abgebrochen, L = durch neuen
   // Ladevorgang abgebrochen, O = anderes). Hinter "p" steht der Zustand in diesem Moment:
   // sichtbar, Fokus, Nutzeraktion erfolgt (je 1/0), readyState, Fehlercode des <video> (0 = keiner),
   // Herkunft der Seite (siehe evHerkunft) und Zahl der Spuren im Stream. v/h = Seite wird sichtbar/unsichtbar
@@ -1146,6 +1146,7 @@
     })
   }
   function resume() {
+    if (v.error) fehlerBeheben()   // im Hintergrund aufgetretener Fehler: play() allein bliebe wirkungslos
     abspielen()
     if (_halt) return   // abgelehnt/gesperrt/Name fehlt: nicht von selbst neu anfragen
     if (_gatePc && _gatePc === window._pc) return   // wartet auf Freigabe: die Verbindung steht absichtlich noch nicht
@@ -1207,7 +1208,7 @@
       if (window._pc !== pc || v.currentTime !== ct || n == null || n - _anz.dek < 10) return   // kommt nichts an, ist es kein Anzeigefehler
       _anz.stufe++; _anz.seit = Date.now(); _anz.dek = null; _diag += ' A' + _anz.stufe
       console.warn('[anzeige] Bild steht trotz dekodierter Frames -> Stufe ' + _anz.stufe)
-      if (_anz.stufe === 1) { ev('A'); var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen(); return }
+      if (_anz.stufe === 1) { neuAnhaengen('A'); return }
       if (_anz.stufe === 3) try { sessionStorage.setItem('ktoolzForceH264', '1') } catch (e) {}
       retry()
     })
@@ -1216,7 +1217,7 @@
   // Gemessen 25.12.2026 (zweimal, Handy): der Browser pausiert das <video> rund 0,5 s nach dem Start. Der
   // Watchdog rief erst bis zu 4 s spaeter play(); danach stand die Anzeige trotz 60 dekodierter Bilder je
   // Sekunde weiter, bis der Anzeige-Waechter den Stream neu anhaengte - zusammen rund 5,5 s Standbild, in
-  // denen auch kein Ton lief. WARUM der Browser pausiert, ist nicht bekannt (siehe Ereignisprotokoll).
+  // denen auch kein Ton lief. Warum der Browser an diesem Tag pausierte, ist nicht belegt (siehe unten: Fehler).
   // Hier wird derselbe Schritt, der beide Male half, sofort ausgefuehrt: Stream neu anhaengen und
   // abspielen. Hoechstens 2-mal je Verbindung und nur in den ersten 15 s; alles danach (Anruf, ein anderes
   // Programm uebernimmt den Ton) bleibt wie bisher dem 4-s-Watchdog ueberlassen.
@@ -1229,9 +1230,26 @@
     _pw.n++; _diag += ' W' + _pw.n
     setTimeout(function () {
       if (window._pc !== pc || !v.paused || !v.srcObject || document.visibilityState !== 'visible') return
-      ev('W'); var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen()
+      neuAnhaengen('W')
     }, 0)
   })
+  // --- Fehler des <video>: sofort reagieren, egal wann ------------------------------------------------
+  // Faellt die Tonausgabe des Geraets aus, meldet Chrome bei einem Livestream Fehlercode 3 und haelt Bild
+  // UND Ton an (gemessen 26.12.2026 am Handy, rund 2 s nach dem Start). Solange der Fehler gesetzt ist,
+  // bewirkt play() nichts: das <video> gilt als angehalten, obwohl weiter Bilder dekodiert werden. Nur ein
+  // neuer Ladevorgang loescht den Fehler, also den Stream neu anhaengen. Bremse: hoechstens 3-mal je Minute;
+  // darueber hinaus bleiben Watchdog und Anzeige-Waechter zustaendig. Im Hintergrund wird gewartet, die
+  // Rueckkehr (resume) holt es nach.
+  function neuAnhaengen(k) { ev(k); var so = v.srcObject; v.srcObject = null; v.srcObject = so; abspielen() }
+  var _fehler = []
+  function fehlerBeheben() {
+    if (!v.error || !v.srcObject || _halt || retrying || document.visibilityState !== 'visible') return
+    var t = Date.now()
+    _fehler = _fehler.filter(function (x) { return t - x < 60000 })
+    if (_fehler.length >= 3) return
+    _fehler.push(t); neuAnhaengen('F')
+  }
+  v.addEventListener('error', function () { setTimeout(fehlerBeheben, 0) })
   var _wdFrames = -1, _wdStall = 0
   window._wdStarted = Date.now()
   setInterval(function () {
@@ -1248,6 +1266,7 @@
       if (Date.now() - (window._wdStarted || 0) > (_v6Warn ? 45000 : 15000)) retry()
       return
     }
+    if (v.error) fehlerBeheben()   // Bremse abgelaufen oder Fehler waehrend eines Neuaufbaus: hier nachholen
     if (v.paused) abspielen()
     framesDecoded().then(function (n) {
       if (n == null || window._pc !== pc) return
