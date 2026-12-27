@@ -6727,6 +6727,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         o.value = g.id; o.textContent = g.label
         sel.appendChild(o)
       }
+      // Frueher stand dieselbe Karte je Bildschirmausgang mehrfach in der Liste - eine so gespeicherte Auswahl gehoert zu ihrer Karte
+      const karte = gpus.find(g => (g.weitere || []).includes(current))
+      if (karte) current = karte.id
       sel.value = (current && [...sel.options].some(o => o.value === current)) ? current : 'auto'
       const hint = document.getElementById('osdGpuHint')
       if (hint) {

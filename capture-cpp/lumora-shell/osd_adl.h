@@ -15,7 +15,24 @@ namespace luadl {
 // Sensor-IDs laut ADL SDK.
 enum { PM_gfxclk = 1, PM_tempEdge = 8, PM_gfxActivity = 19, PM_asicPower = 23, PM_tempHotspot = 27, PM_tempGfx = 28, PM_gfxPower = 30 };
 
-struct Adapter { int idx; std::string name; bool hasSensors; bool dedicated; };
+// Eine Grafikkarte. ADL meldet je Bildschirmausgang einen eigenen Adapter-Index mit demselben Namen und derselben
+// PCI-Adresse - ohne Zusammenfassen stand dieselbe Karte mehrfach in der Auswahl. weitere = Indizes derselben Karte.
+struct Adapter { int idx; std::string name; bool hasSensors; bool dedicated; int bus = -1, dev = -1, fn = -1; std::vector<int> weitere; };
+// Adapter aufnehmen; true = neue Karte, false = weiterer Ausgang einer schon bekannten. Zusammengefasst wird nur bei
+// gleichem Namen UND gleicher, gueltiger PCI-Adresse (0:0.0 / negativ = Treiber nennt keine): zwei baugleiche Karten
+// bleiben zwei Eintraege.
+inline bool addAdapter(std::vector<Adapter>& list, const Adapter& a) {
+    bool pciOk = a.bus >= 0 && a.dev >= 0 && a.fn >= 0 && (a.bus | a.dev | a.fn) != 0;
+    if (pciOk) for (auto& k : list) if (k.bus == a.bus && k.dev == a.dev && k.fn == a.fn && k.name == a.name) {
+        k.weitere.push_back(a.idx); k.dedicated = k.dedicated || a.dedicated; return false;
+    }
+    list.push_back(a); return true;
+}
+// Karte zu einem Index - auch zu einem zusammengefassten (frueher gespeicherte Auswahl "adl:N"). nullptr = unbekannt.
+inline const Adapter* cardOf(const std::vector<Adapter>& list, int idx) {
+    for (auto& k : list) { if (k.idx == idx) return &k; for (int w : k.weitere) if (w == idx) return &k; }
+    return nullptr;
+}
 struct GpuVals { bool ok = false, hasTemp = false, hasClock = false, hasPower = false, hasLoad = false; int temp = 0, clock = 0, power = 0, load = 0; std::string name; };
 
 typedef void* (__stdcall* AdlMalloc_t)(int);
@@ -58,10 +75,10 @@ inline void setup() {
     g_ctx = ctx;
     int num = 0;
     if (numGet(ctx, &num) != 0 || num <= 0) return;
-    const int INFO = 1572;   // ADLAdapterInfo (x64): idx@4, vendor@276, name@280, present@792
+    const int INFO = 1572;   // ADLAdapterInfo (x64): idx@4, bus@264, dev@268, fn@272, vendor@276, name@280, present@792
     std::vector<uint8_t> buf((size_t)num * INFO);
     if (infoGet(ctx, buf.data(), (int)buf.size()) != 0) return;
-    std::vector<int> amdIdxs; std::vector<std::string> amdNames;
+    std::vector<int> amdIdxs; std::vector<std::string> amdNames; std::vector<size_t> amdOffs;
     for (int i = 0; i < num; ++i) {
         size_t o = (size_t)i * INFO;
         int idx = rdI32(buf.data(), o + 4), vendor = rdI32(buf.data(), o + 276), present = rdI32(buf.data(), o + 792);
@@ -70,7 +87,7 @@ inline void setup() {
         bool isAmd = (vendor == 1002 || vendor == 0x1002);   // ADL liefert 1002 dezimal
         if (isAmd && present) {
             bool seen = false; for (int x : amdIdxs) if (x == idx) { seen = true; break; }
-            if (!seen) { amdIdxs.push_back(idx); amdNames.push_back(name); }
+            if (!seen) { amdIdxs.push_back(idx); amdNames.push_back(name); amdOffs.push_back(o); }
         }
     }
     if (amdIdxs.empty()) return;
@@ -85,7 +102,8 @@ inline void setup() {
         int tmp;
         bool dedicated = pmVal(pm, PM_tempEdge, tmp) || pmVal(pm, PM_tempHotspot, tmp);
         if (hasSensors) {
-            g_adapters.push_back({ ai, amdNames[k], true, dedicated });
+            const uint8_t* p = buf.data() + amdOffs[k];
+            addAdapter(g_adapters, { ai, amdNames[k], true, dedicated, rdI32(p, 264), rdI32(p, 268), rdI32(p, 272), {} });
             if (dedicated && dedIdx < 0) { dedIdx = ai; dedName = amdNames[k]; }
             if (anyIdx < 0) { anyIdx = ai; anyName = amdNames[k]; }
         }

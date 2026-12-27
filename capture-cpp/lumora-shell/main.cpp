@@ -6054,7 +6054,8 @@ static json readGpuNative() {
             json r = readNvmlHandle(g_nvml.devices[n].first, g_nvml.devices[n].second); if (!r.is_null()) return r;
         }
         if (kind == "adl" && luadl::available()) {
-            std::string nm; for (auto& a : luadl::adapters()) if (a.idx == n) { nm = a.name; break; }
+            std::string nm;
+            if (const luadl::Adapter* a = luadl::cardOf(luadl::adapters(), n)) { nm = a->name; n = a->idx; }   // auch alte Auswahl eines weiteren Ausgangs
             json r = readAdlGpu(n, nm); if (!r.is_null()) return r;
         }
     }
@@ -7251,6 +7252,8 @@ static void componentUpdateOnce() {
 static void setupAutoUpdate() {
     fadenStart([]() {
         luupd::cleanupOldFiles(exeDir());   // .old-Reste des letzten Swaps (jetzt entsperrbar)
+        if (luupd::syncUninstallVersion(exeDir(), widen(shellVersion())))
+            lulaunch::playLog(dataDir(), "comp-update: Version in Windows auf " + shellVersion() + " gesetzt");
         // Reinstallations-/Downgrade-Erkennung: componentsVersion behauptet einen Stand, den die
         // EXE auf der Platte nicht traegt (z.B. aeltere Version zum Testen DRUEBER installiert).
         // Dann zaehlt die Platte - sonst ist der Updater blind (effectiveVersion zu hoch; real
@@ -8083,7 +8086,8 @@ static json handleChannel(const std::string& channel, const json& args) {
         for (size_t i = 0; i < g_nvml.devices.size(); ++i) out.push_back({ {"id", "nvml:" + std::to_string(i)}, {"label", g_nvml.devices[i].second} });
         for (auto& a : luadl::adapters()) {
             std::string nm = cleanAmdName(a.name);
-            out.push_back({ {"id", "adl:" + std::to_string(a.idx)}, {"label", nm + (a.dedicated ? "" : " (Onboard)")} });
+            json weitere = json::array(); for (int w : a.weitere) weitere.push_back("adl:" + std::to_string(w));
+            out.push_back({ {"id", "adl:" + std::to_string(a.idx)}, {"label", nm + (a.dedicated ? "" : " (Onboard)")}, {"weitere", weitere} });
         }
         return out;
     }
@@ -9446,6 +9450,48 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         { std::lock_guard<std::mutex> lk(g_mx); g_activeId.clear(); g_profile = Profile{}; }
         res += fehler ? ("FEHLER: " + std::to_string(fehler) + "\n") : "ALLE OK\n";
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
+        return fehler ? 1 : 0;
+    }
+    // AMD-Kartenliste (je Karte EIN Eintrag) und Versionsnummer in Windows. Schreibt nur in einen eigenen Test-Schluessel.
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-karten") == 0) {
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* was, bool ok) { res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler; };
+        std::vector<luadl::Adapter> l;
+        for (int k = 0; k < 5; ++k) luadl::addAdapter(l, { k, "Karte A", true, k == 0, 3, 0, 0, {} });
+        pruef("fuenf Ausgaenge einer Karte = ein Eintrag, erster Index bleibt", l.size() == 1 && l[0].idx == 0 && l[0].weitere.size() == 4);
+        luadl::addAdapter(l, { 7, "Karte A", true, true, 9, 0, 0, {} });
+        pruef("zweite baugleiche Karte (anderer Steckplatz) bleibt eigener Eintrag", l.size() == 2);
+        luadl::addAdapter(l, { 8, "Onboard", true, false, 18, 0, 0, {} });
+        pruef("Onboard-Grafik bleibt eigener Eintrag", l.size() == 3 && !l[2].dedicated);
+        luadl::addAdapter(l, { 9, "Ohne PCI", true, true, 0, 0, 0, {} }); luadl::addAdapter(l, { 10, "Ohne PCI", true, true, 0, 0, 0, {} });
+        luadl::addAdapter(l, { 11, "Ohne PCI", true, true, -1, -1, -1, {} });
+        pruef("ohne gueltige PCI-Adresse wird nichts zusammengefasst", l.size() == 6);
+        const luadl::Adapter* a = luadl::cardOf(l, 3);
+        pruef("alte Auswahl eines weiteren Ausgangs findet die Karte", a && a->idx == 0);
+        pruef("unbekannter Index findet nichts", luadl::cardOf(l, 99) == nullptr);
+
+        const wchar_t* K = L"Software\\K-Toolz-Selbsttest-Eintrag";
+        auto setz = [&](const wchar_t* n, const std::wstring& v) { RegSetKeyValueW(HKEY_CURRENT_USER, K, n, REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2)); };
+        auto ist = [&]() { wchar_t b[64] = {}; DWORD cb = sizeof(b); RegGetValueW(HKEY_CURRENT_USER, K, L"DisplayVersion", RRF_RT_REG_SZ, nullptr, b, &cb); return std::wstring(b); };
+        RegDeleteTreeW(HKEY_CURRENT_USER, K);
+        pruef("ohne Eintrag wird keiner angelegt", !luupd::syncUninstallVersion(L"C:\\Test\\App", L"4.1.2", K) && ist().empty());
+        setz(L"InstallLocation", L"C:\\Test\\App\\"); setz(L"DisplayVersion", L"4.1.0");
+        pruef("fremder Ordner aendert nichts", !luupd::syncUninstallVersion(L"C:\\Test\\App2", L"4.1.2", K) && ist() == L"4.1.0");
+        pruef("eigener Ordner (Gross/Klein, Schraegstrich egal) setzt die Version", luupd::syncUninstallVersion(L"c:\\test\\app", L"4.1.2", K) && ist() == L"4.1.2");
+        pruef("zweiter Start schreibt nicht erneut", !luupd::syncUninstallVersion(L"C:\\Test\\App", L"4.1.2", K));
+        setz(L"DisplayVersion", L"4.1.2.11");
+        pruef("vierteilige Testbuild-Nummer bleibt stehen", !luupd::syncUninstallVersion(L"C:\\Test\\App", L"4.1.2", K) && ist() == L"4.1.2.11");
+        setz(L"DisplayVersion", L"4.1.20");
+        pruef("4.1.20 gilt nicht als 4.1.2", luupd::syncUninstallVersion(L"C:\\Test\\App", L"4.1.2", K) && ist() == L"4.1.2");
+        pruef("unlesbare eigene Version (0.0.0) schreibt nichts", !luupd::syncUninstallVersion(L"C:\\Test\\App", L"0.0.0", K) && ist() == L"4.1.2");
+        RegDeleteTreeW(HKEY_CURRENT_USER, K);
+
+        nvmlInitOnce(); luadl::setup();   // echte Hardware: nur Anzahlen, keine Namen
+        size_t aus = 0; for (auto& x : luadl::adapters()) aus += 1 + x.weitere.size();
+        res += "Hardware: " + std::to_string(luadl::adapters().size()) + " AMD-Karte(n) aus " + std::to_string(aus) + " Treiber-Eintraegen\n";
+        res += fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "ALLES OK\n";
+        writeFile(std::wstring(tmp) + L"\\ktoolz-test-karten.txt", res);
         return fehler ? 1 : 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-osdprofile") == 0) {

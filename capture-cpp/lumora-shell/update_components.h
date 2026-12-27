@@ -228,4 +228,23 @@ inline std::string runOnce(const Deps& d, const std::wstring& appDir, const std:
     return mver;
 }
 
+// Versionsnummer in Windows ("Installierte Apps") an die laufende Programmdatei angleichen. Den Eintrag schreibt nur der
+// Installer; nach einem Komponenten-Update blieb dort sonst die alte Nummer stehen. Aufruf beim Start, denn erst die neue
+// Programmdatei kennt ihre Version. Angefasst wird nur ein vorhandener Eintrag, dessen InstallLocation GENAU dieser Ordner
+// ist (Entwicklungs- und Testkopien aendern nichts); "4.1.1.12" (Testbuild) gilt als gleich mit "4.1.1".
+inline bool syncUninstallVersion(const std::wstring& dir, const std::wstring& ver,
+                                 const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\k-toolz") {
+    auto lies = [&](const wchar_t* name, std::wstring& out) {
+        wchar_t b[1024] = {}; DWORD cb = sizeof(b);
+        if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ, nullptr, b, &cb) != ERROR_SUCCESS) return false;
+        out = b; return true;
+    };
+    std::wstring ort, alt;
+    if (dir.empty() || ver.empty() || ver == L"0.0.0" || !lies(L"InstallLocation", ort) || !lies(L"DisplayVersion", alt)) return false;
+    auto ohneStrich = [](std::wstring s) { while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back(); return s; };
+    if (_wcsicmp(ohneStrich(ort).c_str(), ohneStrich(dir).c_str()) != 0) return false;
+    if (alt == ver || alt.compare(0, ver.size() + 1, ver + L".") == 0) return false;
+    return RegSetKeyValueW(HKEY_CURRENT_USER, key, L"DisplayVersion", REG_SZ, ver.c_str(), (DWORD)((ver.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
 } // namespace luupd
