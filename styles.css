@@ -448,7 +448,7 @@ body::before {
 }
 .sgdb-guide summary::-webkit-details-marker { display: none; }
 .sgdb-guide summary::before { content: '▸'; transition: transform 0.15s; }
-.sgdb-guide[open] summary::before { transform: rotate(90deg); }
+.sgdb-guide[open] > summary::before { transform: rotate(90deg); }
 .sgdb-guide-body {
   margin-top: 10px;
   padding: 12px 14px;
@@ -479,6 +479,10 @@ body::before {
 .feld-raster .feld select { width: 100%; margin: 0; box-sizing: border-box; }
 .obs-karte { display: flex; align-items: center; gap: 14px; margin: 12px 0; padding: 16px 18px; border-radius: 12px; border: 1px solid #343748; background: #191b23; color: #fff; font-size: 16px; line-height: 1.35; }
 .obs-karte i { flex: none; width: 13px; height: 13px; border-radius: 50%; background: #4a90ff; }
+.obs-karte .btn-primary { flex: none; margin-left: auto; white-space: nowrap; }
+.obs-karte > div { min-width: 0; }
+@media (max-width: 760px) { .obs-karte { flex-wrap: wrap; } .obs-karte > div { flex: 1 1 200px; } .obs-karte .btn-primary { margin-left: 27px; } }
+.obs-hand { margin-top: 14px; }
 .obs-karte small { display: block; font-size: 13px; color: #b4b6c8; margin-top: 3px; line-height: 1.45; }
 .obs-karte #obsZeit { font-variant-numeric: tabular-nums; color: #b4b6c8; }
 .obs-karte.gut { border-color: #2a7d4b; background: #12291c; }

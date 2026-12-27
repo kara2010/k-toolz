@@ -31,17 +31,19 @@ static std::string obsToken(bool neu = false) {   // bleibt gleich, damit OBS nu
     if (t != gilt) settingsAendern([&](json& s) { s["streamObsToken"] = gilt; });
     return gilt;
 }
+#include "obs_einrichten.h"
 static json obsStatus() {
+    const json prog = obsProgramm();
     const std::string t = obsToken(); bool lauscht, belegt;
     { std::lock_guard<std::mutex> lk(g_obsSrvMx); lauscht = g_obsSrv != nullptr; belegt = g_obsBelegt; }
     std::lock_guard<std::mutex> lk(g_obsMx);
-    return { {"lauscht", lauscht}, {"belegt", belegt}, {"fehler", g_obsFehler}, {"url", "http://127.0.0.1:" + std::to_string(OBS_PORT) + "/whip"}, {"token", t}, {"live", g_obsLive} };
+    return { {"lauscht", lauscht}, {"belegt", belegt}, {"fehler", g_obsFehler}, {"url", "http://127.0.0.1:" + std::to_string(OBS_PORT) + "/whip"}, {"token", t}, {"live", g_obsLive}, {"obs", prog} };
 }
 static void obsMelden() { sendToUi("obs-status", obsStatus()); }
 static void obsAblehnen(const char* fehler) {   // OBS selbst zeigt nur "Verbindung fehlgeschlagen" - den Grund nennt K-Toolz
     { std::lock_guard<std::mutex> lk(g_obsMx); g_obsFehler = fehler; }
     bcLogStream(std::string("obs: abgelehnt (") + fehler + ")"); obsMelden();
-    if (!strcmp(fehler, "schluessel")) hinweis(HW_WARNUNG, L"OBS abgelehnt", L"OBS rejected", L"Der Bearer Token stimmt nicht", L"The bearer token does not match");
+    if (!strcmp(fehler, "schluessel")) hinweis(HW_WARNUNG, L"OBS abgelehnt", L"OBS rejected", L"Bitte OBS in K-Toolz neu einrichten", L"Please set up OBS again in K-Toolz");
     else if (!strcmp(fehler, "codec")) hinweis(HW_WARNUNG, L"OBS abgelehnt", L"OBS rejected", L"Videokodierer in OBS auf H.264 stellen", L"Set the video encoder in OBS to H.264");
 }
 static void obsZuruecksetzen() { std::lock_guard<std::mutex> lk(g_obsMx); g_obsId.clear(); g_obsSendToken.clear(); g_obsGesehen = 0; g_obsSchwachAt = 0; g_obsKbitVerlauf.clear(); g_obsUmrechnung = "aus"; g_obsBasis = 0; g_obsUmFehler = false; g_obsLive = { {"phase", "wartet"} }; }
@@ -132,9 +134,9 @@ static void obsEingangAbgleich() {
         std::lock_guard<std::mutex> lk(g_obsSrvMx);
         json s = loadSettings(); const bool soll = obsQuelle(s) && moduleActive(s, "stream") && bcNativeRelay();
         if (soll && !g_obsSrv) {
-            auto* h = new HttpMini; g_obsBelegt = !h->start((uint16_t)OBS_PORT, obsAnfrage);
+            const bool warBelegt = g_obsBelegt; auto* h = new HttpMini; g_obsBelegt = !h->start((uint16_t)OBS_PORT, obsAnfrage);
             if (g_obsBelegt) delete h; else g_obsSrv = h;
-            bcLogStream(g_obsBelegt ? "obs: Eingang NICHT offen (Port 8890 belegt)" : "obs: Eingang offen (127.0.0.1:8890)");
+            if (!g_obsBelegt || !warBelegt) bcLogStream(g_obsBelegt ? "obs: Eingang NICHT offen (Port 8890 belegt)" : "obs: Eingang offen (127.0.0.1:8890)");
         } else if (!soll) {
             g_obsBelegt = false;
             if (g_obsSrv) { g_obsSrv->stop(); g_obsSrv = nullptr; bcLogStream("obs: Eingang geschlossen"); }   // Objekt bleibt stehen: ein letzter Verbindungs-Thread darf es noch benutzen

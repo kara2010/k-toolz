@@ -2951,7 +2951,7 @@ static void bcAdaptTick() {
     bcPushState();
 }
 // Encoder-Vendor fuer die Shell (immer nativer Helfer; ohne ffmpeg-Abfrage).
-static std::string bcShellEncoder() {
+static std::string bcShellEncoder(const char* ohne = "h264_nvenc") {   // ohne = Antwort, wenn keine bekannte Grafikkarte da ist
     json s = loadSettings();
     std::string ov = jv(s, "streamEncoder", "auto");
     if (ov == "nvenc" || ov == "amf" || ov == "qsv") return "h264_" + ov;
@@ -2959,7 +2959,7 @@ static std::string bcShellEncoder() {
     ComPtr<IDXGIFactory1> fac; CreateDXGIFactory1(IID_PPV_ARGS(&fac));
     bool nv = false, amd = false, intel = false;
     if (fac) for (UINT i = 0;; ++i) { ComPtr<IDXGIAdapter1> a; if (fac->EnumAdapters1(i, &a) != S_OK) break; DXGI_ADAPTER_DESC1 d; a->GetDesc1(&d); if (d.VendorId == 0x10DE) nv = true; else if (d.VendorId == 0x1002) amd = true; else if (d.VendorId == 0x8086) intel = true; }
-    return nv ? "h264_nvenc" : amd ? "h264_amf" : intel ? "h264_qsv" : "h264_nvenc";
+    return nv ? "h264_nvenc" : amd ? "h264_amf" : intel ? "h264_qsv" : ohne;
 }
 // Start/Stopp-Serialisierung (rekursiv: ein Fehlerpfad im Start darf den Stopp-Kern aufrufen).
 static std::recursive_mutex g_bcLifeRMx;
@@ -7878,6 +7878,10 @@ static json handleChannel(const std::string& channel, const json& args) {
     }
     if (channel == "list-sources") return enumSources();
     if (channel == "obs-status") { if (obsQuelle(loadSettings())) obsEingangAbgleich(); return obsStatus(); }   // Port inzwischen frei? Dann oeffnet der Abgleich
+    if (channel == "obs-einrichten") {   // args: { schliessen, neu }
+        const json a = !args.empty() && args[0].is_object() ? args[0] : json::object();
+        const std::string e = obsEinrichten(jv(a, "schliessen", false), jv(a, "neu", false)); obsMelden(); return json{ {"ergebnis", e} };
+    }
     if (channel == "obs-new-token") { obsToken(true); bcLogStream("obs: neuer Schluessel erzeugt"); return obsStatus(); }
     if (channel == "mic-list") return micListe();
     if (channel == "mic-status") return micStatus();
@@ -8448,7 +8452,7 @@ static bool isSlowChannel(const std::string& c) {
     return c == "scan-games" || c == "fetch-cover" || c == "fetch-hero" || c == "fetch-game-info" ||
            c == "fetch-image-url" || c == "search-steam" || c == "search-msstore" || c == "search-sgdb" ||
            c == "launch-game" ||   // HDR-Wartezeit (3s) + AUMID-Suche
-           c == "start-broadcast" || c == "stop-broadcast" || c == "queue-copy-link" || c == "list-sources" || c == "obs-status" || c == "obs-new-token" || c == "mic-list" || c == "mic-test" ||   // Relay-Ready/Helfer-Lauf
+           c == "start-broadcast" || c == "stop-broadcast" || c == "queue-copy-link" || c == "list-sources" || c == "obs-status" || c == "obs-new-token" || c == "obs-einrichten" || c == "mic-list" || c == "mic-test" ||   // Relay-Ready/Helfer-Lauf
            c == "list-viewers" || c == "kick-viewer" ||
            c == "group-start" || c == "group-join" || c == "group-leave" || c == "group-status" ||
            c == "test-connectivity" ||   // STUN+UPnP-Proben ~10s   // Vermittlungs-Netz
@@ -10028,6 +10032,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
           RemoveDirectoryW(zd.c_str()); RemoveDirectoryW(tdir.c_str()); }
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
         return fehler ? 1 : 0;
+    }
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-obs") == 0) {   // OBS-Einrichtung an nachgebauten Ordnern unter %TEMP%; beruehrt kein echtes OBS
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH); std::string res; int fehler = 0;
+        auto pruef = [&](const std::string& was, bool ok) { res += (ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler; };
+        const std::wstring w = std::wstring(tmp) + L"\\obs-nachbau-" + std::to_wstring(GetTickCount64()); std::error_code ec;
+        auto ort = [&](const wchar_t* n, int v) { ObsOrt o; o.exe = L"x"; o.version = v; o.konfig = w + L"\\" + n + L"\\obs-studio"; o.profile = o.konfig + L"\\basic\\profiles"; std::filesystem::create_directories(o.profile, ec); return o; };
+        auto lies = [&](const ObsOrt& o) { return ObsIni(readFile(obsProfilOrdner(o) + L"\\basic.ini")); };
+        {   // bisheriges Profil: einfacher Modus, 1440p-Leinwand, HDR, Surround, Konto
+            ObsOrt o = ort(L"a", 33); const std::wstring alt = o.profile + L"\\Unbenannt"; std::filesystem::create_directories(alt, ec);
+            const std::string ini = "\xEF\xBB\xBF[General]\r\nName=Unbenannt\r\n\r\n[Output]\r\nMode=Simple\r\n\r\n[SimpleOutput]\r\nFilePath=D:\\\\Videos\r\nRecFormat2=mkv\r\n\r\n[Auth]\r\nType=Twitch\r\n\r\n[Twitch]\r\nToken=geheim\r\n\r\n[Video]\r\nBaseCX=2560\r\nBaseCY=1440\r\nOutputCX=1280\r\nOutputCY=720\r\nFPSCommon=30\r\nColorFormat=P010\r\nColorSpace=2100PQ\r\n\r\n[Audio]\r\nSampleRate=44100\r\nChannelSetup=7.1\r\n\r\n[Hotkeys]\r\nX={\"bindings\":[{\"key\":\"OBS_KEY_F9\"}]}\r\n";
+            const std::string nutzer = "\xEF\xBB\xBF[General]\r\nFirstRun=true\r\n\r\n[Basic]\r\nProfile=Unbenannt\r\nProfileDir=Unbenannt\r\n";
+            writeFile(alt + L"\\basic.ini", ini); writeFile(alt + L"\\service.json", "{\"type\":\"rtmp_common\"}"); writeFile(o.konfig + L"\\user.ini", nutzer);
+            pruef("vorher: nicht eingerichtet", !obsProfilPasst(obsProfilOrdner(o))); pruef("Profil geschrieben", obsProfilSchreiben(o, false));
+            const std::wstring p = obsProfilOrdner(o); ObsIni n = lies(o); const std::string t = n.text();
+            pruef("Ordner heisst wie in OBS", std::filesystem::path(p).filename() == L"KToolz"); pruef("Name im Profil", n.wert("General", "Name") == "K-Toolz"); pruef("sendet an K-Toolz", obsProfilPasst(p));
+            pruef("bisheriges Profil unveraendert", readFile(alt + L"\\basic.ini") == ini && readFile(alt + L"\\service.json") == "{\"type\":\"rtmp_common\"}"); pruef("Benutzerdatei von OBS unveraendert", readFile(o.konfig + L"\\user.ini") == nutzer);
+            pruef("Leinwand bleibt, Ausgabe 1080p60", n.wert("Video", "BaseCX") == "2560" && n.wert("Video", "OutputCX") == "1920" && n.wert("Video", "OutputCY") == "1080" && n.wert("Video", "FPSCommon") == "60" && n.wert("Video", "FPSType") == "0");
+            pruef("kein HDR, kein Surround", n.wert("Video", "ColorFormat") == "NV12" && n.wert("Video", "ColorSpace") == "709" && n.wert("Audio", "ChannelSetup") == "Stereo" && n.wert("Audio", "SampleRate") == "48000");
+            pruef("erweiterter Modus, Opus", n.wert("Output", "Mode") == "Advanced" && n.wert("AdvOut", "AudioEncoder") == "ffmpeg_opus"); pruef("Aufnahmeordner uebernommen", n.wert("AdvOut", "RecFilePath") == "D:\\Videos");
+            pruef("Tastenkuerzel uebernommen", n.roh("Hotkeys", "X") == "{\"bindings\":[{\"key\":\"OBS_KEY_F9\"}]}"); pruef("Zugangsdaten anderer Dienste nicht kopiert", t.find("geheim") == std::string::npos && t.find("[Auth]") == std::string::npos);
+            const json e = json::parse(readFile(p + L"\\streamEncoder.json"), nullptr, false); pruef("Encoder-Werte", jv(e, "bitrate", 0) == 8000 && jv(e, "keyint_sec", 0) == 1 && jv(e, "rate_control", std::string()) == "CBR");
+            ObsIni g = lies(o); g.setzeRoh("Video", "OutputCY", "720"); writeFile(p + L"\\basic.ini", g.text()); obsToken(true);
+            pruef("neuer Schluessel: Einrichtung noetig", !obsProfilPasst(p)); pruef("nachziehen laesst eigene Aenderungen stehen", obsProfilSchreiben(o, false) && obsProfilPasst(p) && lies(o).wert("Video", "OutputCY") == "720");
+            pruef("neu einrichten setzt alles zurueck", obsProfilSchreiben(o, true) && lies(o).wert("Video", "OutputCY") == "1080"); int anzahl = 0; for (auto& d : std::filesystem::directory_iterator(o.profile, ec)) { (void)d; ++anzahl; } pruef("kein zweites K-Toolz-Profil", anzahl == 2);
+        }
+        {   ObsOrt o = ort(L"b", 33); pruef("OBS nie geoeffnet: Profil geschrieben", obsProfilSchreiben(o, false)); ObsIni n = lies(o); pruef("OBS nie geoeffnet: Bildgroesse gesetzt", atoi(n.wert("Video", "BaseCX").c_str()) >= 32 && atoi(n.wert("Video", "OutputCY").c_str()) >= 32); pruef("OBS nie geoeffnet: kein Einrichtungsassistent", ObsIni(readFile(o.konfig + L"\\user.ini")).wert("General", "FirstRun") == "true"); }
+        {   ObsOrt o = ort(L"c", 33); std::filesystem::create_directories(o.profile + L"\\KToolz", ec); writeFile(o.profile + L"\\KToolz\\basic.ini", "[General]\r\nName=KToolz\r\n"); writeFile(o.konfig + L"\\global.ini", "[Basic]\r\nProfileDir=KToolz\r\n");
+            pruef("fremdes Profil im Ordner KToolz bleibt", obsProfilSchreiben(o, false) && readFile(o.profile + L"\\KToolz\\basic.ini") == "[General]\r\nName=KToolz\r\n" && obsProfilPasst(o.profile + L"\\KToolz2")); pruef("Update von OBS 30: global.ini gilt, user.ini entsteht nicht", !obsDa(o.konfig + L"\\user.ini")); }
+        pruef("Encodernamen", obsEncoderName("h264_nvenc", 33) == "obs_nvenc_h264_tex" && obsEncoderName("h264_nvenc", 30) == "jim_nvenc" && obsEncoderName("h264_amf", 33) == "h264_texture_amf" && obsEncoderName("h264_qsv", 33) == "obs_qsv11_v2" && obsEncoderName("x264", 33) == "obs_x264");
+        std::filesystem::remove_all(w, ec); res += fehler ? std::to_string(fehler) + " FEHLER\n" : "ALLES OK\n";
+        writeFile(std::wstring(tmp) + L"\\test-obs.txt", res); return fehler ? 1 : 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-robust") == 0) {
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);

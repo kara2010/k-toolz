@@ -758,7 +758,7 @@
             <p class="settings-hint nur-obs">Deine Freunde sehen und hören genau das, was OBS sendet. Gestartet und beendet wird der Stream in OBS.</p>
             <!-- OBS als Quelle: gestartet und beendet wird nur in OBS (stream_obs.h) -->
             <div id="obsBox" class="nur-obs">
-              <div class="obs-karte" id="obsKarte" role="status"><i></i><div><b id="obsTitel"></b><span id="obsZeit"></span><small id="obsText"></small></div></div>
+              <div class="obs-karte" id="obsKarte" role="status"><i></i><div><b id="obsTitel"></b><span id="obsZeit"></span><small id="obsText"></small></div><button class="btn-primary" id="obsKnopf" style="display:none" onclick="obsKnopfKlick()"></button></div>
               <div id="obsWarn"></div>
             </div>
             <!-- Zwei klar getrennte Wege, bevor etwas laeuft: allein streamen oder gemeinsam.
@@ -781,9 +781,26 @@
               </div>
             </div>
             <details class="sgdb-guide nur-obs" id="obsAnleitung">
-              <summary>Anleitung: OBS einrichten und streamen</summary>
+              <summary>Hilfe zu OBS</summary>
               <div class="sgdb-guide-body">
-                <div class="obs-kopf">Einrichten (nur beim ersten Mal)</div>
+                <div class="obs-kopf">So streamst du</div>
+                <ol class="obs-schritte">
+                  <li>K-Toolz läuft, gern auch nur im Infobereich. Als Quelle ist „OBS Studio“ gewählt.</li>
+                  <li>Klicke in OBS auf „Stream starten“. Den Rest erledigt K-Toolz.</li>
+                  <li>Der Link für deine Freunde wird automatisch kopiert. Füge ihn mit Strg+V in einen Chat ein.</li>
+                  <li>Zum Beenden klickst du in OBS auf „Stream beenden“.</li>
+                </ol>
+                <div class="obs-kopf">Wenn etwas nicht klappt</div>
+                <ul class="obs-schritte">
+                  <li><b>OBS meldet einen Fehler beim Verbinden</b><br><button type="button" class="link-knopf" onclick="obsEinrichten(true)">OBS noch einmal einrichten</button></li>
+                  <li><b>Das Bild ist schwarz</b><br>Füge in OBS unter „Quellen“ hinzu, was deine Freunde sehen sollen, zum Beispiel eine Spielaufnahme.</li>
+                  <li><b>Kein Ton</b><br>Deine Freunde hören, was im Audiomixer von OBS ausschlägt.</li>
+                  <li><b>Der Stream ruckelt bei mehreren Zuschauern</b><br>Senke die Bitrate in OBS. Jeder Zuschauer bekommt das Bild direkt von deinem PC, die Bitrate fällt also pro Zuschauer einmal an.</li>
+                  <li><b>Du streamst sonst auf Twitch oder YouTube</b><br>Deine Einstellungen dafür bleiben erhalten. Wechsle in OBS über „Profil“ zwischen deinem bisherigen Profil und „K-Toolz“.</li>
+                </ul>
+                <details class="sgdb-guide obs-hand">
+                  <summary>OBS lieber von Hand einrichten</summary>
+                  <div class="sgdb-guide-body">
                 <ol class="obs-schritte">
                   <li>Öffne in OBS „Einstellungen → Stream“ und trage ein:
                     <div class="obs-werte">
@@ -802,22 +819,9 @@
                   </li>
                   <li>Klicke in OBS auf „OK“. Fertig.</li>
                 </ol>
-                <div class="obs-kopf">So streamst du danach</div>
-                <ol class="obs-schritte">
-                  <li>K-Toolz läuft, gern auch nur im Infobereich. Als Quelle ist „OBS Studio“ gewählt.</li>
-                  <li>Klicke in OBS auf „Stream starten“. Den Rest erledigt K-Toolz.</li>
-                  <li>Der Link für deine Freunde wird automatisch kopiert. Füge ihn mit Strg+V in einen Chat ein.</li>
-                  <li>Zum Beenden klickst du in OBS auf „Stream beenden“.</li>
-                </ol>
-                <div class="obs-kopf">Wenn etwas nicht klappt</div>
-                <ul class="obs-schritte">
-                  <li><b>OBS meldet „URL und Streamschlüssel fehlen“</b><br>In OBS ist noch kein Server eingetragen. Klicke dort auf „Einstellungen öffnen“ und trage Plattform, Server und Bearer Token aus Schritt 1 ein.</li>
-                  <li><b>OBS meldet „Verbindung fehlgeschlagen“</b><br>Läuft K-Toolz, und ist als Quelle OBS Studio gewählt? Dann kopiere Server und Bearer Token noch einmal nach OBS.</li>
-                  <li><b>Kein Ton</b><br>Deine Freunde hören, was im Audiomixer von OBS ausschlägt.</li>
-                  <li><b>Der Stream ruckelt bei mehreren Zuschauern</b><br>Senke die Bitrate in OBS. Jeder Zuschauer bekommt das Bild direkt von deinem PC, die Bitrate fällt also pro Zuschauer einmal an.</li>
-                  <li><b>Du streamst sonst auf Twitch oder YouTube</b><br>Lege in OBS vorher über „Profil → Neu...“ ein eigenes Profil für K-Toolz an. So bleiben deine bisherigen Einstellungen erhalten.</li>
-                </ul>
                 <p class="settings-hint" style="margin:12px 0 0"><span>Das Bearer Token bleibt gleich. Gib es nicht weiter.</span> <button type="button" class="link-knopf" onclick="obsNeuerSchluessel()">Neues Token erzeugen</button></p>
+                  </div>
+                </details>
               </div>
             </details>
             <!-- Einrichtungs-Schritte beim Gruenden, direkt unter dem Klickpunkt -->
@@ -2129,10 +2133,40 @@ const I18N_EN = {
   'Verschlüsselt den Verbindungsaufbau zu deinem PC mit einem kostenlosen Zertifikat von Let\'s Encrypt – Bild und Ton sind ohnehin immer verschlüsselt. Für die Prüfung öffnet K-Toolz beim Streamstart kurz Port 80 am Router. Klappt das nicht, läuft der Stream unverschlüsselt weiter, und K-Toolz zeigt den Grund an. Let\'s Encrypt erhält dabei deine öffentliche IP-Adresse; jedes ausgestellte Zertifikat steht mit dieser Adresse dauerhaft in öffentlichen Listen. Bekommt dein Anschluss eine neue IP-Adresse, lässt K-Toolz das alte Zertifikat widerrufen.': 'Encrypts the connection setup to your PC with a free certificate from Let\'s Encrypt – video and audio are always encrypted anyway. For the check, K-Toolz briefly opens port 80 on your router when the stream starts. If that fails, the stream keeps running unencrypted and K-Toolz shows the reason. Let\'s Encrypt receives your public IP address; every certificate issued is permanently listed in public logs with that address. If your connection gets a new IP address, K-Toolz has the old certificate revoked.',
   'WHIP (weit unten in der Liste, zuerst auswählen)': 'WHIP (near the end of the list, select it first)',
   'Erweitert, dann Reiter „Stream“': 'Advanced, then the “Streaming” tab',
-  'Zuerst OBS einrichten': 'Set up OBS first',
-  'Das ist nur beim ersten Mal nötig. Folge der Anleitung hier auf der Seite, danach genügt in OBS ein Klick auf „Stream starten“.': 'You only need to do this once. Follow the guide on this page, after that one click on “Start Streaming” in OBS is enough.',
-  'OBS meldet „URL und Streamschlüssel fehlen“': 'OBS says “URL and Stream Key are missing”',
-  'In OBS ist noch kein Server eingetragen. Klicke dort auf „Einstellungen öffnen“ und trage Plattform, Server und Bearer Token aus Schritt 1 ein.': 'No server has been entered in OBS yet. Click “Open Settings” there and enter the service, server and bearer token from step 1.',
+  "Hilfe zu OBS": "Help with OBS",
+  "So streamst du": "How to stream",
+  "OBS meldet einen Fehler beim Verbinden": "OBS reports a connection error",
+  "OBS noch einmal einrichten": "Set up OBS again",
+  "Das Bild ist schwarz": "The picture is black",
+  "Füge in OBS unter „Quellen“ hinzu, was deine Freunde sehen sollen, zum Beispiel eine Spielaufnahme.": "In OBS, add what your friends should see under “Sources”, for example a game capture.",
+  "Deine Einstellungen dafür bleiben erhalten. Wechsle in OBS über „Profil“ zwischen deinem bisherigen Profil und „K-Toolz“.": "Your settings for that are kept. In OBS, use “Profile” to switch between your existing profile and “K-Toolz”.",
+  "OBS lieber von Hand einrichten": "Set up OBS manually instead",
+  "OBS wird eingerichtet": "Setting up OBS",
+  "OBS wird geschlossen …": "Closing OBS …",
+  "Einen Moment …": "One moment …",
+  "In OBS ist noch ein Fenster offen. Schließe es, dann geht es von selbst weiter.": "A window is still open in OBS. Close it and this continues by itself.",
+  "OBS Studio fehlt": "OBS Studio is missing",
+  "OBS ist ein kostenloses Programm. Installiere es, dann geht es hier von selbst weiter.": "OBS is a free program. Install it and this continues by itself.",
+  "OBS herunterladen": "Download OBS",
+  "OBS ist zu alt": "OBS is too old",
+  "K-Toolz braucht OBS 30 oder neuer.": "K-Toolz needs OBS 30 or newer.",
+  "OBS verbinden": "Connect OBS",
+  "K-Toolz richtet OBS fertig ein und öffnet es. Deine Szenen und bisherigen Einstellungen bleiben erhalten.": "K-Toolz sets up OBS completely and opens it. Your scenes and existing settings are kept.",
+  "Jetzt einrichten": "Set up now",
+  "Öffne OBS und klicke dort auf „Stream starten“.": "Open OBS and click “Start Streaming” there.",
+  "OBS öffnen": "Open OBS",
+  "OBS nutzt ein anderes Profil": "OBS is using a different profile",
+  "Wähle in OBS „Profil → K-Toolz“ oder lass K-Toolz umstellen.": "Select “Profile → K-Toolz” in OBS or let K-Toolz switch it.",
+  "Jetzt umstellen": "Switch now",
+  "Die Zugangsdaten in OBS stimmen nicht mehr.": "The access details in OBS are no longer valid.",
+  "OBS sendet nicht in H.264, das K-Toolz braucht.": "OBS is not sending H.264, which K-Toolz needs.",
+  "OBS läuft gerade. K-Toolz schließt es kurz und öffnet es fertig eingerichtet wieder. Läuft dort eine Aufnahme oder ein Stream, beende das zuerst.": "OBS is running. K-Toolz will close it briefly and reopen it fully set up. If you are recording or streaming there, stop that first.",
+  "OBS neu starten": "Restart OBS",
+  "✅ OBS ist eingerichtet. Klick dort auf „Stream starten“.": "✅ OBS is set up. Click “Start Streaming” there.",
+  "OBS wurde nicht geschlossen. Schließe es selbst und klicke dann hier noch einmal.": "OBS was not closed. Close it yourself, then click here again.",
+  "Beende zuerst den Stream in OBS.": "Stop the stream in OBS first.",
+  "❌ K-Toolz konnte das OBS-Profil nicht speichern.": "❌ K-Toolz could not save the OBS profile.",
+  "❌ OBS ließ sich nicht öffnen.": "❌ OBS could not be opened.",
   "Let's Encrypt ist ein eigenständiger, kostenloser Dienst. K-Toolz gehört nicht dazu und wird von Let's Encrypt weder unterstützt noch empfohlen.": "Let's Encrypt is an independent, free service. K-Toolz is not affiliated with, sponsored or endorsed by Let's Encrypt.",
   "— kostenlose Zertifikate für verschlüsselte Stream-Verbindungen (optional) · eigenständiger Dienst, nicht mit K-Toolz verbunden ·": "— free certificates for encrypted stream connections (optional) · independent service, not affiliated with K-Toolz ·",
   '  ·  ⏳ Verschlüsselung wird eingerichtet…': '  ·  ⏳ Setting up encryption…',
@@ -2554,8 +2588,6 @@ const I18N_EN = {
   "Nach dem Beitritt klickst du in OBS auf „Stream starten“. Bild und Ton stellst du dort ein.": "After joining, click “Start Streaming” in OBS. You set picture and sound there.",
   "Mit diesem Wechsel der Quelle endet dein laufender Stream. Fortfahren?": "Switching to this source ends your running stream. Continue?",
   "Quelle wechseln": "Switch source",
-  "Anleitung: OBS einrichten und streamen": "Guide: set up OBS and stream",
-  "Einrichten (nur beim ersten Mal)": "Set up (first time only)",
   "Öffne in OBS „Einstellungen → Stream“ und trage ein:": "In OBS, open “Settings → Stream” and enter:",
   "Plattform": "Service",
   "WHIP": "WHIP",
@@ -2568,20 +2600,16 @@ const I18N_EN = {
   "8000 Kbps (reicht für Full HD)": "8000 Kbps (enough for Full HD)",
   "Keyframeintervall": "Keyframe interval",
   "Klicke in OBS auf „OK“. Fertig.": "Click “OK” in OBS. Done.",
-  "So streamst du danach": "How to stream from then on",
   "K-Toolz läuft, gern auch nur im Infobereich. Als Quelle ist „OBS Studio“ gewählt.": "K-Toolz is running, the notification area is fine. “OBS Studio” is selected as the source.",
   "Klicke in OBS auf „Stream starten“. Den Rest erledigt K-Toolz.": "Click “Start Streaming” in OBS. K-Toolz does the rest.",
   "Der Link für deine Freunde wird automatisch kopiert. Füge ihn mit Strg+V in einen Chat ein.": "The link for your friends is copied automatically. Paste it into a chat with Ctrl+V.",
   "Zum Beenden klickst du in OBS auf „Stream beenden“.": "To stop, click “Stop Streaming” in OBS.",
   "Wenn etwas nicht klappt": "If something does not work",
-  "OBS meldet „Verbindung fehlgeschlagen“": "OBS says “Failed to connect”",
-  "Läuft K-Toolz, und ist als Quelle OBS Studio gewählt? Dann kopiere Server und Bearer Token noch einmal nach OBS.": "Is K-Toolz running with OBS Studio selected as the source? Then copy Server and Bearer Token into OBS again.",
   "Kein Ton": "No sound",
   "Deine Freunde hören, was im Audiomixer von OBS ausschlägt.": "Your friends hear whatever shows a level in the OBS audio mixer.",
   "Der Stream ruckelt bei mehreren Zuschauern": "The stream stutters with several viewers",
   "Senke die Bitrate in OBS. Jeder Zuschauer bekommt das Bild direkt von deinem PC, die Bitrate fällt also pro Zuschauer einmal an.": "Lower the bitrate in OBS. Every viewer gets the picture straight from your PC, so the bitrate counts once per viewer.",
   "Du streamst sonst auf Twitch oder YouTube": "You usually stream to Twitch or YouTube",
-  "Lege in OBS vorher über „Profil → Neu...“ ein eigenes Profil für K-Toolz an. So bleiben deine bisherigen Einstellungen erhalten.": "First create a separate profile for K-Toolz in OBS via “Profile → New...”. That keeps your existing settings.",
   "Das Bearer Token bleibt gleich. Gib es nicht weiter.": "The bearer token stays the same. Do not share it.",
   "Neues Token erzeugen": "Create new token",
   "Neues Bearer Token erzeugen? Das alte gilt danach nicht mehr, du musst das neue in OBS eintragen.": "Create a new bearer token? The old one stops working and you have to enter the new one in OBS.",
@@ -2591,12 +2619,9 @@ const I18N_EN = {
   "Klick einfach in OBS auf „Stream starten“. Hier musst du nichts weiter tun.": "Just click “Start Streaming” in OBS. There is nothing else to do here.",
   "OBS sendet nicht mehr": "OBS stopped sending",
   "Warte auf OBS": "Waiting for OBS",
-  "Alles ist vorbereitet. Klick jetzt in OBS auf „Stream starten“.": "Everything is ready. Now click “Start Streaming” in OBS.",
   "OBS sendet {fps} fps mit {mbit} Mbit. Zum Beenden in OBS auf „Stream beenden“ klicken.": "OBS is sending {fps} fps at {mbit} Mbit. To stop, click “Stop Streaming” in OBS.",
   "Klick in OBS noch einmal auf „Stream starten“, dann geht es für alle weiter. Sonst endet der Stream in {n} Sekunden.": "Click “Start Streaming” in OBS again and it continues for everyone. Otherwise the stream ends in {n} seconds.",
   "OBS wurde abgelehnt": "OBS was rejected",
-  "Das Bearer Token in OBS stimmt nicht. Kopiere es aus der Anleitung noch einmal nach OBS.": "The bearer token in OBS is wrong. Copy it from the guide into OBS again.",
-  "OBS sendet nicht in H.264. Stelle in OBS unter Ausgabe den Videokodierer auf einen Eintrag mit H.264.": "OBS is not sending H.264. In OBS under Output, set the video encoder to an entry with H.264.",
   "OBS konnte sich nicht verbinden": "OBS could not connect",
   "Klick in OBS noch einmal auf „Stream starten“.": "Click “Start Streaming” in OBS again.",
   "Neue Zuschauer warten länger auf das Bild": "New viewers wait longer for the picture",
@@ -6839,7 +6864,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // ---- OBS als Quelle ------------------------------------------------------------
     // Start und Ende loest OBS aus; diese Seite zeigt nur Zustand und Anleitung. Einen Stopp-Knopf gibt es
     // nur, wenn OBS gerade NICHT sendet (z. B. Gruppe gestartet, OBS noch nicht) - sonst bliebe OBS auf "live".
-    let _obs = { lauscht: false, belegt: false, fehler: '', url: '', token: '', live: { phase: 'wartet' } }, _obsWarnArt = null, _obsAufgeklappt = false
+    let _obs = { lauscht: false, belegt: false, fehler: '', url: '', token: '', live: { phase: 'wartet' } }, _obsWarnArt = null, _obsLauf = ''
     const obsGewaehlt = () => document.getElementById('setStreamScreen').value === 'obs'
     function onObsStatus(o) { if (o && o.live) { _obs = o; renderObs() } }
     function obsHolen() { if (obsGewaehlt()) ipcRenderer.invoke('obs-status').then(onObsStatus).catch(() => {}) }
@@ -6851,17 +6876,20 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       if (!an) return
       document.getElementById('obsUrl').value = _obs.url || ''
       document.getElementById('obsToken').value = _obs.token || ''
-      let eingerichtet = false; try { if (phase === 'da') localStorage.setItem('ktoolzObsOk', '1'); eingerichtet = localStorage.getItem('ktoolzObsOk') === '1' } catch (e) {}
-      if (!_obsAufgeklappt) { _obsAufgeklappt = true; document.getElementById('obsAnleitung').open = !eingerichtet }   // danach bestimmt der Nutzer
+      const o = _obs.obs || {}
       const l = _obs.live, setze = (id, t) => { const e = document.getElementById(id); if (e.textContent !== t) e.textContent = t }
       const T = _obs.belegt && !live ? ['halt', 'OBS kann sich nicht verbinden', 'Ein anderes Programm belegt den Anschluss 8890, auf dem K-Toolz auf OBS wartet. Beende es und klicke dann oben auf ↻.']
-        : !eingerichtet && phase !== 'da' && phase !== 'weg' ? ['warte', 'Zuerst OBS einrichten', 'Das ist nur beim ersten Mal nötig. Folge der Anleitung hier auf der Seite, danach genügt in OBS ein Klick auf „Stream starten“.']
-        : phase === 'aus' ? ['', 'Bereit', 'Klick einfach in OBS auf „Stream starten“. Hier musst du nichts weiter tun.']
         : phase === 'da' ? ['gut', 'Stream läuft', '']
         : phase === 'weg' ? ['warte', 'OBS sendet nicht mehr', '']
-        : ['warte', 'Warte auf OBS', 'Alles ist vorbereitet. Klick jetzt in OBS auf „Stream starten“.']
+        : _obsLauf ? ['warte', 'OBS wird eingerichtet', { schliessen: 'OBS wird geschlossen …', fenster: 'In OBS ist noch ein Fenster offen. Schließe es, dann geht es von selbst weiter.' }[_obsLauf] || 'Einen Moment …']
+        : !o.da ? ['halt', 'OBS Studio fehlt', 'OBS ist ein kostenloses Programm. Installiere es, dann geht es hier von selbst weiter.', 'OBS herunterladen']
+        : o.alt ? ['halt', 'OBS ist zu alt', 'K-Toolz braucht OBS 30 oder neuer.', 'OBS herunterladen']
+        : !o.fertig ? ['warte', 'OBS verbinden', 'K-Toolz richtet OBS fertig ein und öffnet es. Deine Szenen und bisherigen Einstellungen bleiben erhalten.', 'Jetzt einrichten']
+        : !o.laeuft ? ['', 'Bereit', 'Öffne OBS und klicke dort auf „Stream starten“.', 'OBS öffnen']
+        : !o.aktiv ? ['warte', 'OBS nutzt ein anderes Profil', 'Wähle in OBS „Profil → K-Toolz“ oder lass K-Toolz umstellen.', 'Jetzt umstellen']
+        : ['', phase === 'aus' ? 'Bereit' : 'Warte auf OBS', 'Klick einfach in OBS auf „Stream starten“. Hier musst du nichts weiter tun.']
       document.getElementById('obsKarte').className = 'obs-karte ' + T[0]
-      setze('obsTitel', window.tr(T[1]))
+      setze('obsTitel', window.tr(T[1])); setze('obsKnopf', T[3] ? window.tr(T[3]) : ''); document.getElementById('obsKnopf').style.display = T[3] ? '' : 'none'
       setze('obsText', phase === 'da' ? window.tr('OBS sendet {fps} fps mit {mbit} Mbit. Zum Beenden in OBS auf „Stream beenden“ klicken.').replace('{fps}', () => String(l.fps || 0)).replace('{mbit}', () => stfMbit((l.kbit || 0) / 1000))
         : phase === 'weg' ? window.tr('Klick in OBS noch einmal auf „Stream starten“, dann geht es für alle weiter. Sonst endet der Stream in {n} Sekunden.').replace('{n}', () => String(l.rest || 0))
         : window.tr(T[2]))
@@ -6870,16 +6898,44 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       if (art === _obsWarnArt) return
       _obsWarnArt = art
       const W = {
-        schluessel: ['OBS wurde abgelehnt', 'Das Bearer Token in OBS stimmt nicht. Kopiere es aus der Anleitung noch einmal nach OBS.'],
-        codec: ['OBS wurde abgelehnt', 'OBS sendet nicht in H.264. Stelle in OBS unter Ausgabe den Videokodierer auf einen Eintrag mit H.264.'],
+        schluessel: ['OBS wurde abgelehnt', 'Die Zugangsdaten in OBS stimmen nicht mehr.', 1],
+        codec: ['OBS wurde abgelehnt', 'OBS sendet nicht in H.264, das K-Toolz braucht.', 1],
         aufbau: ['OBS konnte sich nicht verbinden', 'Klick in OBS noch einmal auf „Stream starten“.'],
         schwach: ['Ein Zuschauer hat schwachen Empfang', 'Stelle in OBS unter Ausgabe eine kleinere Bitrate ein.'],
         vollbild: ['Neue Zuschauer warten länger auf das Bild', 'Auch nach einer Störung bleibt das Bild länger stehen. Stelle in OBS unter Ausgabe den Ausgabemodus auf Erweitert und das Keyframeintervall auf 1.'],
       }[art]
       const w = document.getElementById('obsWarn'); w.textContent = ''
       if (!W) return
-      const box = stfEl('div', { className: 'mic-hinweis' }); box.appendChild(stfEl('b', null, '⚠️ ' + window.tr(W[0]))); box.appendChild(document.createTextNode(window.tr(W[1]))); w.appendChild(box)
+      const box = stfEl('div', { className: 'mic-hinweis' }); box.appendChild(stfEl('b', null, '⚠️ ' + window.tr(W[0]))); box.appendChild(document.createTextNode(window.tr(W[1])))
+      if (W[2]) { box.appendChild(document.createTextNode(' ')); box.appendChild(stfEl('button', { type: 'button', className: 'link-knopf', onclick: 'obsEinrichten(true)' }, window.tr('OBS noch einmal einrichten'))) }
+      w.appendChild(box)
     }
+    function obsKnopfKlick() {
+      const o = _obs.obs || {}
+      if (!o.da || o.alt) return openExternal('https://obsproject.com/download')
+      obsEinrichten(false)
+    }
+    // Ein Klick: eigenes OBS-Profil anlegen und OBS damit oeffnen. Laeuft OBS schon, muss es dafuer einmal neu starten.
+    async function obsEinrichten(neu) {
+      if (_obsLauf) return
+      const los = async (schliessen) => {
+        _obsLauf = 'start'; renderObs()
+        try { return ((await ipcRenderer.invoke('obs-einrichten', { neu: !!neu, schliessen })) || {}).ergebnis } catch (e) { return 'start' } finally { _obsLauf = ''; renderObs() }
+      }
+      let e = await los(false)
+      if (e === 'laeuft') {
+        if (!(await lumoraConfirm(window.tr('OBS läuft gerade. K-Toolz schließt es kurz und öffnet es fertig eingerichtet wieder. Läuft dort eine Aufnahme oder ein Stream, beende das zuerst.'), { okText: window.tr('OBS neu starten'), cancelText: window.tr('Abbrechen') }))) return
+        e = await los(true)
+      }
+      const T = {
+        ok: '✅ OBS ist eingerichtet. Klick dort auf „Stream starten“.', offen: 'OBS wurde nicht geschlossen. Schließe es selbst und klicke dann hier noch einmal.',
+        live: 'Beende zuerst den Stream in OBS.', schreiben: '❌ K-Toolz konnte das OBS-Profil nicht speichern.', start: '❌ OBS ließ sich nicht öffnen.',
+      }[e]
+      if (T) streamToast(window.tr(T))
+      obsHolen()
+    }
+    ipcRenderer.on('obs-einrichten', (e, m) => { if (_obsLauf && m) { _obsLauf = m.stand; renderObs() } })
+    setInterval(() => { if (!document.hidden && !_streamActive && !_obsLauf && document.getElementById('obsBox').offsetParent) obsHolen() }, 3000)   // OBS inzwischen offen, zu oder installiert?
     async function obsKopieren(feld, btn) {
       const wert = feld === 'token' ? _obs.token : _obs.url
       const ok = wert ? await navigator.clipboard.writeText(wert).then(() => true, () => false) : false
