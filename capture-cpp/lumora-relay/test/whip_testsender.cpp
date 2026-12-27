@@ -2,7 +2,7 @@
 // WHIP-Ausgabe von OBS 33.0.1 (Spur "0" = Opus/111, Spur "1" = H.264/96 mit MID-Erweiterung,
 // 1200 Byte je Paket, 4000 Pakete Wiederholvorrat, Ausgabetakt 10 x Bitrate alle 5 ms, keine Kandidaten im
 // Angebot, keine Reaktion auf Vollbild-Anfragen). Eigene Umsetzung, kein OBS-Code.
-// Aufruf: whip_testsender <port> <schluessel> <h264-datei mit AUD> <fps> <kbit> <sekunden> [codec]
+// Aufruf: whip_testsender <port> <schluessel> <h264-datei mit AUD> <fps> <kbit> <sekunden> [codec] [piep]   (piep = Ton nur in den ersten 100 ms jeder zweiten Sekunde)
 #include "rtc/rtc.hpp"
 #include <windows.h>
 #include <winhttp.h>
@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 7) return 2;
     const int port = atoi(argv[1]), fps = atoi(argv[4]), kbit = atoi(argv[5]), sek = atoi(argv[6]);
-    const string token = argv[2], codec = argc > 7 ? argv[7] : "h264";
+    const string token = argv[2], codec = argc > 7 ? argv[7] : "h264"; const bool piep = argc > 8;
     ifstream f(argv[3], ios::binary); vector<char> d((istreambuf_iterator<char>(f)), {});
     vector<size_t> au;   // Bildanfaenge an den Access-Unit-Trennern (NAL 9)
     for (size_t i = 0; i + 4 < d.size(); ++i) if (!d[i] && !d[i + 1] && !d[i + 2] && d[i + 3] == 1 && (d[i + 4] & 0x1F) == 9) au.push_back(i);
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
             if (vt->isOpen()) vt->send(reinterpret_cast<const byte*>(d.data() + au[i]), au[i + 1] - au[i]); ++bild;
         }
         while (ton * 0.02 < t) {
-            for (int i = 0; i < 960; ++i) pcm[2 * i] = pcm[2 * i + 1] = 0.3f * (float)sin(2 * 3.14159265358979 * 440 * (double)(ton * 960 + i) / 48000);
+            for (int i = 0; i < 960; ++i) pcm[2 * i] = pcm[2 * i + 1] = (piep && ton % 100 >= 5 ? 0.0f : 0.3f) * (float)sin(2 * 3.14159265358979 * 440 * (double)(ton * 960 + i) / 48000);
             const int n = opus_encode_float(oe, pcm.data(), 960, o, sizeof(o)); ac->timestamp = (uint32_t)(ton * 960);
             if (n > 0 && at->isOpen()) at->send(reinterpret_cast<const byte*>(o), (size_t)n); ++ton;
         }

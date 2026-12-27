@@ -88,8 +88,11 @@ struct RelayCore::Session {
     bool vFirst = true;             // erst ab erstem Keyframe senden (H.264: SPS/PPS+IDR; AV1: SeqHdr+Key)
     bool vAv1 = false;              // dieser Zuschauer bekommt den AV1-Zweig (SDP-Offer konnte AV1)
     // RTP-Timestamps laufen relativ weiter: bei PTS-Sprung (Capture-Neustart = neue Zeitbasis)
-    // wird mit einem Frame-Schritt fortgesetzt statt den Sprung durchzureichen.
+    // laeuft der Zeitstempel um die WIRKLICH vergangene Zeit weiter (seitSprung). Frueher war es
+    // nur ein Frame-Schritt: nach gut 1 s Pause hielt der Browser den Ton dann fuer verspaetet und
+    // puffert ihn bis zu 1 s - Ton hinter dem Bild fuer rund 25 s (gemessen, _testlab/obs).
     uint64_t vLastPts = 0, aLastPts = 0; bool vTsSet = false, aTsSet = false;
+    int64_t vLastMs = 0, aLastMs = 0;
     uint32_t vTs = 0, aTs = 0;
     uint64_t bytesSent = 0;         // selbst gezaehlt (pc->bytesSent() zaehlt nur Data-Channels)
     // Diagnose je Zuschauer. Bisher war von aussen NICHT erkennbar, ob ein Zuschauer
@@ -517,6 +520,12 @@ static void scanAnnexB(const uint8_t* d, size_t n, bool& hasIdr, size_t& spsPpsE
     }
 }
 
+// Neue Zeitbasis der Quelle: vergangene Zeit seit dem letzten Paket in 90 kHz, auf ganze Schritte gerundet
+static int64_t seitSprung(int64_t letzteMs, int64_t schritt) {
+    const int64_t n = ((nowMs() - letzteMs) * 90 + schritt / 2) / schritt;
+    return (n < 1 ? 1 : n) * schritt;
+}
+
 void RelayCore::sendVideoAU(const uint8_t* au, size_t len, uint64_t pts90k) {
     bool hasIdr; size_t spsPpsEnd;
     scanAnnexB(au, len, hasIdr, spsPpsEnd);
@@ -532,10 +541,10 @@ void RelayCore::sendVideoAU(const uint8_t* au, size_t len, uint64_t pts90k) {
         if (!s->vTsSet) { s->vTs = s->vCfg->startTimestamp; s->vTsSet = true; }
         else {
             int64_t d = (int64_t)pts90k - (int64_t)s->vLastPts;
-            if (d < 0 || d > 90000 * 10) d = 3000;   // Diskontinuitaet (Capture-Neustart): 1 Frame-Schritt
+            if (d < 0 || d > 90000 * 10) d = seitSprung(s->vLastMs, 3000);   // Diskontinuitaet (Capture-Neustart)
             s->vTs += (uint32_t)d;
         }
-        s->vLastPts = pts90k;
+        s->vLastPts = pts90k; s->vLastMs = nowMs();
         s->vCfg->timestamp = s->vTs;
         try {
             if (s->video->send(reinterpret_cast<const std::byte*>(au), len)) { s->bytesSent += len; ++s->sendOk; }
@@ -610,10 +619,10 @@ void RelayCore::sendVideoAuAv1(const uint8_t* tu, size_t len, uint64_t pts90k) {
         if (!s->vTsSet) { s->vTs = s->vCfg->startTimestamp; s->vTsSet = true; }
         else {
             int64_t d = (int64_t)pts90k - (int64_t)s->vLastPts;
-            if (d < 0 || d > 90000 * 10) d = 3000;   // Diskontinuitaet (Capture-Neustart): 1 Frame-Schritt
+            if (d < 0 || d > 90000 * 10) d = seitSprung(s->vLastMs, 3000);   // Diskontinuitaet (Capture-Neustart)
             s->vTs += (uint32_t)d;
         }
-        s->vLastPts = pts90k;
+        s->vLastPts = pts90k; s->vLastMs = nowMs();
         s->vCfg->timestamp = s->vTs;
         try {
             if (s->video->send(reinterpret_cast<const std::byte*>(tu), len)) { s->bytesSent += len; ++s->sendOk; }
@@ -691,11 +700,11 @@ void RelayCore::sendAudioFrame(const uint8_t* pkt, size_t len, uint64_t pts90k) 
         if (!s->aTsSet) { s->aTs = s->aCfg->startTimestamp; s->aTsSet = true; }
         else {
             int64_t d = (int64_t)pts90k - (int64_t)s->aLastPts;
-            if (d < 0 || d > 90000 * 10) d = 1800;           // Diskontinuitaet: 1 Opus-Frame (20ms @90k)
+            if (d < 0 || d > 90000 * 10) d = seitSprung(s->aLastMs, 1800);   // Diskontinuitaet, im 20-ms-Raster der Opus-Frames
             // 90kHz -> 48kHz: *8/15 (ganzzahlig exakt, da Opus-Frames auf 20ms-Raster liegen)
             s->aTs += (uint32_t)((d * 8) / 15);
         }
-        s->aLastPts = pts90k;
+        s->aLastPts = pts90k; s->aLastMs = nowMs();
         s->aCfg->timestamp = s->aTs;
         try {
             if (s->audio->send(reinterpret_cast<const std::byte*>(pkt), len)) s->bytesSent += len;
