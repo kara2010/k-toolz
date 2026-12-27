@@ -5,16 +5,20 @@
 //   GET  /v3/paths/get/live             -> {name,ready,tracks,bytesReceived} (E2E-Selftest, Abschluss-Statistik)
 // Neu (ersetzt mediamtx-YAML-Hot-Reload):
 //   POST /v3/config/ice  {additionalHosts:[..], iceServers:[{url,user,pass}]} - wirkt auf NEUE Sessions
+//   POST /v3/config/whip {token:".."} - Schluessel des OBS-Eingangs (leer = Eingang zu); nur mit --whip-port
+//   GET  /v3/whip                     - Zustand des OBS-Eingangs (WhipStatus)
 #pragma once
 #include "http_mini.h"
 class RelayCore;
+class WhipServer;
 
 class CtrlServer {
 public:
-    bool start(uint16_t port, RelayCore* core);
+    bool start(uint16_t port, RelayCore* core, WhipServer* whip = nullptr);
     void stop() { http_.stop(); }
 private:
     void handle(const HttpReq& req, HttpResp& resp);
     HttpMini http_;
     RelayCore* core_ = nullptr;
+    WhipServer* whip_ = nullptr;
 };

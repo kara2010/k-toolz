@@ -27,10 +27,23 @@ function(lumora_relay_link tgt)
 endfunction()
 
 add_executable(lumora_relay
-  main.cpp relay_core.cpp ts_demux.cpp ingest.cpp whep_server.cpp ctrl_server.cpp
+  main.cpp relay_core.cpp ts_demux.cpp ingest.cpp whep_server.cpp whip_server.cpp ctrl_server.cpp
   app.rc)
 lumora_relay_link(lumora_relay)
 set_target_properties(lumora_relay PROPERTIES OUTPUT_NAME "k-toolz-relay")
+
+# OBS-Eingang: Empfangsbausteine ohne Netz (Reihenfolge, Verlust, Zusammensetzen) - Bau-Sperre wie unten.
+add_executable(rtp_empfang_test test/rtp_empfang_test.cpp)
+lumora_relay_link(rtp_empfang_test)
+add_dependencies(lumora_relay rtp_empfang_test)
+add_custom_command(TARGET lumora_relay POST_BUILD
+  COMMAND $<TARGET_FILE:rtp_empfang_test>
+  COMMENT "Bau-Sperre: RTP-Empfang (OBS-Eingang)")
+# Testsender, der sich wie die WHIP-Ausgabe von OBS verhaelt (nur fuer selftest/whip-e2e.js)
+add_executable(whip_testsender EXCLUDE_FROM_ALL test/whip_testsender.cpp)
+lumora_relay_link(whip_testsender)
+target_include_directories(whip_testsender PRIVATE ${TP}/opus/include)
+target_link_libraries(whip_testsender PRIVATE ${TP}/opus/build/Release/opus.lib winmm winhttp)
 
 # BAU-SPERRE: AV1-RTP-Packetizer-Test (test/av1_packetizer_test.cpp). Prueft die Invarianten,
 # auf die libwebrtc beim Zusammensetzen eines Bildes angewiesen ist - fuer BEIDE erlaubten

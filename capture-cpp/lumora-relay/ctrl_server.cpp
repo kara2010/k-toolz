@@ -1,12 +1,13 @@
 #include "ctrl_server.h"
 #include "relay_core.h"
+#include "whip_server.h"
 #include "json.hpp"
 #include "rtc/rtc.hpp"
 
 using json = nlohmann::json;
 
-bool CtrlServer::start(uint16_t port, RelayCore* core) {
-    core_ = core;
+bool CtrlServer::start(uint16_t port, RelayCore* core, WhipServer* whip) {
+    core_ = core; whip_ = whip;
     return http_.start(port, [this](const HttpReq& q, HttpResp& r) { handle(q, r); });
 }
 
@@ -136,6 +137,22 @@ void CtrlServer::handle(const HttpReq& req, HttpResp& resp) {
         if (!j.is_object()) { resp.status = 400; resp.body = "{}"; return; }
         auto m = j.find("mode");
         core_->setCodecMode(m != j.end() && m->is_string() ? m->get<std::string>() : "auto");   // value() wuerde bei falschem Typ werfen
+        resp.body = "{}";
+        return;
+    }
+    if (whip_ && req.method == "GET" && req.path == "/v3/whip") {
+        const WhipStatus w = whip_->status();
+        resp.body = json{ {"an", w.an}, {"verbunden", w.verbunden}, {"bildDa", w.bildDa}, {"fehler", w.fehler}, {"fps", w.fps},
+            {"kbit", w.kbit}, {"vollbildMs", w.vollbildMs}, {"bilder", w.bilder}, {"tonPakete", w.tonPakete},
+            {"verloren", w.verloren}, {"nachgeliefert", w.nachgeliefert} }.dump();
+        return;
+    }
+    if (whip_ && req.method == "POST" && req.path == "/v3/config/whip") {
+        if (!httpMediaTypeIs(req, "application/json")) { resp.status = 415; resp.body = "{\"error\":\"content-type application/json erforderlich\"}"; return; }
+        json j = json::parse(req.body, nullptr, false);
+        auto t = j.is_object() ? j.find("token") : j.end();
+        if (!j.is_object() || t == j.end() || !t->is_string() || t->get_ref<const std::string&>().size() > 256) { resp.status = 400; resp.body = "{}"; return; }
+        whip_->setToken(t->get<std::string>());
         resp.body = "{}";
         return;
     }

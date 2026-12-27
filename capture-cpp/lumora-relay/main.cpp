@@ -6,6 +6,7 @@
 #include "ingest.h"
 #include "whep_server.h"
 #include "ctrl_server.h"
+#include "whip_server.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,7 +14,7 @@
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // Shell liest zeilenweise vom Pipe
-    uint16_t ingestPort = 8558, whepPort = 8889, ctrlPort = 9997, icePort = 8189;
+    uint16_t ingestPort = 8558, whepPort = 8889, ctrlPort = 9997, icePort = 8189, whipPort = 0;   // whipPort 0 = OBS-Eingang aus
     const char* codecMode = nullptr;   // Codec-Modus ab Prozessstart (Race-Fix, s. relay_core.h)
     bool selftestCorruptAv1 = false;   // nur selftest/stream-e2e.js --negative (s. relay_core.h)
     for (int i = 1; i < argc; ++i) {
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--whep-port")) whepPort = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctrl-port")) ctrlPort = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ice-port")) icePort = (uint16_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--whip-port")) whipPort = (uint16_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--codec")) codecMode = argv[++i];
     }
 
@@ -41,9 +43,11 @@ int main(int argc, char** argv) {
     if (!ingest.start(ingestPort, &demux)) { printf("FEHLER: Ingest-Port %u belegt\n", ingestPort); return 2; }
     WhepServer whep;
     if (!whep.start(whepPort, &core)) { printf("FEHLER: WHEP-Port %u belegt\n", whepPort); return 2; }
+    WhipServer whip;   // Eingang fuer OBS; nimmt erst an, wenn die Shell per /v3/config/whip einen Schluessel setzt
+    if (whipPort && !whip.start(whipPort, &core)) { printf("FEHLER: WHIP-Port %u belegt\n", whipPort); return 2; }
     // Control-API ZULETZT starten: ihr Lauschen ist das Readiness-Signal fuer die Shell
     CtrlServer ctrl;
-    if (!ctrl.start(ctrlPort, &core)) { printf("FEHLER: Control-Port %u belegt\n", ctrlPort); return 2; }
+    if (!ctrl.start(ctrlPort, &core, whipPort ? &whip : nullptr)) { printf("FEHLER: Control-Port %u belegt\n", ctrlPort); return 2; }
 
     printf("relay bereit: ingest=%u whep=%u ctrl=%u ice=%u\n", ingestPort, whepPort, ctrlPort, icePort);
 
