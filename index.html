@@ -736,10 +736,10 @@
         </div>
 
         <div class="settings-panel" data-panel="stream" hidden>
-          <!-- Sektion 1: Aufnahme & Qualitaet -->
-          <div class="form-group stream-sec">
-            <label>Aufnahme &amp; Qualität</label>
-            <p class="settings-hint">Teilt deinen Bildschirm live ins Internet – Zuschauer öffnen nur einen Link im Browser, ganz ohne Installation. Hardware-Encoding über deine Grafikkarte, Bild geht direkt von deinem PC zum Zuschauer.</p>
+          <!-- 1. Streamen: Quelle waehlen, starten, Link teilen -->
+          <div class="form-group stream-sec stream-sec-stream">
+            <label>Streamen</label>
+            <p class="settings-hint">Zuschauer öffnen nur einen Link im Browser, ganz ohne Installation.</p>
             <div class="osd-field" id="streamScreenField">
               <span class="osd-field-label">Quelle</span>
               <div class="src-dd" style="flex:1">
@@ -754,137 +754,17 @@
               </div>
               <button class="btn-browse" onclick="loadSources()" title="Liste aktualisieren (z. B. nach Spielstart)">↻</button>
             </div>
-            <p class="settings-hint">Ganzer <b>Bildschirm</b> oder gezielt ein <b>Fenster/Spiel</b> – dann landet nur dieses Fenster im Stream (auch im Vollbild). Läuft das Spiel noch nicht, erst starten, dann ↻.</p>
-            <div class="osd-field">
-              <span class="osd-field-label">Auflösung</span>
-              <select id="setStreamQuality" class="sort-select" style="flex:1" onchange="onStreamSettingChange()">
-                <option value="auto">Nativ (volle Aufnahme)</option>
-                <option value="1440">1440p</option>
-                <option value="1080">1080p</option>
-                <option value="720">720p</option>
-              </select>
+            <p class="settings-hint nicht-obs">Ganzer <b>Bildschirm</b> oder gezielt ein <b>Fenster/Spiel</b> – dann landet nur dieses Fenster im Stream (auch im Vollbild). Läuft das Spiel noch nicht, erst starten, dann ↻.</p>
+            <p class="settings-hint nur-obs">Deine Freunde sehen und hören genau das, was OBS sendet. Gestartet und beendet wird der Stream in OBS.</p>
+            <!-- OBS als Quelle: gestartet und beendet wird nur in OBS (stream_obs.h) -->
+            <div id="obsBox" class="nur-obs">
+              <div class="obs-karte" id="obsKarte" role="status"><i></i><div><b id="obsTitel"></b><span id="obsZeit"></span><small id="obsText"></small></div></div>
+              <div id="obsWarn"></div>
             </div>
-            <div class="osd-field">
-              <span class="osd-field-label">Bildrate</span>
-              <select id="setStreamFps" class="sort-select" style="flex:1" onchange="onStreamSettingChange()">
-                <option value="120">120 fps (nur bei 120-Hz-Displays)</option>
-                <option value="60">60 fps</option>
-                <option value="30">30 fps</option>
-              </select>
-            </div>
-            <div class="osd-field">
-              <span class="osd-field-label">Bitrate</span>
-              <select id="setStreamBitrate" class="sort-select" style="flex:1" onchange="onStreamSettingChange()">
-                <option value="6000">6 Mbit – sparsam (Mobilfunk)</option>
-                <option value="8000">8 Mbit – Full HD (empfohlen)</option>
-                <option value="12000">12 Mbit – Full HD hoch</option>
-                <option value="16000">16 Mbit – 1440p</option>
-                <option value="25000">25 Mbit – 4K</option>
-                <option value="35000">35 Mbit – 4K hoch (starker Upload)</option>
-                <option value="50000">50 Mbit – Maximum (LAN / 1 Zuschauer)</option>
-              </select>
-            </div>
-            <div class="osd-field">
-              <span class="osd-field-label">Encoder</span>
-              <select id="setStreamEncoder" class="sort-select" style="flex:1" onchange="onStreamSettingChange()">
-                <option value="auto">Automatisch (empfohlen)</option>
-                <option value="nvenc">NVIDIA (NVENC)</option>
-                <option value="qsv">Intel (QSV)</option>
-                <option value="amf">AMD (AMF)</option>
-              </select>
-            </div>
-            <div class="osd-field">
-              <span class="osd-field-label">Codec</span>
-              <select id="setStreamCodec" class="sort-select" style="flex:1" onchange="onStreamSettingChange()">
-                <option value="auto">Automatisch (AV1 wenn möglich)</option>
-                <option value="av1">AV1 (weniger Bandbreite)</option>
-                <option value="h264">H.264 (maximale Kompatibilität)</option>
-              </select>
-            </div>
-            <p class="settings-hint">Konstante Bitrate über den GPU-Encoder – bremst das Spiel kaum.</p>
-            <details class="sgdb-guide stream-advanced">
-              <summary>Feineinstellung (Puffer, adaptive Bitrate, HDR)</summary>
-              <div class="sgdb-guide-body">
-                <div class="osd-field">
-                  <span class="osd-field-label">Puffer</span>
-                  <input type="range" id="setStreamBuffer" min="120" max="1000" step="20" value="120" oninput="onStreamBufferInput()">
-                  <span class="osd-field-val" id="streamBufferVal">120 ms</span>
-                </div>
-                <div class="setting-toggle-row" style="margin-top:6px">
-                  <span class="setting-toggle-label">Bitrate automatisch anpassen</span>
-                  <input type="checkbox" id="setStreamAdaptive" onchange="onStreamSettingChange()">
-                </div>
-                <p class="settings-hint" style="margin-top:8px">Puffer: kurz = wenig Verzögerung, länger = ruhiger bei schwankender Leitung. Automatisch anpassen: senkt die Bitrate vorübergehend, wenn Zuschauer (z. B. über Mobilfunk) schlechten Empfang melden – und hebt sie wieder an, sobald es stabil läuft.</p>
-                <div id="hdrTuneBox" style="margin-top:16px">
-                  <div class="dl-head" style="margin-bottom:7px">HDR-Feinabstimmung (nur bei HDR-Spielen)</div>
-                  <div class="osd-field">
-                    <span class="osd-field-label">Kurve</span>
-                    <select id="setHdrMode" class="sort-select" style="flex:1" onchange="onHdrTuneChange()">
-                      <option value="0">ACES (Standard)</option>
-                      <option value="1">Hable / Filmic (sanfter)</option>
-                      <option value="2">Reinhard (natürlich)</option>
-                      <option value="3">Linear (am hellsten)</option>
-                    </select>
-                  </div>
-                  <div class="osd-field">
-                    <span class="osd-field-label">Helligkeit</span>
-                    <input type="range" id="setHdrExposure" min="0.15" max="1.2" step="0.01" value="0.3937" oninput="onHdrTuneChange()">
-                    <span class="osd-field-val" id="hdrExposureVal">0.39</span>
-                  </div>
-                  <p class="settings-hint" style="margin-top:8px">Wirkt live im laufenden Stream – nur wenn dein Bildschirm in HDR läuft. Zu dunkel? Helligkeit erhöhen oder eine sanftere Kurve wählen.</p>
-                </div>
-              </div>
-            </details>
-          </div>
-
-          <!-- Mikrofon (freigegebener Entwurf): Standard aus, Einzelheiten erst wenn eingeschaltet -->
-          <div class="form-group stream-sec">
-            <label>Mikrofon</label>
-            <div class="setting-toggle-row">
-              <span class="setting-toggle-label">🎙️ Mikrofon mitsenden</span>
-              <label class="switch"><input type="checkbox" id="setStreamMic" aria-label="Mikrofon mitsenden" onchange="onMicToggle(this.checked)"><span class="switch-slider"></span></label>
-            </div>
-            <p class="settings-hint" style="margin-top:0">Zuschauer hören deine Stimme zusammen mit dem Spielton. Standard aus.</p>
-            <div id="micMehr" style="display:none">
-              <div class="osd-field">
-                <span class="osd-field-label">Gerät</span>
-                <select id="setMicDevice" class="sort-select" style="flex:1; min-width:0" aria-label="Mikrofon auswählen" onchange="micSpeichern({ streamMicDevice: this.value })"></select>
-                <button class="btn-browse" onclick="loadMics()" title="Liste aktualisieren">↻</button>
-              </div>
-              <div class="osd-field">
-                <span class="osd-field-label">Lautstärke</span>
-                <input type="range" id="setMicVolume" min="0" max="200" step="5" value="100" aria-label="Mikrofon-Lautstärke" oninput="onMicVolume()">
-                <span class="osd-field-val" id="micVolumeVal">100 %</span>
-              </div>
-              <div class="osd-field">
-                <span class="osd-field-label">Pegel</span>
-                <div class="mic-pegel"><i id="micPegel"></i></div>
-                <button class="btn-browse" id="micTestBtn" style="padding:7px 12px" onclick="micTestKlick()">Testen</button>
-              </div>
-              <p class="settings-hint" style="margin-top:0">Sprich normal: Der Balken sollte deutlich ausschlagen, aber nicht dauernd gelb werden.</p>
-              <div id="micWarn"></div>
-              <div class="setting-toggle-row" style="margin-top:10px">
-                <span class="setting-toggle-label">Echo und Rauschen mindern</span>
-                <label class="switch"><input type="checkbox" id="setMicFilter" checked aria-label="Echo und Rauschen mindern" onchange="micSpeichern({ streamMicFilter: this.checked })"><span class="switch-slider"></span></label>
-              </div>
-              <p class="settings-hint" style="margin-top:0">Nutzt die Filter von Windows und deinem Mikrofon, soweit vorhanden. Am besten klingt es mit Kopfhörern, sonst nimmt das Mikrofon den Spielton mit auf.</p>
-              <div class="hotkey-row" style="margin-top:12px">
-                <span class="hotkey-kind">⌨️</span>
-                <span class="setting-toggle-label" style="flex:1">Stummschalten per Taste</span>
-                <span class="hotkey-display" id="micHotkeyDisplay">Aus</span>
-                <button class="btn-browse" id="micHotkeyBtn" onclick="toggleHotkeyCapture('mic')">Ändern</button>
-                <button class="btn-cancel" onclick="clearHotkey('mic')">Aus</button>
-              </div>
-              <p class="settings-hint" style="margin:4px 0 0">Wirkt auch mitten im Spiel. Ein Ton und ein kurzer Hinweis zeigen, ob du stumm bist.</p>
-            </div>
-          </div>
-
-          <!-- Sektion 2: Stream (bei laufendem Stream via CSS nach oben – Vorschau als Highlight) -->
-          <div class="form-group stream-sec stream-sec-stream">
             <!-- Zwei klar getrennte Wege, bevor etwas laeuft: allein streamen oder gemeinsam.
                  Laeuft der Stream oder ist man schon in einer Gruppe, bleibt nur der linke Knopf. -->
             <div class="stream-start-row">
-              <div class="stream-start-col">
+              <div class="stream-start-col" id="streamStartCol">
                 <button class="btn-stream-toggle" id="streamToggleBtn" onclick="toggleBroadcast()">
                   <span class="bst-ico" id="streamToggleIco">▶</span><span id="streamToggleLabel">Stream starten</span><span id="streamTimer" style="font-variant-numeric:tabular-nums; opacity:.75; font-weight:600"></span>
                 </button>
@@ -900,6 +780,45 @@
                 <p class="stream-start-hint" id="micKnopfHint"></p>
               </div>
             </div>
+            <details class="sgdb-guide nur-obs" id="obsAnleitung">
+              <summary>Anleitung: OBS einrichten und streamen</summary>
+              <div class="sgdb-guide-body">
+                <div class="obs-kopf">Einrichten (nur beim ersten Mal)</div>
+                <ol class="obs-schritte">
+                  <li>Öffne in OBS „Einstellungen → Stream“ und trage ein:
+                    <div class="obs-werte">
+                      <span>Plattform</span><b>WHIP</b>
+                      <span>Server</span><div><input type="text" id="obsUrl" class="sort-select" readonly aria-label="Server"><button class="btn-browse" onclick="obsKopieren('url', this)">Kopieren</button></div>
+                      <span>Bearer Token</span><div><input type="password" id="obsToken" class="sort-select" readonly autocomplete="off" aria-label="Bearer Token"><button class="btn-browse" onclick="obsKopieren('token', this)">Kopieren</button></div>
+                    </div>
+                  </li>
+                  <li>Wechsle in OBS zu „Ausgabe“ und stelle ein:
+                    <div class="obs-werte">
+                      <span>Ausgabemodus</span><b>Erweitert</b>
+                      <span>Videokodierer</span><b>ein Eintrag mit H.264</b>
+                      <span>Bitrate</span><b>8000 Kbps (reicht für Full HD)</b>
+                      <span>Keyframeintervall</span><b>1</b>
+                    </div>
+                  </li>
+                  <li>Klicke in OBS auf „OK“. Fertig.</li>
+                </ol>
+                <div class="obs-kopf">So streamst du danach</div>
+                <ol class="obs-schritte">
+                  <li>K-Toolz läuft, gern auch nur im Infobereich. Als Quelle ist „OBS Studio“ gewählt.</li>
+                  <li>Klicke in OBS auf „Stream starten“. Den Rest erledigt K-Toolz.</li>
+                  <li>Der Link für deine Freunde wird automatisch kopiert. Füge ihn mit Strg+V in einen Chat ein.</li>
+                  <li>Zum Beenden klickst du in OBS auf „Stream beenden“.</li>
+                </ol>
+                <div class="obs-kopf">Wenn etwas nicht klappt</div>
+                <ul class="obs-schritte">
+                  <li><b>OBS meldet „Verbindung fehlgeschlagen“</b><br>Läuft K-Toolz, und ist als Quelle OBS Studio gewählt? Dann kopiere Server und Bearer Token noch einmal nach OBS.</li>
+                  <li><b>Kein Ton</b><br>Deine Freunde hören, was im Audiomixer von OBS ausschlägt.</li>
+                  <li><b>Der Stream ruckelt bei mehreren Zuschauern</b><br>Senke die Bitrate in OBS. Jeder Zuschauer bekommt das Bild direkt von deinem PC, die Bitrate fällt also pro Zuschauer einmal an.</li>
+                  <li><b>Du streamst sonst auf Twitch oder YouTube</b><br>Lege in OBS vorher über „Profil → Neu...“ ein eigenes Profil für K-Toolz an. So bleiben deine bisherigen Einstellungen erhalten.</li>
+                </ul>
+                <p class="settings-hint" style="margin:12px 0 0"><span>Das Bearer Token bleibt gleich. Gib es nicht weiter.</span> <button type="button" class="link-knopf" onclick="obsNeuerSchluessel()">Neues Token erzeugen</button></p>
+              </div>
+            </details>
             <!-- Einrichtungs-Schritte beim Gruenden, direkt unter dem Klickpunkt -->
             <div id="groupStartSteps" class="group-steps" style="display:none"></div>
             <div id="streamInfo" style="display:none; margin-top:14px">
@@ -942,27 +861,131 @@
             <p class="settings-hint" id="streamHint" style="margin-top:8px">Beim Start öffnet K-Toolz automatisch den nötigen Port am Router (UPnP) und schließt ihn beim Stoppen wieder.</p>
           </div>
 
-          <!-- Sektion 3: Zugriffsschutz (wer den Stream sehen darf) -->
+          <!-- 2. Bild & Qualitaet (bei OBS nur der Puffer: den Rest stellt OBS ein) -->
           <div class="form-group stream-sec">
-            <label>Zugriffsschutz</label>
-            <div class="setting-toggle-row">
-              <span class="setting-toggle-label">🔒 Nur freigegebene Zuschauer</span>
-              <label class="switch"><input type="checkbox" id="setStreamDoorman" onchange="onStreamSettingChange()"><span class="switch-slider"></span></label>
+            <label>Bild &amp; Qualität</label>
+            <p class="settings-hint nur-obs">Auflösung, Bildrate und Bitrate stellst du in OBS ein. K-Toolz gibt das Bild unverändert weiter. Nur wenn ein Zuschauer ins Stocken gerät, senkt es die Bitrate vorübergehend. Das kostet so lange etwas Grafikleistung.</p>
+            <div class="feld-raster nicht-obs">
+              <label class="feld"><span>Auflösung</span><select id="setStreamQuality" class="sort-select" onchange="onStreamSettingChange()">
+                <option value="auto">Nativ (volle Aufnahme)</option>
+                <option value="1440">1440p</option>
+                <option value="1080">1080p</option>
+                <option value="720">720p</option>
+              </select></label>
+              <label class="feld"><span>Bildrate</span><select id="setStreamFps" class="sort-select" onchange="onStreamSettingChange()">
+                <option value="120">120 fps (nur bei 120-Hz-Displays)</option>
+                <option value="60">60 fps</option>
+                <option value="30">30 fps</option>
+              </select></label>
+              <label class="feld"><span>Bitrate</span><select id="setStreamBitrate" class="sort-select" onchange="onStreamSettingChange()">
+                <option value="6000">6 Mbit – sparsam (Mobilfunk)</option>
+                <option value="8000">8 Mbit – Full HD (empfohlen)</option>
+                <option value="12000">12 Mbit – Full HD hoch</option>
+                <option value="16000">16 Mbit – 1440p</option>
+                <option value="25000">25 Mbit – 4K</option>
+                <option value="35000">35 Mbit – 4K hoch (starker Upload)</option>
+                <option value="50000">50 Mbit – Maximum (LAN / 1 Zuschauer)</option>
+              </select></label>
             </div>
-            <p class="settings-hint">Standard aus. Ist er an, sieht deinen Stream nur, wen du ausdrücklich freigibst – auch wer den Link oder die IP kennt, kommt nicht ungefragt hinein. Jeder neue Zuschauer wird dir einzeln zur Freigabe angezeigt (Fenster überm Spiel); ein Ablehnen gilt nur kurz. Ausnahme Gruppe: Wer den Gruppen-Link öffnet, sieht deinen Stream ohne Einzelfreigabe – dort schützt der Gruppencode.</p>
-            <div id="doormanLists" style="display:none">
-              <div class="dl-group" id="dlRegularsGroup" style="display:none">
-                <div class="dl-head"><span>★ Stammgäste</span></div>
-                <div id="dlRegulars"></div>
+            <p class="settings-hint nicht-obs">Konstante Bitrate über den GPU-Encoder – bremst das Spiel kaum. Das Bild geht direkt von deinem PC zum Zuschauer.</p>
+            <details class="sgdb-guide stream-advanced">
+              <summary>Feineinstellung</summary>
+              <div class="sgdb-guide-body">
+                <div class="osd-field nicht-obs">
+                  <span class="osd-field-label">Encoder</span>
+                  <select id="setStreamEncoder" class="sort-select" style="flex:1" onchange="onStreamSettingChange()">
+                <option value="auto">Automatisch (empfohlen)</option>
+                <option value="nvenc">NVIDIA (NVENC)</option>
+                <option value="qsv">Intel (QSV)</option>
+                <option value="amf">AMD (AMF)</option>
+              </select>
+                </div>
+                <div class="osd-field nicht-obs">
+                  <span class="osd-field-label">Codec</span>
+                  <select id="setStreamCodec" class="sort-select" style="flex:1" onchange="onStreamSettingChange()">
+                <option value="auto">Automatisch (AV1 wenn möglich)</option>
+                <option value="av1">AV1 (weniger Bandbreite)</option>
+                <option value="h264">H.264 (maximale Kompatibilität)</option>
+              </select>
+                </div>
+                <div class="osd-field">
+                  <span class="osd-field-label">Puffer</span>
+                  <input type="range" id="setStreamBuffer" min="120" max="1000" step="20" value="120" oninput="onStreamBufferInput()">
+                  <span class="osd-field-val" id="streamBufferVal">120 ms</span>
+                </div>
+                <div class="setting-toggle-row" style="margin-top:6px">
+                  <span class="setting-toggle-label">Bitrate automatisch anpassen</span>
+                  <input type="checkbox" id="setStreamAdaptive" onchange="onStreamSettingChange()">
+                </div>
+                <p class="settings-hint" style="margin-top:8px">Puffer: kurz = wenig Verzögerung, länger = ruhiger bei schwankender Leitung. Automatisch anpassen: senkt die Bitrate vorübergehend, wenn Zuschauer (z. B. über Mobilfunk) schlechten Empfang melden – und hebt sie wieder an, sobald es stabil läuft.</p>
+                <div id="hdrTuneBox" class="nicht-obs" style="margin-top:16px">
+                  <div class="dl-head" style="margin-bottom:7px">HDR-Feinabstimmung (nur bei HDR-Spielen)</div>
+                  <div class="osd-field">
+                    <span class="osd-field-label">Kurve</span>
+                    <select id="setHdrMode" class="sort-select" style="flex:1" onchange="onHdrTuneChange()">
+                      <option value="0">ACES (Standard)</option>
+                      <option value="1">Hable / Filmic (sanfter)</option>
+                      <option value="2">Reinhard (natürlich)</option>
+                      <option value="3">Linear (am hellsten)</option>
+                    </select>
+                  </div>
+                  <div class="osd-field">
+                    <span class="osd-field-label">Helligkeit</span>
+                    <input type="range" id="setHdrExposure" min="0.15" max="1.2" step="0.01" value="0.3937" oninput="onHdrTuneChange()">
+                    <span class="osd-field-val" id="hdrExposureVal">0.39</span>
+                  </div>
+                  <p class="settings-hint" style="margin-top:8px">Wirkt live im laufenden Stream – nur wenn dein Bildschirm in HDR läuft. Zu dunkel? Helligkeit erhöhen oder eine sanftere Kurve wählen.</p>
+                </div>
               </div>
-              <div class="dl-group" id="dlBannedGroup" style="display:none">
-                <div class="dl-head"><span>🚫 Gesperrt</span></div>
-                <div id="dlBanned"></div>
+            </details>
+          </div>
+
+          <!-- 3. Mikrofon: Standard aus, Einzelheiten erst wenn eingeschaltet -->
+          <div class="form-group stream-sec">
+            <label>Mikrofon</label>
+            <p class="settings-hint nur-obs">Mit OBS als Quelle kommt das Mikrofon aus OBS. Deine Einstellungen hier bleiben für andere Quellen erhalten.</p>
+            <div class="nicht-obs">
+            <div class="setting-toggle-row">
+              <span class="setting-toggle-label">🎙️ Mikrofon mitsenden</span>
+              <label class="switch"><input type="checkbox" id="setStreamMic" aria-label="Mikrofon mitsenden" onchange="onMicToggle(this.checked)"><span class="switch-slider"></span></label>
+            </div>
+            <p class="settings-hint" style="margin-top:0">Zuschauer hören deine Stimme zusammen mit dem Spielton. Standard aus.</p>
+            <div id="micMehr" style="display:none">
+              <div class="osd-field">
+                <span class="osd-field-label">Gerät</span>
+                <select id="setMicDevice" class="sort-select" style="flex:1; min-width:0" aria-label="Mikrofon auswählen" onchange="micSpeichern({ streamMicDevice: this.value })"></select>
+                <button class="btn-browse" onclick="loadMics()" title="Liste aktualisieren">↻</button>
               </div>
+              <div class="osd-field">
+                <span class="osd-field-label">Lautstärke</span>
+                <input type="range" id="setMicVolume" min="0" max="200" step="5" value="100" aria-label="Mikrofon-Lautstärke" oninput="onMicVolume()">
+                <span class="osd-field-val" id="micVolumeVal">100 %</span>
+              </div>
+              <div class="osd-field">
+                <span class="osd-field-label">Pegel</span>
+                <div class="mic-pegel"><i id="micPegel"></i></div>
+                <button class="btn-browse" id="micTestBtn" style="padding:7px 12px" onclick="micTestKlick()">Testen</button>
+              </div>
+              <p class="settings-hint" style="margin-top:0">Sprich normal: Der Balken sollte deutlich ausschlagen, aber nicht dauernd gelb werden.</p>
+              <div id="micWarn"></div>
+              <div class="setting-toggle-row" style="margin-top:10px">
+                <span class="setting-toggle-label">Echo und Rauschen mindern</span>
+                <label class="switch"><input type="checkbox" id="setMicFilter" checked aria-label="Echo und Rauschen mindern" onchange="micSpeichern({ streamMicFilter: this.checked })"><span class="switch-slider"></span></label>
+              </div>
+              <p class="settings-hint" style="margin-top:0">Nutzt die Filter von Windows und deinem Mikrofon, soweit vorhanden. Am besten klingt es mit Kopfhörern, sonst nimmt das Mikrofon den Spielton mit auf.</p>
+              <div class="hotkey-row" style="margin-top:12px">
+                <span class="hotkey-kind">⌨️</span>
+                <span class="setting-toggle-label" style="flex:1">Stummschalten per Taste</span>
+                <span class="hotkey-display" id="micHotkeyDisplay">Aus</span>
+                <button class="btn-browse" id="micHotkeyBtn" onclick="toggleHotkeyCapture('mic')">Ändern</button>
+                <button class="btn-cancel" onclick="clearHotkey('mic')">Aus</button>
+              </div>
+              <p class="settings-hint" style="margin:4px 0 0">Wirkt auch mitten im Spiel. Ein Ton und ein kurzer Hinweis zeigen, ob du stumm bist.</p>
+            </div>
             </div>
           </div>
 
-          <!-- Sektion 4: Gruppe (mehrere Streams gemeinsam im Grid ansehen) -->
+          <!-- 4. Gruppe (mehrere Streams gemeinsam im Grid ansehen) -->
           <div class="form-group stream-sec">
             <label id="groupSectionLabel">Gruppe beitreten</label>
 
@@ -1023,7 +1046,31 @@
             </details>
           </div>
 
-          <!-- Sektion 5: Schnellstart-Hotkey (auf Nutzerwunsch UNTER der Gruppe) -->
+          <!-- 5. Zugriffsschutz (wer den Stream sehen darf) -->
+          <div class="form-group stream-sec">
+            <label>Zugriffsschutz</label>
+            <div class="setting-toggle-row">
+              <span class="setting-toggle-label">🔒 Nur freigegebene Zuschauer</span>
+              <label class="switch"><input type="checkbox" id="setStreamDoorman" onchange="onStreamSettingChange()"><span class="switch-slider"></span></label>
+            </div>
+            <p class="settings-hint">Standard aus. Ist er an, sieht deinen Stream nur, wen du ausdrücklich freigibst.</p>
+            <details class="sgdb-guide stream-advanced">
+              <summary>Mehr dazu</summary>
+              <div class="sgdb-guide-body"><p class="settings-hint" style="margin:0">Standard aus. Ist er an, sieht deinen Stream nur, wen du ausdrücklich freigibst – auch wer den Link oder die IP kennt, kommt nicht ungefragt hinein. Jeder neue Zuschauer wird dir einzeln zur Freigabe angezeigt (Fenster überm Spiel); ein Ablehnen gilt nur kurz. Ausnahme Gruppe: Wer den Gruppen-Link öffnet, sieht deinen Stream ohne Einzelfreigabe – dort schützt der Gruppencode.</p></div>
+            </details>
+            <div id="doormanLists" style="display:none">
+              <div class="dl-group" id="dlRegularsGroup" style="display:none">
+                <div class="dl-head"><span>★ Stammgäste</span></div>
+                <div id="dlRegulars"></div>
+              </div>
+              <div class="dl-group" id="dlBannedGroup" style="display:none">
+                <div class="dl-head"><span>🚫 Gesperrt</span></div>
+                <div id="dlBanned"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 6. Schnellstart-Hotkey (auf Nutzerwunsch UNTER der Gruppe) -->
           <div class="form-group stream-sec">
             <label>Schnellstart</label>
             <div class="hotkey-row">
@@ -1034,9 +1081,10 @@
               <button class="btn-cancel" onclick="clearHotkey('stream')">Aus</button>
             </div>
             <p class="settings-hint" style="margin:4px 0 0">Startet/stoppt die Freigabe von überall – <b>auch mitten im Spiel</b>. Beim Start wird das <b>aktuelle Fenster</b> (dein laufendes Spiel) freigegeben.</p>
+            <p class="settings-hint nur-obs" style="margin:4px 0 0">Mit OBS als Quelle startest du in OBS. Die Taste beendet dann nur einen laufenden Stream.</p>
           </div>
 
-          <!-- Sektion 6: Verbindung & Diagnose -->
+          <!-- 7. Verbindung & Diagnose -->
           <div class="form-group stream-sec">
             <label>Verbindung</label>
             <div class="setting-toggle-row">
@@ -1048,7 +1096,11 @@
               <span class="setting-toggle-label">Verbindung verschlüsseln (HTTPS)</span>
               <label class="switch"><input type="checkbox" id="setStreamHttps" onchange="onStreamHttpsChange()"><span class="switch-slider"></span></label>
             </div>
-            <p class="settings-hint" style="margin:2px 0 10px">Verschlüsselt den Verbindungsaufbau zu deinem PC mit einem kostenlosen Zertifikat von Let's Encrypt – Bild und Ton sind ohnehin immer verschlüsselt. Für die Prüfung öffnet K-Toolz beim Streamstart kurz Port 80 am Router. Klappt das nicht, läuft der Stream unverschlüsselt weiter, und K-Toolz zeigt den Grund an. Let's Encrypt erhält dabei deine öffentliche IP-Adresse; jedes ausgestellte Zertifikat steht mit dieser Adresse dauerhaft in öffentlichen Listen. Mit dem Einschalten stimmst du den Nutzungsbedingungen von Let's Encrypt zu.</p>
+            <p class="settings-hint" style="margin:2px 0 6px">Nutzt ein kostenloses Zertifikat von Let's Encrypt. Deine öffentliche IP-Adresse steht danach dauerhaft in öffentlichen Zertifikatslisten. Mit dem Einschalten stimmst du den Nutzungsbedingungen von Let's Encrypt zu.</p>
+            <details class="sgdb-guide stream-advanced">
+              <summary>Mehr dazu</summary>
+              <div class="sgdb-guide-body"><p class="settings-hint" style="margin:0">Verschlüsselt den Verbindungsaufbau zu deinem PC mit einem kostenlosen Zertifikat von Let's Encrypt – Bild und Ton sind ohnehin immer verschlüsselt. Für die Prüfung öffnet K-Toolz beim Streamstart kurz Port 80 am Router. Klappt das nicht, läuft der Stream unverschlüsselt weiter, und K-Toolz zeigt den Grund an. Let's Encrypt erhält dabei deine öffentliche IP-Adresse; jedes ausgestellte Zertifikat steht mit dieser Adresse dauerhaft in öffentlichen Listen. Mit dem Einschalten stimmst du den Nutzungsbedingungen von Let's Encrypt zu.</p></div>
+            </details>
             <details class="sgdb-guide stream-advanced">
               <summary>Für schwierige Anschlüsse (Relay &amp; IPv6-Test)</summary>
               <div class="sgdb-guide-body">
@@ -1303,6 +1355,8 @@
           </div>
           <button class="btn-browse" onclick="joinReloadSources()" title="Liste aktualisieren (z. B. nach Spielstart)">↻</button>
         </div>
+        <p class="settings-hint" id="joinObsHint" style="display:none">Nach dem Beitritt klickst du in OBS auf „Stream starten“. Bild und Ton stellst du dort ein.</p>
+        <div id="joinBild">
         <div class="osd-field">
           <span class="osd-field-label">Auflösung</span>
           <select id="joinQuality" class="sort-select" style="flex:1">
@@ -1331,6 +1385,7 @@
             <option value="35000">35 Mbit – 4K hoch (starker Upload)</option>
             <option value="50000">50 Mbit – Maximum (LAN / 1 Zuschauer)</option>
           </select>
+        </div>
         </div>
       </div>
       <div class="dialog-actions">
@@ -2468,6 +2523,71 @@ const I18N_EN = {
   "Temperatur-Limit": "Temperature limit",
   "Treiber-Limit": "Driver limit",
   "Hardware-Limit": "Hardware limit",
+  "1": "1",
+  "Streamen": "Streaming",
+  "Zuschauer öffnen nur einen Link im Browser, ganz ohne Installation.": "Viewers just open a link in their browser, nothing to install.",
+  "Deine Freunde sehen und hören genau das, was OBS sendet. Gestartet und beendet wird der Stream in OBS.": "Your friends see and hear exactly what OBS sends. You start and stop the stream in OBS.",
+  "Bild & Qualität": "Picture & quality",
+  "Auflösung, Bildrate und Bitrate stellst du in OBS ein. K-Toolz gibt das Bild unverändert weiter. Nur wenn ein Zuschauer ins Stocken gerät, senkt es die Bitrate vorübergehend. Das kostet so lange etwas Grafikleistung.": "You set resolution, frame rate and bitrate in OBS. K-Toolz passes the picture on unchanged. Only when a viewer starts to stutter does it lower the bitrate for a while. That takes some graphics power for as long as it lasts.",
+  "Ein Zuschauer hat schwachen Empfang": "A viewer has a weak connection",
+  "Stelle in OBS unter Ausgabe eine kleinere Bitrate ein.": "Set a lower bitrate in OBS under Output.",
+  "Konstante Bitrate über den GPU-Encoder – bremst das Spiel kaum. Das Bild geht direkt von deinem PC zum Zuschauer.": "Constant bitrate via the GPU encoder – barely slows your game down. The picture goes straight from your PC to the viewer.",
+  "Feineinstellung": "Fine-tuning",
+  "Mit OBS als Quelle kommt das Mikrofon aus OBS. Deine Einstellungen hier bleiben für andere Quellen erhalten.": "With OBS as the source, the microphone comes from OBS. Your settings here are kept for other sources.",
+  "Mehr dazu": "More details",
+  "Standard aus. Ist er an, sieht deinen Stream nur, wen du ausdrücklich freigibst.": "Off by default. When on, only people you explicitly approve can see your stream.",
+  "Mit OBS als Quelle startest du in OBS. Die Taste beendet dann nur einen laufenden Stream.": "With OBS as the source, you start in OBS. The hotkey then only stops a running stream.",
+  "Nutzt ein kostenloses Zertifikat von Let's Encrypt. Deine öffentliche IP-Adresse steht danach dauerhaft in öffentlichen Zertifikatslisten. Mit dem Einschalten stimmst du den Nutzungsbedingungen von Let's Encrypt zu.": "Uses a free certificate from Let's Encrypt. Your public IP address will then be permanently listed in public certificate logs. By turning this on, you accept the Let's Encrypt terms of service.",
+  "Nach dem Beitritt klickst du in OBS auf „Stream starten“. Bild und Ton stellst du dort ein.": "After joining, click “Start Streaming” in OBS. You set picture and sound there.",
+  "Mit diesem Wechsel der Quelle endet dein laufender Stream. Fortfahren?": "Switching to this source ends your running stream. Continue?",
+  "Quelle wechseln": "Switch source",
+  "Anleitung: OBS einrichten und streamen": "Guide: set up OBS and stream",
+  "Einrichten (nur beim ersten Mal)": "Set up (first time only)",
+  "Öffne in OBS „Einstellungen → Stream“ und trage ein:": "In OBS, open “Settings → Stream” and enter:",
+  "Plattform": "Service",
+  "WHIP": "WHIP",
+  "Bearer Token": "Bearer Token",
+  "Wechsle in OBS zu „Ausgabe“ und stelle ein:": "In OBS, go to “Output” and set:",
+  "Ausgabemodus": "Output Mode",
+  "Erweitert": "Advanced",
+  "Videokodierer": "Video Encoder",
+  "ein Eintrag mit H.264": "an entry with H.264",
+  "8000 Kbps (reicht für Full HD)": "8000 Kbps (enough for Full HD)",
+  "Keyframeintervall": "Keyframe interval",
+  "Klicke in OBS auf „OK“. Fertig.": "Click “OK” in OBS. Done.",
+  "So streamst du danach": "How to stream from then on",
+  "K-Toolz läuft, gern auch nur im Infobereich. Als Quelle ist „OBS Studio“ gewählt.": "K-Toolz is running, the notification area is fine. “OBS Studio” is selected as the source.",
+  "Klicke in OBS auf „Stream starten“. Den Rest erledigt K-Toolz.": "Click “Start Streaming” in OBS. K-Toolz does the rest.",
+  "Der Link für deine Freunde wird automatisch kopiert. Füge ihn mit Strg+V in einen Chat ein.": "The link for your friends is copied automatically. Paste it into a chat with Ctrl+V.",
+  "Zum Beenden klickst du in OBS auf „Stream beenden“.": "To stop, click “Stop Streaming” in OBS.",
+  "Wenn etwas nicht klappt": "If something does not work",
+  "OBS meldet „Verbindung fehlgeschlagen“": "OBS says “Failed to connect”",
+  "Läuft K-Toolz, und ist als Quelle OBS Studio gewählt? Dann kopiere Server und Bearer Token noch einmal nach OBS.": "Is K-Toolz running with OBS Studio selected as the source? Then copy Server and Bearer Token into OBS again.",
+  "Kein Ton": "No sound",
+  "Deine Freunde hören, was im Audiomixer von OBS ausschlägt.": "Your friends hear whatever shows a level in the OBS audio mixer.",
+  "Der Stream ruckelt bei mehreren Zuschauern": "The stream stutters with several viewers",
+  "Senke die Bitrate in OBS. Jeder Zuschauer bekommt das Bild direkt von deinem PC, die Bitrate fällt also pro Zuschauer einmal an.": "Lower the bitrate in OBS. Every viewer gets the picture straight from your PC, so the bitrate counts once per viewer.",
+  "Du streamst sonst auf Twitch oder YouTube": "You usually stream to Twitch or YouTube",
+  "Lege in OBS vorher über „Profil → Neu...“ ein eigenes Profil für K-Toolz an. So bleiben deine bisherigen Einstellungen erhalten.": "First create a separate profile for K-Toolz in OBS via “Profile → New...”. That keeps your existing settings.",
+  "Das Bearer Token bleibt gleich. Gib es nicht weiter.": "The bearer token stays the same. Do not share it.",
+  "Neues Token erzeugen": "Create new token",
+  "Neues Bearer Token erzeugen? Das alte gilt danach nicht mehr, du musst das neue in OBS eintragen.": "Create a new bearer token? The old one stops working and you have to enter the new one in OBS.",
+  "OBS kann sich nicht verbinden": "OBS cannot connect",
+  "Ein anderes Programm belegt den Anschluss 8890, auf dem K-Toolz auf OBS wartet. Beende es und klicke dann oben auf ↻.": "Another program is using port 8890, where K-Toolz waits for OBS. Close it, then click ↻ above.",
+  "Bereit": "Ready",
+  "Klick einfach in OBS auf „Stream starten“. Hier musst du nichts weiter tun.": "Just click “Start Streaming” in OBS. There is nothing else to do here.",
+  "OBS sendet nicht mehr": "OBS stopped sending",
+  "Warte auf OBS": "Waiting for OBS",
+  "Alles ist vorbereitet. Klick jetzt in OBS auf „Stream starten“.": "Everything is ready. Now click “Start Streaming” in OBS.",
+  "OBS sendet {fps} fps mit {mbit} Mbit. Zum Beenden in OBS auf „Stream beenden“ klicken.": "OBS is sending {fps} fps at {mbit} Mbit. To stop, click “Stop Streaming” in OBS.",
+  "Klick in OBS noch einmal auf „Stream starten“, dann geht es für alle weiter. Sonst endet der Stream in {n} Sekunden.": "Click “Start Streaming” in OBS again and it continues for everyone. Otherwise the stream ends in {n} seconds.",
+  "OBS wurde abgelehnt": "OBS was rejected",
+  "Das Bearer Token in OBS stimmt nicht. Kopiere es aus der Anleitung noch einmal nach OBS.": "The bearer token in OBS is wrong. Copy it from the guide into OBS again.",
+  "OBS sendet nicht in H.264. Stelle in OBS unter Ausgabe den Videokodierer auf einen Eintrag mit H.264.": "OBS is not sending H.264. In OBS under Output, set the video encoder to an entry with H.264.",
+  "OBS konnte sich nicht verbinden": "OBS could not connect",
+  "Klick in OBS noch einmal auf „Stream starten“.": "Click “Start Streaming” in OBS again.",
+  "Neue Zuschauer warten länger auf das Bild": "New viewers wait longer for the picture",
+  "Auch nach einer Störung bleibt das Bild länger stehen. Stelle in OBS unter Ausgabe den Ausgabemodus auf Erweitert und das Keyframeintervall auf 1.": "The picture also stays frozen longer after a glitch. In OBS under Output, set the output mode to Advanced and the keyframe interval to 1.",
 }
 function lumoraLangEffective() {
   try {
@@ -5713,6 +5833,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     function updateStreamTimer() {
       const el = document.getElementById('streamTimer')
       if (el) el.textContent = _streamSince ? ' · ' + fmtDur(Date.now() - _streamSince) : ''
+      document.getElementById('obsZeit').textContent = _streamSince && _obs.live.phase === 'da' ? ' · ' + fmtDur(Date.now() - _streamSince) : ''
     }
     // Mbit-Anzeige mit genau einer Nachkommastelle in der UI-Sprache (17500 kbit -> "17,5" / "17.5").
     function stfMbit(mbit) {
@@ -5831,6 +5952,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       // der Router noch geprueft wird -> das erste Bild soll sofort kommen.
       _streamPort = st.port || _streamPort
       _streamActive = on
+      renderObs()
       renderMic()
       updateGroupButtons()   // Startknoepfe, Einladungslink und "Zur Gruppe machen" an den Zustand anpassen
       refreshStreamPreview()
@@ -6234,7 +6356,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           b.appendChild(img)
         } else {
           const em = document.createElement('span'); em.className = 'em'
-          em.textContent = s.kind === 'window' ? '🪟' : '🖥'
+          em.textContent = quellenZeichen(s.kind)
           b.appendChild(em)
         }
         const t = document.createElement('span'); t.className = 't'; t.textContent = s.label
@@ -6244,6 +6366,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       })
       document.getElementById('joinSourceValue').value = sel
       updateJoinSrcTrigger(sel)
+      joinObsAnzeige(sel)
     }
     function updateJoinSrcTrigger(value) {
       const s = _sources.find((x) => x.value === value)
@@ -6252,7 +6375,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const txt = document.querySelector('#joinSrcTrigger .src-dd-text')
       if (!txt) return
       if (s && s.icon) { img.src = s.icon; img.hidden = false; em.hidden = true }
-      else { img.hidden = true; em.hidden = false; em.textContent = s ? (s.kind === 'window' ? '🪟' : '🖥') : '' }
+      else { img.hidden = true; em.hidden = false; em.textContent = s ? (quellenZeichen(s.kind)) : '' }
       txt.textContent = s ? s.label : '–'
     }
     function selectJoinSource(value) {
@@ -6260,6 +6383,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.querySelectorAll('#joinSrcList .src-dd-opt').forEach((o) => o.classList.toggle('sel', o.dataset.value === value))
       updateJoinSrcTrigger(value)
       closeJoinSourceList()
+      joinObsAnzeige(value)
+    }
+    function joinObsAnzeige(value) {   // bei OBS stellt OBS Bild und Ton ein
+      document.getElementById('joinBild').style.display = value === 'obs' ? 'none' : ''
+      document.getElementById('joinObsHint').style.display = value === 'obs' ? '' : 'none'
     }
     function toggleJoinSourceList(ev) {
       if (ev) ev.stopPropagation()
@@ -6487,7 +6615,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     let _micListe = { gesperrt: false, standard: '', geraete: [] }, _micGeraet = '', _micWarnArt = null
     const micGesperrt = () => (_mic.live || _mic.test) ? _mic.zustand === 'gesperrt' : _micListe.gesperrt
     const micFehlt = () => micGesperrt() || ((_mic.live || _mic.test) && _mic.zustand === 'weg')
-    const micLiveZeichen = on => on && _mic.an ? (_mic.stumm || micFehlt() ? ' 🔇' : ' 🎙️') : ''
+    const micLiveZeichen = on => on && _mic.an && !_mic.obs ? (_mic.stumm || micFehlt() ? ' 🔇' : ' 🎙️') : ''
     function micSpeichern(patch) {
       if ('streamMicDevice' in patch) _micGeraet = patch.streamMicDevice
       return ipcRenderer.invoke('set-app-settings', patch)
@@ -6541,11 +6669,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       t.style.display = live ? 'none' : ''; t.textContent = window.tr(_mic.test ? 'Beenden' : 'Testen')
       if (!_mic.an || !(live || _mic.test)) micPegelZeigen(0)
       // Knopf neben "Stream stoppen"
-      document.getElementById('micLiveCol').style.display = live ? 'block' : 'none'
+      document.getElementById('micLiveCol').style.display = live && !obsGewaehlt() ? 'block' : 'none'
       document.getElementById('micKnopf').className = 'mic-knopf' + (!_mic.an ? ' aus' : fehlt ? ' fehler' : _mic.stumm ? ' stumm' : '')
       document.getElementById('micKnopfText').textContent = window.tr(!_mic.an ? '🎙️ Mikrofon einschalten' : fehlt ? '⚠️ Mikrofon fehlt' : _mic.stumm ? '🔇 Du bist stumm' : '🎙️ Mikrofon an')
       document.getElementById('micKnopfHint').textContent = window.tr(!_mic.an ? 'Zuschauer hören nur den Spielton.' : fehlt ? 'Dein Stream läuft weiter.' : _mic.stumm ? 'Klicken, um wieder zu sprechen.' : 'Klicken zum Stummschalten.')
-      const ganzerSchirm = !String(document.getElementById('setStreamScreen').value).startsWith('window:')
+      const ganzerSchirm = !/^(window:|obs$)/.test(String(document.getElementById('setStreamScreen').value))
       const art = !_mic.an ? '' : micGesperrt() ? 'gesperrt' : fehlt ? (live ? 'weg' : 'wegTest') : _mic.still && !_mic.stumm ? 'still' : _groupActive && live && ganzerSchirm ? 'gruppe' : ''
       if (art === _micWarnArt) return   // nicht staendig neu bauen (Fokus auf dem Knopf bliebe nicht)
       _micWarnArt = art
@@ -6584,6 +6712,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       ipcRenderer.invoke('set-hdr-tonemap', { mode, exposure })
     }
     let _sources = []
+    const quellenZeichen = (kind) => kind === 'window' ? '🪟' : kind === 'obs' ? '🎬' : '🖥'
     // _sources auf die UI anwenden: bestehende/gespeicherte Auswahl halten, sonst
     // Fallback auf die erste Quelle (ganzer Bildschirm) + speichern. Gespeicherte
     // Quelle (z. B. inzwischen geschlossenes Fenster) weg -> sonst zeigt das Dropdown
@@ -6623,7 +6752,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           b.appendChild(img)
         } else {
           const em = document.createElement('span'); em.className = 'em'
-          em.textContent = s.kind === 'window' ? '🪟' : '🖥'
+          em.textContent = quellenZeichen(s.kind)
           b.appendChild(em)
         }
         const t = document.createElement('span'); t.className = 't'; t.textContent = s.label
@@ -6633,6 +6762,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       })
       document.getElementById('setStreamScreen').value = selValue || ''
       updateSourceTrigger(selValue)
+      renderObs(); renderMic(); obsHolen()
     }
     // Trigger-Anzeige (Icon/Emoji + Text) auf den gewählten Eintrag setzen.
     function updateSourceTrigger(value) {
@@ -6642,10 +6772,15 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const txt = document.querySelector('#srcDdTrigger .src-dd-text')
       if (!txt) return
       if (s && s.icon) { img.src = s.icon; img.hidden = false; em.hidden = true }
-      else { img.hidden = true; em.hidden = false; em.textContent = s ? (s.kind === 'window' ? '🪟' : '🖥') : '' }
+      else { img.hidden = true; em.hidden = false; em.textContent = s ? (quellenZeichen(s.kind)) : '' }
       txt.textContent = s ? s.label : '–'
     }
-    function selectSource(value) {
+    async function selectSource(value) {
+      const wechsel = obsGewaehlt() !== (value === 'obs')
+      if (wechsel && _streamActive) {   // anderer Eingang, andere Bedienung: geht nicht im laufenden Stream
+        closeSourceList()
+        if (!(await lumoraConfirm(window.tr('Mit diesem Wechsel der Quelle endet dein laufender Stream. Fortfahren?'), { okText: window.tr('Quelle wechseln'), cancelText: window.tr('Abbrechen') }))) return
+      }
       document.getElementById('setStreamScreen').value = value
       document.querySelectorAll('#srcDdList .src-dd-opt').forEach(o => o.classList.toggle('sel', o.dataset.value === value))
       updateSourceTrigger(value)
@@ -6685,7 +6820,65 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     }, true)
     function onSourceChange() {
       ipcRenderer.invoke('set-app-settings', { streamSource: document.getElementById('setStreamScreen').value || '' })
+      if (!obsGewaehlt()) _obs.live = { phase: 'wartet' }
+      renderObs(); renderMic(); refreshStreamPreview()
     }
+    // ---- OBS als Quelle ------------------------------------------------------------
+    // Start und Ende loest OBS aus; diese Seite zeigt nur Zustand und Anleitung. Einen Stopp-Knopf gibt es
+    // nur, wenn OBS gerade NICHT sendet (z. B. Gruppe gestartet, OBS noch nicht) - sonst bliebe OBS auf "live".
+    let _obs = { lauscht: false, belegt: false, fehler: '', url: '', token: '', live: { phase: 'wartet' } }, _obsWarnArt = null, _obsAufgeklappt = false
+    const obsGewaehlt = () => document.getElementById('setStreamScreen').value === 'obs'
+    function onObsStatus(o) { if (o && o.live) { _obs = o; renderObs() } }
+    function obsHolen() { if (obsGewaehlt()) ipcRenderer.invoke('obs-status').then(onObsStatus).catch(() => {}) }
+    function renderObs() {
+      const an = obsGewaehlt(), live = _streamActive, phase = live ? _obs.live.phase : 'aus'
+      document.querySelector('.settings-panel[data-panel="stream"]').classList.toggle('stream-obs', an)
+      document.getElementById('streamPreviewWrap').style.display = an ? 'none' : ''
+      document.getElementById('streamStartCol').style.display = an && (!live || phase === 'da') ? 'none' : ''
+      if (!an) return
+      document.getElementById('obsUrl').value = _obs.url || ''
+      document.getElementById('obsToken').value = _obs.token || ''
+      let eingerichtet = false; try { if (phase === 'da') localStorage.setItem('ktoolzObsOk', '1'); eingerichtet = localStorage.getItem('ktoolzObsOk') === '1' } catch (e) {}
+      if (!_obsAufgeklappt) { _obsAufgeklappt = true; document.getElementById('obsAnleitung').open = !eingerichtet }   // danach bestimmt der Nutzer
+      const l = _obs.live, setze = (id, t) => { const e = document.getElementById(id); if (e.textContent !== t) e.textContent = t }
+      const T = _obs.belegt && !live ? ['halt', 'OBS kann sich nicht verbinden', 'Ein anderes Programm belegt den Anschluss 8890, auf dem K-Toolz auf OBS wartet. Beende es und klicke dann oben auf ↻.']
+        : phase === 'aus' ? ['', 'Bereit', 'Klick einfach in OBS auf „Stream starten“. Hier musst du nichts weiter tun.']
+        : phase === 'da' ? ['gut', 'Stream läuft', '']
+        : phase === 'weg' ? ['warte', 'OBS sendet nicht mehr', '']
+        : ['warte', 'Warte auf OBS', 'Alles ist vorbereitet. Klick jetzt in OBS auf „Stream starten“.']
+      document.getElementById('obsKarte').className = 'obs-karte ' + T[0]
+      setze('obsTitel', window.tr(T[1]))
+      setze('obsText', phase === 'da' ? window.tr('OBS sendet {fps} fps mit {mbit} Mbit. Zum Beenden in OBS auf „Stream beenden“ klicken.').replace('{fps}', () => String(l.fps || 0)).replace('{mbit}', () => stfMbit((l.kbit || 0) / 1000))
+        : phase === 'weg' ? window.tr('Klick in OBS noch einmal auf „Stream starten“, dann geht es für alle weiter. Sonst endet der Stream in {n} Sekunden.').replace('{n}', () => String(l.rest || 0))
+        : window.tr(T[2]))
+      updateStreamTimer()
+      const art = phase === 'da' ? (l.schwach ? 'schwach' : l.vollbildMs > 2200 ? 'vollbild' : '') : _obs.fehler
+      if (art === _obsWarnArt) return
+      _obsWarnArt = art
+      const W = {
+        schluessel: ['OBS wurde abgelehnt', 'Das Bearer Token in OBS stimmt nicht. Kopiere es aus der Anleitung noch einmal nach OBS.'],
+        codec: ['OBS wurde abgelehnt', 'OBS sendet nicht in H.264. Stelle in OBS unter Ausgabe den Videokodierer auf einen Eintrag mit H.264.'],
+        aufbau: ['OBS konnte sich nicht verbinden', 'Klick in OBS noch einmal auf „Stream starten“.'],
+        schwach: ['Ein Zuschauer hat schwachen Empfang', 'Stelle in OBS unter Ausgabe eine kleinere Bitrate ein.'],
+        vollbild: ['Neue Zuschauer warten länger auf das Bild', 'Auch nach einer Störung bleibt das Bild länger stehen. Stelle in OBS unter Ausgabe den Ausgabemodus auf Erweitert und das Keyframeintervall auf 1.'],
+      }[art]
+      const w = document.getElementById('obsWarn'); w.textContent = ''
+      if (!W) return
+      const box = stfEl('div', { className: 'mic-hinweis' }); box.appendChild(stfEl('b', null, '⚠️ ' + window.tr(W[0]))); box.appendChild(document.createTextNode(window.tr(W[1]))); w.appendChild(box)
+    }
+    async function obsKopieren(feld, btn) {
+      const wert = feld === 'token' ? _obs.token : _obs.url
+      const ok = wert ? await navigator.clipboard.writeText(wert).then(() => true, () => false) : false
+      if (!ok) { streamToast(window.tr('❌ Das hat nicht geklappt – bitte nochmal versuchen.')); return }
+      btn.classList.add('copied'); btn.textContent = window.tr('✓ Kopiert')
+      clearTimeout(btn._t); btn._t = setTimeout(() => { btn.classList.remove('copied'); btn.textContent = window.tr('Kopieren') }, 2400)
+    }
+    async function obsNeuerSchluessel() {
+      if (!(await lumoraConfirm(window.tr('Neues Bearer Token erzeugen? Das alte gilt danach nicht mehr, du musst das neue in OBS eintragen.'), { okText: window.tr('Neues Token erzeugen'), cancelText: window.tr('Abbrechen') }))) return
+      ipcRenderer.invoke('obs-new-token').then(onObsStatus).catch(() => streamToast(window.tr('❌ Das hat nicht geklappt – bitte nochmal versuchen.')))
+    }
+    ipcRenderer.on('obs-status', (e, o) => onObsStatus(o))
+    ipcRenderer.on('obs-live', (e, l) => { if (l) { _obs.live = l; renderObs() } })
     function onStreamHttpsChange() {   // wirkt bei laufendem Stream sofort, sonst beim naechsten Start
       ipcRenderer.invoke('set-app-settings', { streamHttps: document.getElementById('setStreamHttps').checked })
     }
@@ -6744,7 +6937,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       document.getElementById('sumData').textContent = fmtBytes(d.bytes || 0)
       document.getElementById('sumMbit').textContent = stfMbit(d.avgMbit) + ' Mbit/s'
       document.getElementById('sumQuality').textContent =
-        (d.quality === 'auto' ? window.tr('Nativ') : d.quality + 'p') + ' · ' + (d.fps || 60) + ' fps'
+        d.obs ? 'OBS' + (d.obsFps ? ' · ' + d.obsFps + ' fps' : '') : (d.quality === 'auto' ? window.tr('Nativ') : d.quality + 'p') + ' · ' + (d.fps || 60) + ' fps'
       const sw = document.getElementById('sumSwitches')
       sw.textContent = d.switches > 0 ? window.tr('Qualitätswechsel während des Streams: ') + d.switches : ''
       document.getElementById('streamSummaryOverlay').style.display = 'flex'
@@ -6883,7 +7076,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // Erkennung wie fuer HDR und Netzstatistik).
     let spielLaeuft = false
     function refreshStreamPreview() {
-      if (_streamActive && settingsTab === 'stream' && !document.hidden && !spielLaeuft) startStreamPreview()
+      if (_streamActive && !obsGewaehlt() && settingsTab === 'stream' && !document.hidden && !spielLaeuft) startStreamPreview()
       else {
         stopStreamPreview()
         // Pausen-Grund benennen: ein dauerhaftes "Vorschau laedt..." saehe nach Fehler aus.

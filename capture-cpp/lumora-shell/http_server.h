@@ -141,7 +141,7 @@ inline std::string wideToUtf8(const std::wstring& w) {
 struct ProxyResult { int status = 0; std::string body; std::map<std::string, std::string> headers; };
 inline ProxyResult proxyLocal(int port, const std::string& method, const std::string& pathQuery,
                               const std::string& contentType, const std::string& userAgent, const std::string& body,
-                              int timeoutMs = 10000) {
+                              int timeoutMs = 10000, const std::string& kopf = "") {   // kopf: eine weitere Kopfzeile ohne Zeilenende
     ProxyResult r;
     HINTERNET ses = WinHttpOpen(L"K-Toolz/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return r;
@@ -156,6 +156,7 @@ inline ProxyResult proxyLocal(int port, const std::string& method, const std::st
         std::wstring hdrs;
         if (!contentType.empty()) hdrs += L"Content-Type: " + std::wstring(contentType.begin(), contentType.end()) + L"\r\n";
         if (!userAgent.empty()) hdrs += L"User-Agent: " + std::wstring(userAgent.begin(), userAgent.end()) + L"\r\n";
+        if (!kopf.empty()) hdrs += std::wstring(kopf.begin(), kopf.end()) + L"\r\n";
         if (WinHttpSendRequest(req, hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(), hdrs.empty() ? 0 : (DWORD)-1,
                 (LPVOID)(body.empty() ? nullptr : body.data()), (DWORD)body.size(), (DWORD)body.size(), 0) &&
             WinHttpReceiveResponse(req, nullptr)) {

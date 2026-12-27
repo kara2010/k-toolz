@@ -141,11 +141,19 @@ void CtrlServer::handle(const HttpReq& req, HttpResp& resp) {
         return;
     }
     if (whip_ && req.method == "GET" && req.path == "/v3/whip") {
-        const WhipStatus w = whip_->status();
+        const WhipStatus w = whip_->status(); const UmrechnerStatus u = whip_->umrechner.status();
         resp.body = json{ {"an", w.an}, {"verbunden", w.verbunden}, {"bildDa", w.bildDa}, {"fehler", w.fehler}, {"fps", w.fps},
             {"kbit", w.kbit}, {"vollbildMs", w.vollbildMs}, {"bilder", w.bilder}, {"tonPakete", w.tonPakete},
-            {"verloren", w.verloren}, {"nachgeliefert", w.nachgeliefert} }.dump();
+            {"verloren", w.verloren}, {"nachgeliefert", w.nachgeliefert},
+            {"umrechnung", u.zustand}, {"zielKbit", u.zielKbit}, {"sendeKbit", u.istKbit}, {"verzugMs", u.verzugMs} }.dump();
         return;
+    }
+    if (whip_ && req.method == "POST" && req.path == "/v3/config/whip-bitrate") {
+        if (!httpMediaTypeIs(req, "application/json")) { resp.status = 415; resp.body = "{\"error\":\"content-type application/json erforderlich\"}"; return; }
+        json j = json::parse(req.body, nullptr, false); auto k = j.is_object() ? j.find("kbit") : j.end();
+        if (!j.is_object() || k == j.end() || !k->is_number_integer() || *k < 0 || *k > 200000) { resp.status = 400; resp.body = "{}"; return; }
+        auto e = j.find("encoder"); whip_->umrechner.ziel(k->get<int>(), e != j.end() && e->is_string() ? e->get<std::string>() : "");
+        resp.body = "{}"; return;
     }
     if (whip_ && req.method == "POST" && req.path == "/v3/config/whip") {
         if (!httpMediaTypeIs(req, "application/json")) { resp.status = 415; resp.body = "{\"error\":\"content-type application/json erforderlich\"}"; return; }

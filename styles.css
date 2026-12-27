@@ -464,15 +464,42 @@ body::before {
 .sgdb-guide-body ol { margin: 6px 0 12px 18px; }
 .sgdb-guide-body li { margin-bottom: 5px; }
 
-/* Stream-Tab: klar getrennte Sektionen. Bei laufendem Stream rutscht die
-   Stream-Sektion (mit der Vorschau) nach oben – Highlight statt Runterscrollen.
+/* Stream-Tab: klar getrennte Sektionen, "Streamen" (Quelle, Start, Vorschau, Link) immer zuerst.
    :not([hidden]) MUSS sein – sonst schlaegt display:flex das hidden-Attribut
    (hoehere Spezifitaet) und der Panel bliebe in allen anderen Tabs sichtbar. */
 .settings-panel[data-panel="stream"]:not([hidden]) { display: flex; flex-direction: column; }
 .stream-sec { margin-top: 20px; padding-top: 18px; border-top: 1px solid #242424; }
-.settings-panel[data-panel="stream"]:not(.live) .stream-sec:first-of-type,
-.settings-panel[data-panel="stream"].live .stream-sec-stream { margin-top: 0; padding-top: 0; border-top: none; }
-.settings-panel[data-panel="stream"].live .stream-sec-stream { order: -1; }
+.stream-sec.stream-sec-stream { margin-top: 0; padding-top: 0; border-top: none; }
+/* OBS als Quelle: was OBS selbst einstellt, wird ausgeblendet - und umgekehrt. */
+.settings-panel[data-panel="stream"].stream-obs .nicht-obs,
+.settings-panel[data-panel="stream"]:not(.stream-obs) .nur-obs { display: none !important; }
+.feld-raster { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px 14px; margin: 4px 0 10px; }
+.feld-raster .feld { display: block; min-width: 0; margin: 0; font-size: 12.5px; font-weight: 400; color: #b4b6c8; text-transform: none; letter-spacing: 0; }
+.feld-raster .feld span { display: block; margin-bottom: 5px; }
+.feld-raster .feld select { width: 100%; margin: 0; box-sizing: border-box; }
+.obs-karte { display: flex; align-items: center; gap: 14px; margin: 12px 0; padding: 16px 18px; border-radius: 12px; border: 1px solid #343748; background: #191b23; color: #fff; font-size: 16px; line-height: 1.35; }
+.obs-karte i { flex: none; width: 13px; height: 13px; border-radius: 50%; background: #4a90ff; }
+.obs-karte small { display: block; font-size: 13px; color: #b4b6c8; margin-top: 3px; line-height: 1.45; }
+.obs-karte #obsZeit { font-variant-numeric: tabular-nums; color: #b4b6c8; }
+.obs-karte.gut { border-color: #2a7d4b; background: #12291c; }
+.obs-karte.gut i { background: #2ecc71; }
+.obs-karte.warte i { background: #f5b942; }
+.obs-karte.halt i { background: #e05a4e; }
+#obsWarn .mic-hinweis { margin: 0 0 12px; }
+#obsAnleitung { margin: 0 0 14px; }
+.obs-kopf { margin: 16px 0 6px; font-size: 13.5px; font-weight: 700; color: #ddd; }
+.obs-kopf:first-child { margin-top: 0; }
+.sgdb-guide-body .obs-schritte { margin: 0 0 4px; padding-left: 20px; font-size: 13px; line-height: 1.55; color: #bdbfd0; }
+.sgdb-guide-body .obs-schritte li { margin-bottom: 7px; }
+.obs-schritte b { color: #e6e7f0; font-weight: 600; }
+.obs-werte { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; align-items: center; margin: 7px 0 10px; padding: 10px 12px; border-radius: 8px; background: #1b1c23; }
+.obs-werte > span { color: #9a9ab0; }
+.obs-werte > div { display: flex; gap: 8px; min-width: 0; }
+.obs-werte input { flex: 1; min-width: 0; margin: 0; font-family: Consolas, monospace; }
+.obs-werte .btn-browse { flex: none; margin: 0; }
+.stream-obs .btn-group-start { background: #1a1b22; border: 1px solid #343748; box-shadow: none; color: #c9cbdc; }   /* bei OBS ist die Karte die Hauptsache */
+.stream-obs .btn-group-start:hover { box-shadow: none; border-color: var(--accent); }
+.link-knopf { padding: 0; border: 0; background: none; color: #7ab3ff; font: inherit; text-decoration: underline; cursor: pointer; }
 .stream-sec > label { display: block; margin-bottom: 8px; font-size: 12px; color: var(--accent-light); text-transform: uppercase; letter-spacing: .7px; font-weight: 700; }
 /* Der globale Akzent-Schleier (body::before, z-index 9999) liegt ueber der ganzen
    UI und wuerde sich auch ueber das Vorschau-VIDEO legen -> Bild wirkt aufgehellt

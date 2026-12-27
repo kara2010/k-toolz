@@ -5,6 +5,7 @@
 //   GET  /v3/paths/get/live             -> {name,ready,tracks,bytesReceived} (E2E-Selftest, Abschluss-Statistik)
 // Neu (ersetzt mediamtx-YAML-Hot-Reload):
 //   POST /v3/config/ice  {additionalHosts:[..], iceServers:[{url,user,pass}]} - wirkt auf NEUE Sessions
+//   POST /v3/config/whip-bitrate {kbit, encoder} - OBS-Bild auf diese Bitrate senken (0 = unveraendert)
 //   POST /v3/config/whip {token:".."} - Schluessel des OBS-Eingangs (leer = Eingang zu); nur mit --whip-port
 //   GET  /v3/whip                     - Zustand des OBS-Eingangs (WhipStatus)
 #pragma once

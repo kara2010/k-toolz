@@ -165,6 +165,8 @@ struct Encoder {
     // Zaehlt NUR echte Fehlerrueckgaben der Encoder-API, nie ausbleibende Quell-Frames
     // (ruhiges Bild: encode() laeuft im Takt mit dem wiederholten Frame weiter und gelingt).
     int failStreak = 0;
+    // Das naechste Bild wird ein Vollbild mit SPS/PPS (nur H.264; umrechnen.h schaltet daran ohne Sprung um).
+    bool vollbild = false;
 };
 
 struct NvencEncoder : Encoder {
@@ -245,6 +247,7 @@ struct NvencEncoder : Encoder {
         st = nv.nvEncMapInputResource(enc, &mr);
         if (st != NV_ENC_SUCCESS) { fail("nvEncMapInputResource", st); nv.nvEncUnregisterResource(enc, rr.registeredResource); return; }
         NV_ENC_PIC_PARAMS pp{ NV_ENC_PIC_PARAMS_VER }; pp.inputBuffer = mr.mappedResource; pp.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12; pp.inputWidth = W; pp.inputHeight = H; pp.outputBitstream = outBuf; pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        if (vollbild) { vollbild = false; pp.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS; }
         st = nv.nvEncEncodePicture(enc, &pp);
         if (st == NV_ENC_SUCCESS) { NV_ENC_LOCK_BITSTREAM lb{ NV_ENC_LOCK_BITSTREAM_VER }; lb.outputBitstream = outBuf;
             st = nv.nvEncLockBitstream(enc, &lb);
@@ -373,7 +376,9 @@ struct AmfEncoder : Encoder {
         // schwarz (matcht exakt das reale Symptom). FORCE_PICTURE_TYPE ist eine Frame-Property
         // (muss pro Submit gesetzt werden) - hier alle 1s (GOP-Laenge) hart IDR erzwingen statt
         // uns auf die (nachweislich unzuverlaessige) IDR_PERIOD-Automatik zu verlassen.
-        if (frameNo % (uint64_t)encFps == 0) {
+        if (vollbild && !isAv1) { surf->SetProperty(AMF_VIDEO_ENCODER_INSERT_SPS, true); surf->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true); }
+        if (frameNo % (uint64_t)encFps == 0 || vollbild) {
+            vollbild = false;
             if (isAv1) { surf->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE, amf_int64(AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE_KEY)); surf->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, true); }
             else surf->SetProperty(AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, amf_int64(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR));
         }
@@ -437,6 +442,7 @@ struct QsvEncoder : Encoder {
     // waere nach Rueckkehr aus encode() bereits ungueltig/ueberschrieben (fuehrte zu kaputten
     // Access Units, Log-Beweis 2026-07-21).
     mfxSyncPoint pendingSyncp = nullptr; mfxBitstream pendingBs{}; mfxFrameSurface1 surf{};
+    mfxEncodeCtrl ctrl{};   // muss wie surf bis zum Sync leben
     mfxVideoParam par{};   // Member (nicht lokal in init()): setBitrate() braucht die aktuellen
                            // Params fuer MFXVideoENCODE_Reset (Reset erwartet den VOLLEN Satz,
                            // nicht nur das geaenderte Feld).
@@ -645,8 +651,9 @@ struct QsvEncoder : Encoder {
         // ueberschrieben wird.
         surf = mfxFrameSurface1{}; surf.Info = surfInfo; surf.Data.Y = dstY; surf.Data.UV = dstUV; surf.Data.Pitch = (mfxU16)surfInfo.Width;
         pendingBs = mfxBitstream{}; pendingBs.Data = bsBuf.data(); pendingBs.MaxLength = (mfxU32)bsBuf.size();
-        mfxStatus st;
-        do { st = MFXVideoENCODE_EncodeFrameAsync(session, nullptr, &surf, &pendingBs, &pendingSyncp); if (st == MFX_WRN_DEVICE_BUSY) Sleep(1); } while (st == MFX_WRN_DEVICE_BUSY);
+        mfxStatus st; ctrl = mfxEncodeCtrl{}; ctrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF | MFX_FRAMETYPE_IDR;
+        mfxEncodeCtrl* c = vollbild ? &ctrl : nullptr; vollbild = false;
+        do { st = MFXVideoENCODE_EncodeFrameAsync(session, c, &surf, &pendingBs, &pendingSyncp); if (st == MFX_WRN_DEVICE_BUSY) Sleep(1); } while (st == MFX_WRN_DEVICE_BUSY);
         if (st != MFX_ERR_NONE) pendingSyncp = nullptr;
         if (st == MFX_ERR_NONE || st == MFX_ERR_MORE_DATA) { if (synced) failStreak = 0; }   // MORE_DATA = Encoder puffert, kein Fehler
         else fail("EncodeFrameAsync", (int)st);
@@ -724,6 +731,7 @@ static void buildDownmix(int ch, DWORD mask, std::vector<float>& cl, std::vector
 
 static std::string wideToUtf8(const std::wstring& w);
 #include "mic.h"
+#include "umrechnen.h"
 static MicCapture& g_mic = *new MicCapture;   // laeuft ueber Quellwechsel hinweg weiter; absichtlich nie zerstoert (ein vorzeitiges return aus main
                                               // riefe sonst mit laufendem Faden terminate() auf und verfaelschte den Rueckgabecode, z. B. EXIT_TDR)
 
@@ -1293,7 +1301,8 @@ enum { EXIT_TDR = 4, EXIT_DAUERFEHLER = 5, EXIT_KEIN_ENCODER = 6, EXIT_ARGUMENT 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i) { std::string a = argv[i]; if (a == "--list") return listWindows(); if (a == "--hdr-check") return hdrCheck();
-        if (a == "--mic-list") return MicCapture::liste(); if (a == "--mic-test") return MicCapture::test(); if (a == "--mic-selbsttest") return micSelbsttest(); }
+        if (a == "--mic-list") return MicCapture::liste(); if (a == "--mic-test") return MicCapture::test(); if (a == "--mic-selbsttest") return micSelbsttest();
+        if (a == "--umrechnen") return umrechnen(argc, argv); }   // OBS-Bild mit kleinerer Bitrate neu kodieren - keine Aufnahme
     int fps = 60, mbit = 20, port = 9998, maxFrames = 0, scaleH = 0, monIdx = 0; std::string host = "127.0.0.1", tsout, encName = "auto", codecName = "auto";
     HWND targetHwnd = nullptr; bool findWindow = false, forceHdr = false; DWORD audioPid = 0;
     int testWegVon = 0, testWegBis = 0;   // Selbsttest: Bildschirm gilt von..bis Sekunde als getrennt

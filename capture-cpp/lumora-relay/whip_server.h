@@ -7,6 +7,7 @@
 // Nur H.264 + Opus: H.264 kann jeder Zuschauer; bei AV1/HEVC aus OBS gaebe es keinen Rueckfall.
 #pragma once
 #include "http_mini.h"
+#include "umrechner.h"
 #include <memory>
 #include <mutex>
 class RelayCore;
@@ -25,6 +26,7 @@ public:
     bool start(uint16_t port, RelayCore* core);
     void setToken(const std::string& t);   // leer = alles ablehnen
     WhipStatus status();
+    Umrechner umrechner;                   // Bitrate senken (Shell -> /v3/config/whip-bitrate)
 private:
     struct Sender;
     void handle(const HttpReq& req, HttpResp& resp);

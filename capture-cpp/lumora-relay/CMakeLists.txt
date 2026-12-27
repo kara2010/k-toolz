@@ -27,7 +27,7 @@ function(lumora_relay_link tgt)
 endfunction()
 
 add_executable(lumora_relay
-  main.cpp relay_core.cpp ts_demux.cpp ingest.cpp whep_server.cpp whip_server.cpp ctrl_server.cpp
+  main.cpp relay_core.cpp ts_demux.cpp ingest.cpp whep_server.cpp whip_server.cpp umrechner.cpp ctrl_server.cpp
   app.rc)
 lumora_relay_link(lumora_relay)
 set_target_properties(lumora_relay PROPERTIES OUTPUT_NAME "k-toolz-relay")

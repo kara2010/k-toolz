@@ -90,7 +90,7 @@ static bool micSchreibe() {
 }
 static json micStatus() {
     const bool an = micAn(), live = bcActive(); std::lock_guard<std::mutex> lk(g_micMx);
-    return { {"an", an}, {"stumm", g_micStumm.load()}, {"live", live}, {"test", g_micTestAn.load()}, {"zustand", g_micZustand}, {"still", g_micStill} };
+    return { {"an", an}, {"stumm", g_micStumm.load()}, {"live", live}, {"test", g_micTestAn.load()}, {"zustand", g_micZustand}, {"still", g_micStill}, {"obs", g_bcObs.load()} };
 }
 static void micMelden() { sendToUi("stream-mic-status", micStatus()); }
 static void micZuruecksetzen() { { std::lock_guard<std::mutex> lk(g_micMx); g_micZustand.clear(); g_micStill = false; } g_micStumm = false; g_micStartHinweis = false; }
@@ -117,6 +117,7 @@ static bool micZeile(const std::string& line, bool test) {
 // Stummschalten (Knopf und Taste). Gilt nur, wenn die Steuerdatei wirklich geschrieben ist - sonst glaubte man sich stumm.
 static void micStummUm(bool perTaste) {
     if (!bcActive()) return;
+    if (g_bcObs) { if (perTaste) hinweis(HW_WARNUNG, L"Mikrofon kommt aus OBS", L"Microphone comes from OBS", L"Dort stumm schalten", L"Mute it there"); return; }
     if (!micAn()) { if (perTaste) hinweis(HW_STUMM, L"Mikrofon aus", L"Microphone off", L"Zuschauer hören nur den Spielton", L"Viewers only hear the game"); return; }
     const bool stumm = !g_micStumm; g_micStumm = stumm;
     if (!micSchreibe()) {

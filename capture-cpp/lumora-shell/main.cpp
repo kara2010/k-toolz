@@ -44,6 +44,7 @@
 #include "artwork.h"
 #include "launch_game.h"
 #include "http_server.h"
+#include "../lumora-relay/http_mini.h"   // kleiner Server nur fuer 127.0.0.1 (OBS-Eingang, s. stream_obs.h)
 #include "ip_cert.h"
 #include "upnp.h"
 #include "osd_broker.h"
@@ -2253,6 +2254,12 @@ static void notifyForwardIssue();   // Tray-Balloon "Portfreigabe noetig" (Defin
 static void bcMaybeCopyLink();      // Auto-Copy des Stream-Links nach der Router-Phase (Definition ebd.)
 static std::string g_bcCopyPending; // "" | "ui" | "hotkey" - unter g_bcMx (s. bcMaybeCopyLink)
 static void bcSetCopyPending(const std::string& v) { BC_LOCK; g_bcCopyPending = v; }
+// OBS als Quelle (stream_obs.h): laeuft der aktuelle Stream mit OBS? Dann nie den Aufnahmehelfer starten.
+static std::atomic<bool> g_bcObs{ false };
+static int obsBasisKbit(bool festhalten); static void obsBasisFrei(); static bool obsUmrechnungKaputt(); static void obsBitrate(int kbit); static int obsMittelKbit();   // stream_obs.h
+static const int OBS_RELAY_PORT = 8891;   // interner WHIP-Eingang des Relays
+static std::mutex g_obsMx; static std::string g_obsRelayKey;   // Schluessel dafuer, je Relay-Start neu
+static void obsTakt(unsigned gen); static void obsZuruecksetzen(); static std::string randHex(int bytes);
 static json groupJoinCode(const std::string& code);   // Gruppen-Beitritts-Kern (Definition im Gruppen-Modul)
 static bool groupIsActive();        // aktive Gruppe? (unter g_groupMx, Gruppen-Modul)
 static std::atomic<bool> g_bcForwardNotified{ false };   // Balloon nur einmal je Stream
@@ -2524,6 +2531,7 @@ static void bcPushIceConfig(const std::vector<std::string>& hosts) {
 // Encoder kein AV1, wird dem Relay hart "h264" gemeldet, egal was eingestellt ist - sonst
 // handelt er AV1-Sessions aus, die nie Bild bekommen koennen.
 static std::string bcEffectiveCodecMode() {
+    if (g_bcObs) return "h264";   // OBS liefert genau einen Codec, der Eingang nimmt nur H.264 an
     json st = loadSettings();
     bool cap;
     { BC_LOCK; if (!g_capAv1Loaded) { g_capAv1Loaded = true; g_capAv1 = jv(st, "capAv1", false); } cap = g_capAv1; }   // persistierte Faehigkeit (s. g_capAv1)
@@ -2595,8 +2603,10 @@ static bool bcStartMtx(const std::wstring& cfgPath, unsigned gen) {
     // nativer Relay: keine Config-Datei (ICE kommt per Push nach dem Ready-Check). Der
     // Codec-Modus geht als CLI-Argument mit - ab dem ALLERERSTEN Lauschen korrekt, damit
     // die sofort reconnectende Vorschau nie in ein "auto"-Fenster faellt (Race, s. Push).
+    const bool obs = g_bcObs;
+    if (obs && !native) return false;   // den OBS-Eingang hat nur das eigene Relay
     std::string cm = bcEffectiveCodecMode();
-    std::wstring cmd = native ? (L"\"" + relay + L"\" --codec " + std::wstring(cm.begin(), cm.end()))
+    std::wstring cmd = native ? (L"\"" + relay + L"\" --codec " + std::wstring(cm.begin(), cm.end()) + (obs ? L" --whip-port " + std::to_wstring(OBS_RELAY_PORT) : L""))
                               : (L"\"" + relay + L"\" \"" + cfgPath + L"\"");
     // Nie einen lebenden Relay ueberschreiben (vorher verwaiste das erste Relay bei Doppelstart).
     { std::lock_guard<std::mutex> lk(g_childMx); if (g_mtx.proc) { bcLogStream("mtx: alter Relay lief noch -> beendet"); killChild(g_mtx); } }
@@ -2614,6 +2624,11 @@ static bool bcStartMtx(const std::wstring& cfgPath, unsigned gen) {
                 for (auto& h : jv(loadSettings(), "streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
                 bcPushIceConfig(hosts);
                 bcPushCodecConfig();   // Codec-Modus (auto|av1|h264) an den Relay
+                if (obs) {
+                    const std::string key = randHex(16); { std::lock_guard<std::mutex> lk(g_obsMx); g_obsRelayKey = key; }
+                    const auto kr = luart::httpPost("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/config/whip", jdump(json({ {"token", key} })), 2000);
+                    if (kr.status != 200) { bcLogStream("obs: Relay-Eingang nicht bereit (http " + std::to_string(kr.status) + ")"); return false; }
+                }
             }
             return true;
         }
@@ -2633,6 +2648,7 @@ static json bcStreamCfg(const std::string& encoder) {
     if (g_adaptLevel > 0 && jv(s, "streamAdaptive", true)) kbit = (std::max)(3000, (int)(base * BC_ADAPT_F[g_adaptLevel] / 100.0 / 100.0 + 0.5) * 100);
     std::string src = jv(s, "streamSource", "");
     std::string mode = "monitor"; int outputIdx = 0; long long hwnd = 0;
+    if (src == "obs") return { {"encoder", "obs"}, {"fps", 60}, {"kbit", kbit}, {"scaleH", 0}, {"mode", "obs"}, {"outputIdx", 0}, {"hwnd", 0ll} };
     if (src.rfind("window:", 0) == 0) { hwnd = atoll(src.c_str() + 7); if (hwnd) mode = "window"; }
     else if (src.rfind("screen:", 0) == 0) outputIdx = atoi(src.c_str() + 7);
     if (mode == "monitor" && scaleH) {   // Preset >= native Hoehe des GEWAEHLTEN Bildschirms -> nicht skalieren
@@ -2657,6 +2673,7 @@ static std::string bcHardKey(const json& cfg) {
     return std::to_string(jv(cfg, "fps", 60)) + "|" + std::to_string(jv(cfg, "scaleH", 0)) + "|" + jv(cfg, "encoder", "");
 }
 static std::string bcQualityLabel(const json& cfg) {
+    if (jv(cfg, "mode", "") == "obs") return "OBS";   // Bildrate traegt obsTakt nach
     std::string h = jv(cfg, "scaleH", 0) ? std::to_string(jv(cfg, "scaleH", 0)) + "p" : "nativ";
     std::string enc = jv(cfg, "encoder", ""); size_t us = enc.find('_'); if (us != std::string::npos) enc = enc.substr(us + 1);
     for (auto& c : enc) c = (char)toupper((unsigned char)c);
@@ -2703,6 +2720,7 @@ static void bcNativeExitWatch(HANDLE dup, unsigned serial, ULONGLONG startedAt, 
 static bool bcStartNative(const json& cfg, unsigned gen) {
     std::lock_guard<std::mutex> startLk(g_capStartMx);
     if (g_bcGen.load() != gen) return false;
+    if (g_bcObs || jv(cfg, "mode", "") == "obs") { bcLogStream("nat: Quelle ist OBS -> keine Aufnahme"); return g_bcObs; }   // nie ersatzweise den Bildschirm aufnehmen
     DeleteFileW(tempPath(L"k-toolz-preview.jpg").c_str());   // kein Standbild der VORIGEN Sitzung in der neuen Vorschau
     static const std::map<std::string, std::wstring> encMap = { {"h264_nvenc", L"nvenc"}, {"h264_amf", L"amf"}, {"h264_qsv", L"qsv"} };
     auto em = encMap.find(jv(cfg, "encoder", ""));
@@ -2786,7 +2804,8 @@ static void bcViewerWork(unsigned gen) {
     // als function-static ueberlebte er das Stream-Ende und log damit gegen die Steuerdatei:
     // Shell glaubte "av1", Datei sagte "h264" -> Vorschau bekam AV1, Capture lieferte nur
     // H.264 -> dauerhaft schwarzes Bild.
-    std::string mode = jv(loadSettings(), "streamCodec", "auto");
+    if (g_bcObs) obsTakt(gen);
+    std::string mode = g_bcObs ? "h264" : jv(loadSettings(), "streamCodec", "auto");
     auto r = luart::httpGet("http://127.0.0.1:" + std::to_string(MTX_API_PORT) + "/v3/paths/get/live", RELAY_API_HDR, 1500);
     json j = json::parse(r.body, nullptr, false);
     bool needH264 = j.is_object() && j.contains("needH264") && j["needH264"].is_boolean() && j["needH264"].get<bool>();
@@ -2821,7 +2840,7 @@ static void bcViewerWork(unsigned gen) {
         bcPushState();
         if (n > prev) sendToUi("viewer-joined", n);
     }
-    if (codecChanged) {
+    if (codecChanged && !g_bcObs) {
         bcWriteCodecControl(wH, wA); bcLogStream("codec-bedarf -> " + cur);
         // Qualitaets-Anzeige mitziehen (zeigt den aktiven Codec neben der Bitrate).
         std::string q = bcQualityLabel(bcStreamCfg(bcStr("encoder")));
@@ -2836,6 +2855,7 @@ static void bcViewerTick() {
 // Live-Umstellung (bcDoRestartFfmpeg-Kern): Bitrate + Quelle ueber die Steuerdateien,
 // Vollneustart des Helfers nur bei fps/scaleH/Encoder-Aenderung.
 static void bcApplyCfg(const json& cfg) {
+    if (g_bcObs) return;   // Bild und Bitrate stellt OBS ein, abgesenkt wird in bcAdaptTick
     unsigned gen = g_bcGen.load();
     std::string srcNew = bcSrcKey(cfg), hardNew = bcHardKey(cfg), capKey; int natKbit;
     { BC_LOCK; capKey = g_bcCapKey; natKbit = g_bcNatKbit; }
@@ -2873,14 +2893,20 @@ static void bcApplyCfg(const json& cfg) {
 // rauf nach 90s sauber, 20s-Ruhe, gescheiterte Rauf-Probe = 10 min Sperre).
 static void bcAdaptTick() {
     if (!bcActive()) return;
+    const bool obs = g_bcObs;   // OBS: das Relay laesst das fertige Bild kleiner neu kodieren (obsBitrate)
+    auto obsUnveraendert = [&](const char* grund) { g_adaptLevel = 0; g_adaptLastChange = GetTickCount64(); g_adaptBadSince = g_adaptGoodSince = 0; bcLogStream(std::string("adapt: ") + grund); obsBasisFrei(); obsBitrate(0); bcSet("adaptKbit", 0); bcPushState(); };
+    if (obs && obsUmrechnungKaputt()) { if (g_adaptLevel > 0) obsUnveraendert("Neu-Kodieren gescheitert -> OBS-Bild unveraendert"); return; }
+    if (obs && obsBasisKbit(false) <= 0) return;   // noch keine Messwerte
     json s = loadSettings();
     if (!jv(s, "streamAdaptive", true)) return;
     ULONGLONG now = GetTickCount64();
     bool bad = false; double worstLoss = 0;
     { std::lock_guard<std::mutex> lk(g_qosMx); qosBewerten(g_qosMap, now, bad, worstLoss); }
     const int maxLevel = (int)(sizeof(BC_ADAPT_F) / sizeof(int)) - 1;
-    int base = (std::max)(1000, jv(s, "streamUploadKbit", 8000));
-    auto lvKbit = [&](int lv) { return lv <= 0 ? base : (std::max)(3000, (int)(base * BC_ADAPT_F[lv] / 100.0 / 100.0 + 0.5) * 100); };
+    int base = (std::max)(1000, obs ? obsBasisKbit(false) : jv(s, "streamUploadKbit", 8000));
+    auto lvKbit = [&](int lv) { return lv <= 0 ? base : (std::max)(obs ? (std::min)(base, 3000) : 3000, (int)(base * BC_ADAPT_F[lv] / 100.0 / 100.0 + 0.5) * 100); };
+    // In OBS selbst wurde die Bitrate gesenkt (oder neu verbunden): dann ist das unveraenderte Bild schon klein genug
+    if (obs && g_adaptLevel > 0) { const int m = obsMittelKbit(); if (m && m <= lvKbit(g_adaptLevel)) { obsUnveraendert("OBS sendet selbst nicht mehr als das Ziel -> unveraendert"); return; } }
     if (worstLoss >= QOS_SCHWER && g_adaptLevel < maxLevel && now - g_adaptLastChange >= 6000) {   // NOTABSTIEG
         int target = (std::min)(maxLevel, g_adaptLevel + (worstLoss >= 0.30 ? 3 : 2));
         if (lvKbit(target) < lvKbit(g_adaptLevel)) {
@@ -2894,7 +2920,7 @@ static void bcAdaptTick() {
             g_adaptLevel = target; g_adaptLastChange = now; g_adaptBadSince = 0; g_adaptGoodSince = 0;
             { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); }
             bcLogStream("adapt: NOTABSTIEG bei " + std::to_string((int)(worstLoss * 100)) + "% Verlust -> Stufe " + std::to_string(target) + " -> " + std::to_string(lvKbit(target)) + " kbit");
-            bcApplyCfg(bcStreamCfg(bcStr("encoder")));
+            if (obs) { obsBasisKbit(true); obsBitrate(lvKbit(target)); } else bcApplyCfg(bcStreamCfg(bcStr("encoder")));
             bcSet("adaptKbit", target > 0 ? lvKbit(target) : 0);   // Anzeige auch beim Notabstieg nachziehen (vorher veraltet)
             bcPushState();
         }
@@ -2907,6 +2933,7 @@ static void bcAdaptTick() {
     else if (!bad && g_adaptGoodSince && now - g_adaptGoodSince >= 90000 && g_adaptLevel > 0 && now >= g_adaptUpHold) next = g_adaptLevel - 1;
     if (next == g_adaptLevel || now - g_adaptLastChange < 20000) return;
     bool goingDown = next > g_adaptLevel;
+    if (obs && goingDown && lvKbit(next) >= lvKbit(g_adaptLevel)) return;   // schon an der Untergrenze - nicht umsonst neu kodieren
     if (goingDown && g_adaptUpAt && now - g_adaptUpAt < 60000) {   // Rauf-Probe gescheitert
         g_adaptUpHold = now + 600000;
         bcLogStream("adapt: Rauf-Probe gescheitert -> naechster Versuch in 10 min");
@@ -2918,7 +2945,7 @@ static void bcAdaptTick() {
     if (!goingDown) { g_adaptUpAt = now; g_adaptGoodSince = now; }
     g_adaptLevel = next; g_adaptLastChange = now;
     bcLogStream("adapt: Stufe " + std::to_string(next) + " -> " + std::to_string(lvKbit(next)) + " kbit");
-    bcApplyCfg(bcStreamCfg(bcStr("encoder")));
+    if (obs) { obsBasisKbit(true); obsBitrate(next > 0 ? lvKbit(next) : 0); if (!next) obsBasisFrei(); } else bcApplyCfg(bcStreamCfg(bcStr("encoder")));
     bcSet("adaptKbit", next > 0 ? lvKbit(next) : 0);
     bcPushState();
 }
@@ -2947,7 +2974,9 @@ static json startBroadcast() {
     g_capFastFails = 0; g_mtxFastFails = 0;
     { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); }
     bcDeadClear();
-    std::string enc = bcShellEncoder();
+    const bool obs = jv(loadSettings(), "streamSource", "") == "obs";
+    g_bcObs = obs; obsZuruecksetzen();
+    std::string enc = obs ? "obs" : bcShellEncoder();
     std::string lanLink = "http://" + bcLanIp() + ":" + std::to_string(BROADCAST_PORT) + "/";
     unsigned gen;
     {
@@ -2958,7 +2987,7 @@ static json startBroadcast() {
         g_bcState = { {"active", true}, {"port", BROADCAST_PORT}, {"link", lanLink}, {"linkV4", ""}, {"linkV6", ""},
                       {"lanLink", lanLink}, {"viewers", 0}, {"quality", ""}, {"internet", false}, {"opening", true},
                       {"reachV4", false}, {"reachV6", false}, {"cgn", false}, {"noInbound", false},
-                      {"encoder", enc}, {"since", (long long)time(nullptr) * 1000} };
+                      {"encoder", enc}, {"obs", obs}, {"since", (long long)time(nullptr) * 1000} };
     }
     g_bcForwardNotified = false;
     micTestStopp(); micZuruecksetzen();   // "an" ist gemerkt, stumm beginnt jeder Stream neu
@@ -2968,7 +2997,7 @@ static json startBroadcast() {
         bcLogStream(log);
         sendToUi("stream-error", meldung);
         { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); killChild(g_mtx); }
-        { BC_LOCK; g_bcCopyPending.clear(); ++g_bcGen; g_bcState = { {"active", false} }; }   // Start fehlgeschlagen - nichts zu kopieren
+        { BC_LOCK; g_bcCopyPending.clear(); ++g_bcGen; g_bcState = { {"active", false} }; g_bcObs = false; }   // Start fehlgeschlagen - nichts zu kopieren
         micZuruecksetzen(); micMelden();
         bcPushState();
         return bcSnapshot();
@@ -2985,13 +3014,13 @@ static json startBroadcast() {
     if (!g_streamSrvUp)
         return fehlstart("Stream-Start fehlgeschlagen: Port 8787 wird von einem anderen Programm belegt.", "start: FEHLGESCHLAGEN (Port 8787 belegt)");
     json cfg = bcStreamCfg(enc);
-    const bool mitMic = jv(s, "streamMic", false);
+    const bool mitMic = !obs && jv(s, "streamMic", false);
     g_micStartHinweis = mitMic;   // Hinweis erst, wenn der Helfer meldet, ob das Mikrofon wirklich offen ist
-    if (!bcStartNative(cfg, gen)) {   // vorher blieb der Stream "aktiv" ohne Bild
+    if (!obs && !bcStartNative(cfg, gen)) {   // vorher blieb der Stream "aktiv" ohne Bild
         if (g_streamSrvUp) { g_streamSrv.stop(); g_streamSrvUp = false; }
         return fehlstart("Stream-Start fehlgeschlagen: Die Bildaufnahme (k-toolz-capture) startet nicht.", "start: FEHLGESCHLAGEN (Capture-Helfer startet nicht)");
     }
-    if (!mitMic) hinweis(HW_LIVE, L"Stream läuft", L"Stream is live", L"Mikrofon aus", L"Microphone off");
+    if (!mitMic && !obs) hinweis(HW_LIVE, L"Stream läuft", L"Stream is live", L"Mikrofon aus", L"Microphone off");
     bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
     bcPushState();   // Medien laufen, Vorschau kann verbinden (opening bleibt true bis Router-Phase durch)
     uiTimer(TIMER_VIEWER, 2000);
@@ -2999,7 +3028,7 @@ static json startBroadcast() {
     uiTimer(TIMER_IPWATCH, 300000);   // 5min: IP-Wechsel, Lease- und Pinhole-Erneuerung
     if (jv(s, "streamTurnEnabled", false) && !jv(s, "streamTurnUrl", "").empty() && bcTurnUrl(s).empty())
         sendToUi("stream-error", "TURN-Adresse ungültig (nur DNS-Name oder IPv4, kein IPv6) – Stream läuft ohne TURN.");
-    bcLogStream("start: nativ " + enc + " " + bcQualityLabel(cfg) + " " + lanLink);
+    bcLogStream(std::string("start: ") + (obs ? "" : "nativ ") + enc + " " + bcQualityLabel(cfg) + " " + lanLink);
     // PHASE 2 - ROUTER, PARALLEL (1:1 aus main.js): oeffentliche IPs + Portfreigaben +
     // IPv6-Pinholes; erst danach steht der oeffentliche Link fest -> opening=false.
     fadenStart([hosts, gen]() { try { bcRouterPhase(hosts, gen); } catch (...) { bcLogStream("router-phase: Ausnahme abgefangen"); } }).detach();
@@ -3329,7 +3358,7 @@ static json bcStopCore(bool appEnde) {
         avgMbit = std::round(avgMbit * 10.0) / 10.0;   // UI zeigt den Wert unformatiert an
         sendToUi("stream-summary", { {"durMs", durMs}, {"peakViewers", peak},
             {"totalViewers", total}, {"bytes", bytes}, {"avgMbit", avgMbit}, {"switches", switches},
-            {"quality", jv(s, "streamQuality", "1080")}, {"fps", jv(s, "streamFps", 60)}, {"kbit", jv(s, "streamUploadKbit", 8000)} });   // Standard wie bcStreamCfg/Reiter
+            {"quality", jv(s, "streamQuality", "1080")}, {"fps", jv(s, "streamFps", 60)}, {"kbit", jv(s, "streamUploadKbit", 8000)}, {"obs", g_bcObs.load()}, {"obsFps", bcSnapshot().value("obsFps", 0)} });   // Standard wie bcStreamCfg/Reiter
     }
     g_bcStopping = true;
     ++g_bcGen;   // alte Router-Phase, IP-Waechter und Watchdogs ab jetzt wirkungslos
@@ -3357,6 +3386,7 @@ static json bcStopCore(bool appEnde) {
         g_bcState = { {"active", false}, {"port", BROADCAST_PORT}, {"link", ""}, {"linkV4", ""}, {"linkV6", ""},
                       {"lanLink", ""}, {"viewers", 0}, {"quality", ""}, {"internet", false}, {"opening", false} };
     }
+    g_bcObs = false; obsZuruecksetzen();
     micZuruecksetzen(); micMelden();
     bcPushState();
     if (wasActive) bcLogStream("stop: Stream beendet");
@@ -3395,6 +3425,7 @@ static json enumSources() {
         c->i++;
         return TRUE;
     }, (LPARAM)&mc);
+    if (bcNativeRelay()) out.push_back({ {"value", "obs"}, {"label", "OBS Studio"}, {"icon", ""}, {"kind", "obs"} });
     // Fenster: Helfer --list (Zeilen "hwnd\ttitel\ticonDataUrl")
     std::string raw = runCaptureOutput(L"\"" + binDir() + L"\\k-toolz-capture.exe\" --list", 15000);
     std::istringstream ls(raw); std::string line;
@@ -3473,6 +3504,7 @@ static std::string randHex(int bytes) {
     for (unsigned char x : b) { sprintf_s(h, "%02x", (unsigned)x); o += h; }
     return o;
 }
+#include "stream_obs.h"
 static std::string groupRelayUrl() {
     json s = loadSettings();
     std::string u = (s.contains("groupRelayUrl") && s["groupRelayUrl"].is_string()) ? s["groupRelayUrl"].get<std::string>() : std::string();
@@ -4429,8 +4461,9 @@ static void bcMaybeCopyLink() {
         }
         if (g_trayOn) {
             NOTIFYICONDATAW n{}; n.cbSize = sizeof(n); n.hWnd = g_hwnd; n.uID = 1; n.uFlags = NIF_INFO;
-            wcscpy_s(n.szInfoTitle, L"\U0001F4CB Stream-Link kopiert");
-            wcscpy_s(n.szInfo, L"Einfach im Chat einfügen (Strg+V) – z. B. in deinem Discord-Channel.");
+            const bool en = uiLang() == L"en";
+            wcscpy_s(n.szInfoTitle, en ? L"\U0001F4CB Stream link copied" : L"\U0001F4CB Stream-Link kopiert");
+            wcscpy_s(n.szInfo, en ? L"Just paste it into a chat (Ctrl+V), e.g. in your Discord channel." : L"Einfach im Chat einfügen (Strg+V) – z. B. in deinem Discord-Channel.");
             n.dwInfoFlags = NIIF_INFO;
             Shell_NotifyIconW(NIM_MODIFY, &n);
         }
@@ -7157,6 +7190,9 @@ static void doStreamHotkey(HWND fg) {
     if (!fg || fg == g_hwnd || fg == g_osdHwnd) fg = g_prevGameHwnd;
     fadenStart([fg]() {
         bool wasActive = bcActive();
+        if (!wasActive && obsQuelle(loadSettings())) {   // gestartet wird in OBS; die Quelle hier nicht still auf das Spiel umstellen
+            hinweis(HW_WARNUNG, L"Quelle ist OBS", L"Source is OBS", L"In OBS auf „Stream starten“ klicken", L"Click “Start Streaming” in OBS"); return;
+        }
         if (wasActive) { bcSetCopyPending(""); stopBroadcast(); }
         else {
             if (fg && IsWindow(fg)) {
@@ -7509,7 +7545,7 @@ static json handleChannel(const std::string& channel, const json& args) {
             // AUSGENOMMEN die Nicht-Encoder-Keys (Audit-Lehre: TURN/IPv6 rissen den Stream grundlos ab).
             static const std::set<std::string> noRestart = { "streamBufferMs", "streamAdaptive", "streamTurnEnabled",
                 "streamTurnUrl", "streamTurnUser", "streamTurnPass", "streamTurnForce", "streamForceIPv6",
-                "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman", "streamHttps", "streamLeFail" };
+                "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman", "streamHttps", "streamLeFail", "streamObsToken" };
             bool touch = false;
             for (auto& [k, v] : upd.items()) if (k.rfind("stream", 0) == 0 && k.rfind("streamMic", 0) != 0 && !noRestart.count(k)) touch = true;
             // Mikrofon: wirkt ueber die eigene Steuerdatei sofort, nie mit Neustart der Aufnahme
@@ -7520,8 +7556,10 @@ static json handleChannel(const std::string& channel, const json& args) {
             }
             if (jv(upd, "streamAdaptive", true) == false && g_adaptLevel > 0 && bcActive()) {
                 g_adaptLevel = 0; g_adaptUpAt = 0; g_adaptUpHold = 0; touch = true;   // zurueck zur vollen Bitrate
+                if (g_bcObs) { obsBasisFrei(); obsBitrate(0); bcSet("adaptKbit", 0); bcPushState(); }
             }
             if (touch && bcActive()) SetTimer(g_hwnd, TIMER_BCAPPLY, 500, nullptr);   // debounced
+            if (upd.contains("streamSource") || upd.contains("activeModules") || upd.contains("useLegacyRelay")) fadenStart([]() { obsEingangAbgleich(); }).detach();
             // Verschluesselung waehrend eines laufenden Streams umgeschaltet: sofort anwenden (Hintergrund)
             if (upd.contains("streamHttps") && bcActive()) {
                 const unsigned gen = g_bcGen.load();
@@ -7794,6 +7832,8 @@ static json handleChannel(const std::string& channel, const json& args) {
         return { {"mode", jv(s2, "streamHdrMode", 0)}, {"exposure", jv(s2, "streamHdrExposure", 0.3937)} };
     }
     if (channel == "list-sources") return enumSources();
+    if (channel == "obs-status") { if (obsQuelle(loadSettings())) obsEingangAbgleich(); return obsStatus(); }   // Port inzwischen frei? Dann oeffnet der Abgleich
+    if (channel == "obs-new-token") { obsToken(true); bcLogStream("obs: neuer Schluessel erzeugt"); return obsStatus(); }
     if (channel == "mic-list") return micListe();
     if (channel == "mic-status") return micStatus();
     if (channel == "mic-mute") { micStummUm(false); return micStatus(); }
@@ -8363,7 +8403,7 @@ static bool isSlowChannel(const std::string& c) {
     return c == "scan-games" || c == "fetch-cover" || c == "fetch-hero" || c == "fetch-game-info" ||
            c == "fetch-image-url" || c == "search-steam" || c == "search-msstore" || c == "search-sgdb" ||
            c == "launch-game" ||   // HDR-Wartezeit (3s) + AUMID-Suche
-           c == "start-broadcast" || c == "stop-broadcast" || c == "queue-copy-link" || c == "list-sources" || c == "mic-list" || c == "mic-test" ||   // Relay-Ready/Helfer-Lauf
+           c == "start-broadcast" || c == "stop-broadcast" || c == "queue-copy-link" || c == "list-sources" || c == "obs-status" || c == "obs-new-token" || c == "mic-list" || c == "mic-test" ||   // Relay-Ready/Helfer-Lauf
            c == "list-viewers" || c == "kick-viewer" ||
            c == "group-start" || c == "group-join" || c == "group-leave" || c == "group-status" ||
            c == "test-connectivity" ||   // STUN+UPnP-Proben ~10s   // Vermittlungs-Netz
@@ -8654,9 +8694,11 @@ static LRESULT CALLBACK wndProcKern(HWND h, UINT m, WPARAM w, LPARAM l) {
                     try {
                         std::lock_guard<std::recursive_mutex> life(g_bcLifeRMx);   // nie parallel zu Start/Stopp
                         if (g_bcGen.load() != gen || !bcActive()) return;
+                        // Wechsel zu/von OBS geht nicht im laufenden Stream (anderer Eingang, andere Bedienung): beenden.
+                        if (obsQuelle(loadSettings()) != g_bcObs) { bcLogStream("bcapply: Quelle zu/von OBS gewechselt -> Stream beendet"); bcSetCopyPending(""); bcStopCore(false); return; }
                         // Encoder aus den Einstellungen neu bestimmen (vorher blieb der beim Start gewaehlte
                         // stehen - ein Encoder-Wechsel wirkte erst beim naechsten Stream)
-                        std::string enc = bcShellEncoder();
+                        std::string enc = g_bcObs ? "obs" : bcShellEncoder();
                         if (!bcSetIfGen(gen, { {"encoder", enc} })) return;
                         bcApplyCfg(bcStreamCfg(enc));
                     } catch (...) { bcLogStream("bcapply: Ausnahme abgefangen"); }
@@ -10636,6 +10678,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
                                // wenn ein Toggle den UI-Thread kurz blockiert (Flanken werden gepostet)
     lubridge::init(sendToUi);                        // Eingabe-Bruecke: Push-Kanal verdrahten (Thread startet erst bei Nutzung)
     lubridge::g_diag = [](const std::string& s) { bcLogStream(s); };   // HID-Report-Diagnose ins Stream-Log (1x je Report-ID bei offenem Eingabe-Tab)
+    if (obsQuelle(loadSettings())) fadenStart([]() { obsEingangAbgleich(); }).detach();   // OBS darf den Stream ab Programmstart ausloesen
     lulan::listenStart();                            // LAN-Beacon-Empfang ab Start (fremde Gruppen sehen)
     groupCheckLastCodeAsync();                       // einmal: lebt der gemerkte Gruppencode noch? (lastCodeAlive fuer die UI)
     SetTimer(hwnd, TIMER_LANPUSH, 5000, nullptr);    // im LAN sichtbare Gruppen an die UI

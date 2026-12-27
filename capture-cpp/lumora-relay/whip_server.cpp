@@ -35,6 +35,8 @@ WhipServer::~WhipServer() {
 }
 bool WhipServer::start(uint16_t port, RelayCore* core) {
     core_ = core;
+    umrechner.bild = [core](const uint8_t* d, size_t n, uint64_t pts) { core->pushVideoAU(d, n, pts); };
+    umrechner.luecke = [core] { core->videoLoss(false); };
     return http_.start(port, [this](const HttpReq& q, HttpResp& r) { handle(q, r); });
 }
 void WhipServer::setToken(const std::string& t) {
@@ -96,7 +98,7 @@ void WhipServer::handle(const HttpReq& req, HttpResp& resp) {
         std::shared_ptr<Sender> s;
         { std::lock_guard<std::mutex> lk(mx_); if (sender_ && req.path == "/whip/" + sender_->id) s.swap(sender_); }
         if (!s) { resp.status = 404; return; }
-        trennen(s); resp.body = "ok"; return;
+        trennen(s); umrechner.neueQuelle(); resp.body = "ok"; return;
     }
     resp.status = 405;
 }
@@ -111,8 +113,8 @@ std::string WhipServer::annehmen(const std::string& offer, std::string& id, std:
     std::weak_ptr<Sender> w = s; RelayCore* core = core_;
 
     // Bildweg: Reihenfolge -> Bilder -> Relay (rohe Zeiger: die Teile gehoeren dem Sender selbst)
-    Sender* p = s.get();
-    s->bilder.bild = [p, core](const std::vector<uint8_t>& b, uint32_t ts, bool key) {
+    Sender* p = s.get(); Umrechner* um = &umrechner;
+    s->bilder.bild = [p, um](const std::vector<uint8_t>& b, uint32_t ts, bool key) {
         const int64_t t = whipMs(); auto& st = p->st;
         ++st.bilder; p->letztesBild = t; ++p->fensterBilder; p->fensterBytes += b.size();
         if (st.bilder == 1) { p->fensterAb = t; printf("whip: erstes Bild (%s)\n", key ? "Vollbild" : "Folgebild"); }
@@ -121,11 +123,11 @@ std::string WhipServer::annehmen(const std::string& offer, std::string& id, std:
             p->fensterAb = t; p->fensterBilder = 0; p->fensterBytes = 0;
         }
         if (key) { if (p->letztesKey) st.vollbildMs = (int)(t - p->letztesKey); p->letztesKey = t; }
-        core->pushVideoAU(b.data(), b.size(), p->vUhr.weiter(ts));
+        um->rein(b, p->vUhr.weiter(ts), key);
     };
-    s->bilder.defekt = [core] { core->videoLoss(false); };
+    s->bilder.defekt = [um] { um->verlust(); };
     s->vReihe.paket = [p](const RtpPaket& r) { if (r.pt == p->vPt) { p->vSsrc = r.ssrc; p->bilder.rein(r); } };
-    s->vReihe.verlust = [p, core] { p->bilder.verlust(); core->videoLoss(false); };
+    s->vReihe.verlust = [p, um] { p->bilder.verlust(); um->verlust(); };
     s->vReihe.nachfordern = [p](const std::vector<uint16_t>& f) {
         auto b = rtcpNack(1, p->vSsrc, f);
         try { p->video->send(reinterpret_cast<const std::byte*>(b.data()), b.size()); } catch (...) {}
@@ -178,6 +180,7 @@ std::string WhipServer::annehmen(const std::string& offer, std::string& id, std:
         std::shared_ptr<Sender> alt = s;
         { std::lock_guard<std::mutex> lk(mx_); alt.swap(sender_); }
         if (alt) trennen(alt);
+        umrechner.neueQuelle();
         core->videoLoss(false);            // erst ab dem ersten Vollbild der neuen Quelle weiterreichen
         printf("whip: Sendung angenommen (H.264%s)\n", s->audio ? " + Opus" : ", ohne Ton");
         return std::string(*l);
