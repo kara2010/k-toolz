@@ -11,9 +11,11 @@
 //          2) H.264 (Modus h264) -> Bild da, Codec H264
 //          3) --negative: Relay beschaedigt AV1 absichtlich -> der AV1-Waechter muss auf
 //             H.264 umschalten und der Browser danach Bild bekommen
+//          4) --nur ton (nur auf Wunsch): Spielton + Mikrofon bis in den Browser. Statt der
+//             Mikrofondaten laeuft ein 440-Hz-Pruefton; stumm/offen wird mittendrin umgeschaltet
 // Voraussetzung: PC mit Encoder-GPU, K-Toolz beendet (Ports 8558/8889/9997/8189 frei), Edge.
 // Aufruf: node capture-cpp/lumora-relay/selftest/stream-e2e.js [--relay <exe>] [--capture <exe>]
-//         [--nur av1|h264|negative] [--sichtbar]      Exit 0 = alle Laeufe gruen.
+//         [--nur av1|h264|negative|ton] [--sichtbar]      Exit 0 = alle Laeufe gruen.
 const { spawn, execSync } = require('child_process');
 const fs = require('fs'), path = require('path'), http = require('http'), net = require('net'), os = require('os');
 
@@ -37,7 +39,7 @@ const warteAuf = (proc, muster, ms) => new Promise((res, rej) => {
 });
 const kill = (p) => { if (p && p.pid && p.exitCode === null) try { execSync('taskkill /PID ' + p.pid + ' /T /F', { stdio: 'ignore' }); } catch {} };
 
-async function lauf(name, relayArgs, dauer, bewerte) {
+async function lauf(name, relayArgs, dauer, bewerte, ton) {
   log('--- Lauf ' + name + ' ---');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'k-toolz-e2e-'));
   const relayLog = []; let relay, capture, browser, server;
@@ -46,7 +48,9 @@ async function lauf(name, relayArgs, dauer, bewerte) {
     relay.stdout.on('data', d => relayLog.push(d.toString()));
     await warteAuf(relay, 'relay bereit', 10000);
     // TEMP umleiten: %TEMP%\k-toolz-codec.txt der Shell wuerde sonst den Codec ueberstimmen
-    capture = spawn(CAPTURE, ['--encoder', 'auto', '--fps', '60', '--bitrate', '12', '--mtx-host', '127.0.0.1', '--mtx-port', '8558',
+    const mic = (stumm) => { const z = path.join(tmp, 'k-toolz-mic.txt'); fs.writeFileSync(z + '.neu', '1 ' + (stumm ? 1 : 0) + ' 100 1 '); fs.renameSync(z + '.neu', z); };
+    if (ton) mic(false);
+    capture = spawn(CAPTURE, [...(ton ? ['--audio', '--mic-pruefton'] : []),'--encoder', 'auto', '--fps', '60', '--bitrate', '12', '--mtx-host', '127.0.0.1', '--mtx-port', '8558',
                               '--codec', 'auto', '--monitor', '0', '--frames', String(60 * (dauer + 30))],
                     { cwd: path.dirname(CAPTURE), env: { ...process.env, TEMP: tmp, TMP: tmp } });
     const capOut = await warteAuf(capture, 'Frames live', 20000);
@@ -56,11 +60,12 @@ async function lauf(name, relayArgs, dauer, bewerte) {
     const ergebnis = new Promise((res) => {
       server = http.createServer((req, resp) => {
         if (req.method === 'POST' && req.url === '/result') { let b = ''; req.on('data', d => b += d); req.on('end', () => { resp.end('ok'); res(JSON.parse(b)); }); return; }
+        if (ton && req.method === 'POST' && req.url.startsWith('/stumm')) { mic(req.url.endsWith('1')); resp.end('ok'); return; }
         resp.setHeader('Content-Type', 'text/html; charset=utf-8'); resp.end(fs.readFileSync(path.join(__dirname, 'whep-probe.html')));
       });
     });
     await new Promise(r => server.listen(0, '127.0.0.1', r));
-    const url = 'http://127.0.0.1:' + server.address().port + '/?dauer=' + dauer + '&whep=' + encodeURIComponent('http://127.0.0.1:8889/whep');
+    const url = 'http://127.0.0.1:' + server.address().port + '/?dauer=' + dauer + (ton ? '&ton=1' : '') + '&whep=' + encodeURIComponent('http://127.0.0.1:8889/whep');
     const bargs = [SICHTBAR ? '--new-window' : '--headless=new', '--no-first-run', '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required',
                    '--user-data-dir=' + path.join(tmp, 'edge'), '--window-size=1280,800', url];
     browser = spawn(EDGE, bargs, { stdio: 'ignore' });
@@ -108,6 +113,16 @@ const bildDa = (p) => p && p.framesDekodiert > 30 && p.lumaMax > 40 && p.w > 0;
     if (!(p.framesDekodiert > (mitte.framesDekodiert || 0) + 30) || !(p.lumaMax > 40)) f.push('nach dem Fallback kein laufendes Bild: ' + JSON.stringify({ mitte: mitte.framesDekodiert, ende: p.framesDekodiert, lumaMax: p.lumaMax }));
     return f;
   }));
+  if (NUR === 'ton') ergebnisse.push(await lauf('Ton mit Mikrofon', ['--codec', 'h264'], 15, (erg) => {
+    const p = erg.proben[erg.proben.length - 1], f = [], m = (von, bis) => { const x = erg.proben.filter(q => q.t >= von && q.t <= bis).map(q => q.a440 || 0); return x.reduce((s, q) => s + q, 0) / (x.length || 1); };
+    const offen = m(3, 5), stumm = m(8, 10), wieder = m(13, 15);
+    log('Pruefton im Browser: offen ' + offen.toFixed(3) + ', stumm ' + stumm.toFixed(3) + ', wieder offen ' + wieder.toFixed(3) + ' | verdeckte Tonluecken ' + ((p.tonVerdeckt || 0) * 100).toFixed(2) + ' %');
+    if (!bildDa(p)) f.push('kein Bild');
+    if (offen < 0.15 || wieder < 0.15) f.push('Mikrofon kommt beim Zuschauer nicht an');
+    if (stumm > 0.03) f.push('trotz Stummschaltung hoerbar');
+    if ((p.tonVerdeckt || 0) > 0.02) f.push('Tonluecken ueber 2 %');
+    return f;
+  }, true));
   const ok = ergebnisse.every(Boolean);
   log(ok ? 'ALLE LAEUFE OK' : (ergebnisse.filter(x => !x).length + ' Lauf/Laeufe FEHLGESCHLAGEN'));
   process.exit(ok ? 0 : 1);
