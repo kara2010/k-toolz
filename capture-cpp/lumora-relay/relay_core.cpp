@@ -1,4 +1,5 @@
 #include "relay_core.h"
+#include "nachliefern.h"
 #include "rtc/rtc.hpp"
 #include <chrono>
 #include <condition_variable>
@@ -84,6 +85,7 @@ struct RelayCore::Session {
     int64_t createdMs = 0;
     shared_ptr<rtc::PeerConnection> pc;
     shared_ptr<rtc::Track> video, audio;
+    shared_ptr<Nachlieferung> nach;   // Wiederholung verlorener Bildpakete, begrenzt
     shared_ptr<rtc::RtpPacketizationConfig> vCfg, aCfg;
     bool vFirst = true;             // erst ab erstem Keyframe senden (H.264: SPS/PPS+IDR; AV1: SeqHdr+Key)
     bool vAv1 = false;              // dieser Zuschauer bekommt den AV1-Zweig (SDP-Offer konnte AV1)
@@ -107,6 +109,9 @@ struct RelayCore::Session {
     // PLI pausenlos neue Keyframes - fuer uns unsichtbar, die Verbindung "lief". Jetzt
     // zaehlen wir die PLIs aus dem RTCP-Rueckkanal: wer trotz mehrerer zugestellter
     // Keyframes weiter nur Keyframes anfordert, dekodiert nichts -> auf H.264 umschalten.
+    // Letzter Empfangsbericht zum Bild: oben die hoechste erhaltene Folgenummer (mit Umlaeufen), unten die Summe der
+    // verlorenen Pakete. Kommt mit dem RTCP-Rueckkanal an, auch wenn die HTTP-Meldungen des Players im Stau stecken.
+    std::atomic<uint64_t> rr{ 0 }; std::atomic<bool> rrDa{ false }; uint16_t vSeqStart = 0;   // vSeqStart = erste gesendete Folgenummer
     int h264Pt = -1;                // H.264-PT aus dem Offer (Fallback-Ziel; -1 = Browser kann kein H.264)
     std::atomic<uint32_t> pli{ 0 }; // PLI/FIR-Anfragen des Zuschauers (libdatachannel-Thread)
     uint32_t keySent = 0;           // Keyframes seit Toroeffnung
@@ -129,6 +134,24 @@ static uint32_t countKeyframeRequests(const rtc::binary& b) {
         i += (words + 1) * 4;
     }
     return n;
+}
+
+// Empfangsbericht (SR/RR, PT 200/201) zur Bildspur suchen.
+static bool leseEmpfangsbericht(const rtc::binary& b, uint32_t ssrc, uint64_t& aus) {
+    auto u32 = [&](size_t p) { return ((uint32_t)(uint8_t)b[p] << 24) | ((uint32_t)(uint8_t)b[p + 1] << 16) | ((uint32_t)(uint8_t)b[p + 2] << 8) | (uint32_t)(uint8_t)b[p + 3]; };
+    bool da = false; size_t i = 0;
+    while (i + 4 <= b.size()) {
+        const uint8_t b0 = (uint8_t)b[i], pt = (uint8_t)b[i + 1];
+        if ((b0 >> 6) != 2) break;
+        const size_t ende = i + ((((size_t)(uint8_t)b[i + 2] << 8) | (uint8_t)b[i + 3]) + 1) * 4;
+        if (ende > b.size()) break;
+        if (pt == 200 || pt == 201) {
+            size_t p = i + (pt == 200 ? 28 : 8);
+            for (int n = b0 & 0x1F; n > 0 && p + 24 <= ende; --n, p += 24) if (u32(p) == ssrc) { aus = ((uint64_t)u32(p + 8) << 32) | (u32(p + 4) & 0xFFFFFF); da = true; }
+        }
+        i = ende;
+    }
+    return da;
 }
 
 // Verworfene Pakete SICHTBAR machen. libjuice meldet einen vollen Sendepuffer nur mit
@@ -326,7 +349,7 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
                 s->vAv1 = true;
                 s->vCfg = make_shared<rtc::RtpPacketizationConfig>(
                     (rtc::SSRC)0x4C4D5257, "k-toolz-video", (uint8_t)av1Pt, rtc::AV1RtpPacketizer::ClockRate);
-                s->vCfg->midId = findMidId(&desc); s->vCfg->mid = desc.mid();
+                s->vCfg->midId = findMidId(&desc); s->vCfg->mid = desc.mid(); s->vSeqStart = s->vCfg->sequenceNumber;
                 // Sende-SSRC signalisieren: nur dann ordnet libdatachannel eingehendes
                 // RTCP (NACK/PLI/RR) unserem Track zu - sonst wird es verworfen und es
                 // findet KEINE Paketwiederholung statt (jeder Verlust bleibt sichtbar).
@@ -334,26 +357,26 @@ string RelayCore::createSession(const string& offerSdp, const string& userAgent,
                 track->setDescription(desc);
                 auto pk = make_shared<rtc::AV1RtpPacketizer>(rtc::AV1RtpPacketizer::Packetization::TemporalUnit, s->vCfg, kMaxRtpPayload);
                 pk->addToChain(make_shared<rtc::RtcpSrReporter>(s->vCfg));
-                pk->addToChain(make_shared<rtc::RtcpNackResponder>(kNackHistory));
+                pk->addToChain(s->nach = make_shared<Nachlieferung>(kNackHistory));
                 track->setMediaHandler(pk);
                 s->h264Pt = pickH264Pt(&desc);                  // Fallback-Ziel fuer den AV1-Waechter
                 std::weak_ptr<Session> w = s;                   // RTCP-Rueckkanal: Keyframe-Anfragen zaehlen
-                track->onMessage([w](rtc::binary b) { if (auto ss = w.lock()) ss->pli += countKeyframeRequests(b); }, nullptr);
+                track->onMessage([w](rtc::binary b) { if (auto ss = w.lock()) { ss->pli += countKeyframeRequests(b); uint64_t r; if (leseEmpfangsbericht(b, 0x4C4D5257, r)) { ss->rr = r; ss->rrDa = true; } } }, nullptr);
                 s->video = track;
                 return;
             }
             int pt = pickH264Pt(&desc); if (pt < 0) return;
             s->vCfg = make_shared<rtc::RtpPacketizationConfig>(
                 (rtc::SSRC)0x4C4D5256, "k-toolz-video", (uint8_t)pt, rtc::H264RtpPacketizer::ClockRate);
-            s->vCfg->midId = findMidId(&desc); s->vCfg->mid = desc.mid();
+            s->vCfg->midId = findMidId(&desc); s->vCfg->mid = desc.mid(); s->vSeqStart = s->vCfg->sequenceNumber;
             desc.addSSRC((uint32_t)0x4C4D5256, "k-toolz-video");   // s.o. - ohne SSRC kein NACK
             track->setDescription(desc);
             auto pk = make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, s->vCfg, kMaxRtpPayload);
             pk->addToChain(make_shared<rtc::RtcpSrReporter>(s->vCfg));
-            pk->addToChain(make_shared<rtc::RtcpNackResponder>(kNackHistory));
+            pk->addToChain(s->nach = make_shared<Nachlieferung>(kNackHistory));
             track->setMediaHandler(pk);
             std::weak_ptr<Session> w = s;                       // PLIs nur zaehlen (Diagnose), kein weiterer Fallback
-            track->onMessage([w](rtc::binary b) { if (auto ss = w.lock()) ss->pli += countKeyframeRequests(b); }, nullptr);
+            track->onMessage([w](rtc::binary b) { if (auto ss = w.lock()) { ss->pli += countKeyframeRequests(b); uint64_t r; if (leseEmpfangsbericht(b, 0x4C4D5256, r)) { ss->rr = r; ss->rrDa = true; } } }, nullptr);
             s->video = track;
         } else if (type == "audio") {
             int pt = pickOpusPt(&desc); if (pt < 0) return;
@@ -464,6 +487,9 @@ vector<RelaySessionInfo> RelayCore::listSessions() {
         RelaySessionInfo i;
         i.id = s->id; i.userAgent = s->userAgent; i.query = s->query; i.createdMs = s->createdMs;
         i.bytesSent = s->bytesSent;
+        i.rrDa = s->rrDa.load(); const uint64_t rr = s->rr.load(); i.rrHoechste = (uint32_t)(rr >> 32) - s->vSeqStart;   // Pakete seit Beginn
+        if (i.rrHoechste >> 31) i.rrHoechste += 65536;      // erstes erhaltenes Paket lag schon hinter dem Umlauf
+        i.rrVerloren = (int32_t)((uint32_t)rr << 8) >> 8;   // 24 Bit mit Vorzeichen (nachgelieferte Pakete zaehlen zurueck)
         rtc::Candidate loc, rem;
         if (s->pc->getSelectedCandidatePair(&loc, &rem)) {
             // Format wie mediamtx: "typ/proto/ip/port" (Shell parst IP als vorletztes Segment)
@@ -666,7 +692,7 @@ void RelayCore::fallbackToH264(Session& s) {
     cfg->midId = old->midId; cfg->mid = old->mid;
     auto pk = make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, cfg, kMaxRtpPayload);
     pk->addToChain(make_shared<rtc::RtcpSrReporter>(cfg));
-    pk->addToChain(make_shared<rtc::RtcpNackResponder>(kNackHistory));
+    pk->addToChain(s.nach = make_shared<Nachlieferung>(kNackHistory));
     s.video->setMediaHandler(pk);
     s.vCfg = cfg;
     s.fallback = true; s.vAv1 = false; s.vFirst = true; s.gateLogged = false; s.keySent = 0; s.pliStreak = 0;
@@ -681,10 +707,11 @@ void RelayCore::logSessionDiag() {
     for (auto& s : sessions_) {
         const char* st = !s->video ? "kein-Video" : (s->vFirst ? "WARTET-AUF-KEYFRAME" : "laeuft");
         uint32_t pli = s->pli.load();
-        printf("relay: %s %s%s %s gesendet=%lluKB ok=%llu fehlgeschlagen=%llu ausnahmen=%llu pli=%u%s %s\n",
+        printf("relay: %s %s%s %s gesendet=%lluKB ok=%llu fehlgeschlagen=%llu ausnahmen=%llu wiederholt=%llu abgelehnt=%llu pli=%u%s %s\n",
                s->id.substr(0, 6).c_str(), s->vAv1 ? "AV1" : "H264", s->fallback ? "(Fallback)" : "", st,
                (unsigned long long)(s->bytesSent / 1024), (unsigned long long)s->sendOk,
                (unsigned long long)s->sendFail, (unsigned long long)s->sendEx,
+               (unsigned long long)(s->nach ? s->nach->geliefert.load() : 0), (unsigned long long)(s->nach ? s->nach->abgelehnt.load() : 0),
                pli, (pli > s->pliLogged + 5 && !s->vFirst) ? " PLI-ANSTIEG" : "",
                s->pc && s->pc->remoteAddress() ? s->pc->remoteAddress()->c_str() : "?");
         s->pliLogged = pli;

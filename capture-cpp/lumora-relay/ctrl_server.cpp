@@ -97,6 +97,7 @@ void CtrlServer::handle(const HttpReq& req, HttpResp& resp) {
                 {"remoteCandidate", s.remoteCandidate}, {"userAgent", s.userAgent},
                 {"query", s.query}, {"bytesSent", (long long)s.bytesSent},
             });
+            if (s.rrDa) { items.back()["rrHoechste"] = s.rrHoechste; items.back()["rrVerloren"] = s.rrVerloren; }
         }
         // error_handler::replace: User-Agent/Query sind Fremdtext - ungueltiges UTF-8 darf
         // dump() nicht werfen lassen (sonst 500 statt Liste)

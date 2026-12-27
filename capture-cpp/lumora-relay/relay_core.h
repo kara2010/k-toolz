@@ -27,6 +27,7 @@ struct RelaySessionInfo {
     std::string id, remoteCandidate, userAgent, query; // remoteCandidate: "typ/proto/ip/port" (bcExtractIp-Format)
     uint64_t bytesSent = 0;
     int64_t createdMs = 0;
+    uint32_t rrHoechste = 0; int32_t rrVerloren = 0; bool rrDa = false;   // letzter Empfangsbericht (RTCP) zum Bild
 };
 
 class RelayCore {

@@ -39,6 +39,13 @@ add_dependencies(lumora_relay rtp_empfang_test)
 add_custom_command(TARGET lumora_relay POST_BUILD
   COMMAND $<TARGET_FILE:rtp_empfang_test>
   COMMENT "Bau-Sperre: RTP-Empfang (OBS-Eingang)")
+# Nachlieferung verlorener Bildpakete: Obergrenze (nachliefern.h) - Bau-Sperre.
+add_executable(nachliefern_test test/nachliefern_test.cpp)
+lumora_relay_link(nachliefern_test)
+add_dependencies(lumora_relay nachliefern_test)
+add_custom_command(TARGET lumora_relay POST_BUILD
+  COMMAND $<TARGET_FILE:nachliefern_test>
+  COMMENT "Bau-Sperre: Nachlieferung mit Obergrenze")
 # Testsender, der sich wie die WHIP-Ausgabe von OBS verhaelt (nur fuer selftest/whip-e2e.js)
 add_executable(whip_testsender EXCLUDE_FROM_ALL test/whip_testsender.cpp)
 lumora_relay_link(whip_testsender)

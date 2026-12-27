@@ -47,14 +47,15 @@ static void obsAblehnen(const char* fehler) {   // OBS selbst zeigt nur "Verbind
     else if (!strcmp(fehler, "codec")) hinweis(HW_WARNUNG, L"OBS abgelehnt", L"OBS rejected", L"Videokodierer in OBS auf H.264 stellen", L"Set the video encoder in OBS to H.264");
 }
 static void obsZuruecksetzen() { std::lock_guard<std::mutex> lk(g_obsMx); g_obsId.clear(); g_obsSendToken.clear(); g_obsGesehen = 0; g_obsSchwachAt = 0; g_obsKbitVerlauf.clear(); g_obsUmrechnung = "aus"; g_obsBasis = 0; g_obsUmFehler = false; g_obsLive = { {"phase", "wartet"} }; }
-// Bitrate, die OBS sendet (Mittel der letzten 10 s), als Ausgangswert fuer die Stufen der adaptiven Bitrate. Sie wird beim ersten
+// Bitrate, die OBS sendet (Mittel der letzten 6 bis 10 s), als Ausgangswert fuer die Stufen der adaptiven Bitrate. Sie wird beim ersten
 // Absenken festgehalten: die Stufen beziehen sich dann auf einen festen Wert statt auf den schwankenden Messwert.
-static int obsMittelLocked() { if (g_obsKbitVerlauf.size() < 5) return 0; long long s = 0; for (int k : g_obsKbitVerlauf) s += k; return (int)(s / (long long)g_obsKbitVerlauf.size()); }
+static int obsMittelLocked() { if (g_obsKbitVerlauf.size() < 3) return 0; long long s = 0; for (int k : g_obsKbitVerlauf) s += k; return (int)(s / (long long)g_obsKbitVerlauf.size()); }
 static int obsMittelKbit() { std::lock_guard<std::mutex> lk(g_obsMx); return obsMittelLocked(); }
 static int obsBasisKbit(bool festhalten) {
     std::lock_guard<std::mutex> lk(g_obsMx); if (g_obsBasis) return g_obsBasis;
     const int m = obsMittelLocked(); if (festhalten) g_obsBasis = m; return m;
 }
+static void obsBasisSetzen(int kbit) { std::lock_guard<std::mutex> lk(g_obsMx); g_obsBasis = kbit; }   // Neustart kurz nach einer Absenkung
 static void obsBasisFrei() { std::lock_guard<std::mutex> lk(g_obsMx); g_obsBasis = 0; }
 static bool obsUmrechnungKaputt() { std::lock_guard<std::mutex> lk(g_obsMx); return g_obsUmFehler; }
 // kbit 0 = Bild unveraendert weiterreichen, sonst laesst das Relay es mit dieser Bitrate neu kodieren

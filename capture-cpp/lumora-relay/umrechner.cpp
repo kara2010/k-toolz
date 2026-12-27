@@ -100,7 +100,7 @@ void Umrechner::ziel(int kbit, const std::string& encoder) {
     }
     if (z_ == Zurueck && !schnitt_) z_ = Aktiv;            // noch nicht umgeschaltet: einfach weiterlaufen
     if (z_ == Aktiv || z_ == Anlauf) { UmKopf k{ 0, 2, (uint64_t)kbit }; lauf_->rein(k, nullptr, 0, nullptr, 0); printf("umrechner: Ziel %d kbit\n", kbit); return; }
-    starten();
+    if (takt_.size() > 30) starten();   // sonst startet rein(), sobald die Bildrate der Quelle bekannt ist
 }
 void Umrechner::neueQuelle() {
     std::lock_guard<std::recursive_mutex> lk(mx_); takt_.clear(); kopf_.clear(); beenden(); z_ = Aus;   // rein() startet bei gesetztem Ziel neu

@@ -1390,6 +1390,23 @@ static void qosBewerten(std::map<std::string, QosEntry>& m, ULONGLONG now, bool&
     }
 }
 
+// Zweites Verlustsignal: die Empfangsberichte der Browser an das Relay (RTCP). Die /qos-Meldungen des Players laufen durch
+// dieselbe Leitung wie das Bild und blieben bei einer verstopften Strecke stecken - ohne sie griff die Regelung nie ein und der
+// Zuschauer sah nur Schwarz (Protokoll 27.12.2026). Hier zaehlt nur SCHWERER, anhaltender Verlust (Notabstieg):
+// ab 60 % nach 2, ab 30 % nach 3, ab 12 % nach 5 Zuschauertakten (je 2 s) in Folge. Maessigen Verlust beurteilen weiter die Meldungen.
+struct RrStand { uint32_t hoch = 0; long long verl = 0; int schwer = 0, sehr = 0, fast = 0; long long ges = 0, weg = 0; };
+static std::map<std::string, RrStand> g_rrMap;   // je Relay-Sitzung, unter g_qosMx
+static double rrTakt(RrStand& r, uint32_t hoch, long long verl, long long& pakete) {   // Verlustanteil, wenn bestaetigt, sonst 0
+    const long long e = (long long)(int32_t)(hoch - r.hoch), v = (std::max)(0ll, verl - r.verl);
+    r.hoch = hoch; r.verl = verl; pakete = 0;
+    const double q = e >= QOS_MIN_PKTS / 2 ? (std::min)(1.0, (double)v / (double)e) : 0.0;
+    if (q < QOS_SCHWER) { r.schwer = r.sehr = r.fast = 0; r.ges = r.weg = 0; return 0; }
+    r.schwer++; r.sehr = q >= 0.30 ? r.sehr + 1 : 0; r.fast = q >= 0.60 ? r.fast + 1 : 0; r.ges += e; r.weg += (std::min)(v, e);
+    if (r.fast < 2 && r.sehr < 3 && r.schwer < 5) return 0;
+    pakete = r.ges; return (double)r.weg / (double)r.ges;
+}
+static int notStufen(double verlust) { return verlust >= 0.80 ? 5 : verlust >= 0.60 ? 4 : verlust >= 0.30 ? 3 : 2; }   // je mehr verloren geht, desto weiter herunter
+
 // Kurzlebige Prozess-weite Log-Sperre: Rotation (Umbenennen) und Anhaengen duerfen sich nicht kreuzen.
 static std::mutex g_logMx;
 static void bcLogStream(const std::string& msgIn) {   // gleiches Log wie die Electron-App
@@ -2136,6 +2153,16 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
 #define TIMER_BCAPPLY 104   // debounced: Stream-Settings-Aenderung live anwenden
 // (MTX_*-Portkonstanten stehen beim Streaming-HTTP-Server weiter oben)
 static const int BC_ADAPT_F[] = { 100, 70, 50, 35, 24, 16 };   // Stufen-Faktoren (25 Mbit -> 17,5/12,5/8,8/6,0/4,0)
+// Zuletzt noetige Bitrate: ein Neustart innerhalb von 10 min beginnt damit, statt denselben Zuschauer wieder zu ueberfahren.
+struct AdaptMerk { int kbit = 0, basis = 0; bool obs = false; ULONGLONG t = 0, sperre = 0; };
+static AdaptMerk g_adaptMerk;
+static const ULONGLONG ADAPT_MERK_MS = 600000;
+static int merkStufe(const AdaptMerk& m, bool obs, int basis, ULONGLONG now) {   // Startstufe, 0 = volle Bitrate
+    if (m.kbit <= 0 || basis <= 0 || m.obs != obs || now - m.t > ADAPT_MERK_MS || basis <= m.kbit) return 0;
+    const int n = (int)(sizeof(BC_ADAPT_F) / sizeof(int));
+    for (int i = 1; i < n; ++i) if (basis * (double)BC_ADAPT_F[i] / 100.0 <= m.kbit * 1.02) return i;
+    return n - 1;
+}
 // Gemessene Erreichbarkeit des Streamers fuer /cfg und das Zuschauer-Protokoll (Router-Phase setzt sie).
 static json bcReachInfo() {
     BC_LOCK;
@@ -2260,7 +2287,7 @@ static std::atomic<bool> g_bcObs{ false };
 static int obsBasisKbit(bool festhalten); static void obsBasisFrei(); static bool obsUmrechnungKaputt(); static void obsBitrate(int kbit); static int obsMittelKbit();   // stream_obs.h
 static const int OBS_RELAY_PORT = 8891;   // interner WHIP-Eingang des Relays
 static std::mutex g_obsMx; static std::string g_obsRelayKey;   // Schluessel dafuer, je Relay-Start neu
-static void obsTakt(unsigned gen); static void obsZuruecksetzen(); static std::string randHex(int bytes);
+static void obsTakt(unsigned gen); static void obsBasisSetzen(int kbit); static void obsZuruecksetzen(); static std::string randHex(int bytes);
 static json groupJoinCode(const std::string& code);   // Gruppen-Beitritts-Kern (Definition im Gruppen-Modul)
 static bool groupIsActive();        // aktive Gruppe? (unter g_groupMx, Gruppen-Modul)
 static std::atomic<bool> g_bcForwardNotified{ false };   // Balloon nur einmal je Stream
@@ -2798,6 +2825,21 @@ static std::atomic<bool> g_viewerBusy{ false };
 static void bcViewerWork(unsigned gen) {
     json readers = bcMtxReaders();
     int n = (int)readers.size();
+    {
+        std::lock_guard<std::mutex> lk(g_qosMx);
+        const ULONGLONG t = GetTickCount64(); std::set<std::string> da;
+        if (g_bcGen.load() == gen) for (auto& s : readers) {
+            const std::string id = jv(s, "id", std::string()); if (id.empty() || !s.contains("rrHoechste") || !s["rrHoechste"].is_number() || !s.contains("rrVerloren") || !s["rrVerloren"].is_number()) continue;
+            da.insert(id); long long pakete = 0;
+            const double q = rrTakt(g_rrMap[id], s["rrHoechste"].get<uint32_t>(), s["rrVerloren"].get<long long>(), pakete);
+            if (q <= 0) continue;
+            QosEntry e{}; e.t = e.first = t; e.bad = true; e.lossRate = q; e.badStreak = e.schwerStreak = 2; e.pkts = pakete;
+            if (!g_qosMap.count("rr#" + id)) bcLogStream("stau: " + id.substr(0, 6) + " verliert " + std::to_string((int)(q * 100)) + "% (Empfangsbericht an das Relay)");
+            g_qosMap["rr#" + id] = e;
+            if (g_hwnd) PostMessageW(g_hwnd, WM_TIMER, TIMER_ADAPT, 0);   // sofort senken, nicht erst beim naechsten Regeltakt
+        }
+        for (auto it = g_rrMap.begin(); it != g_rrMap.end();) it = da.count(it->first) ? std::next(it) : g_rrMap.erase(it);
+    }
     // Bedarfsgesteuertes Encoding: Codec-Bedarf der aktuellen Zuschauer vom Relay holen und
     // dem Capture signalisieren. Modus h264 erzwingt reines H.264. Hysterese: einen Codec erst
     // nach ~10s ohne Bedarf abschalten (verhindert Encoder-Flattern bei NAT-Reconnects).
@@ -2909,7 +2951,7 @@ static void bcAdaptTick() {
     // In OBS selbst wurde die Bitrate gesenkt (oder neu verbunden): dann ist das unveraenderte Bild schon klein genug
     if (obs && g_adaptLevel > 0) { const int m = obsMittelKbit(); if (m && m <= lvKbit(g_adaptLevel)) { obsUnveraendert("OBS sendet selbst nicht mehr als das Ziel -> unveraendert"); return; } }
     if (worstLoss >= QOS_SCHWER && g_adaptLevel < maxLevel && now - g_adaptLastChange >= 6000) {   // NOTABSTIEG
-        int target = (std::min)(maxLevel, g_adaptLevel + (worstLoss >= 0.30 ? 3 : 2));
+        int target = (std::min)(maxLevel, g_adaptLevel + notStufen(worstLoss));
         if (lvKbit(target) < lvKbit(g_adaptLevel)) {
             // Anti-Pendel gilt AUCH hier: ein Notabstieg kurz nach einer Rauf-Probe heisst
             // "Probe gescheitert" - vorher umging der Notabstieg die 10-min-Sperre komplett
@@ -2919,7 +2961,7 @@ static void bcAdaptTick() {
                 bcLogStream("adapt: Rauf-Probe gescheitert (Notabstieg) -> naechster Versuch in 10 min");
             }
             g_adaptLevel = target; g_adaptLastChange = now; g_adaptBadSince = 0; g_adaptGoodSince = 0;
-            { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); }
+            { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); for (auto& [k, r] : g_rrMap) { r.schwer = r.sehr = r.fast = 0; r.ges = r.weg = 0; } }
             bcLogStream("adapt: NOTABSTIEG bei " + std::to_string((int)(worstLoss * 100)) + "% Verlust -> Stufe " + std::to_string(target) + " -> " + std::to_string(lvKbit(target)) + " kbit");
             if (obs) { obsBasisKbit(true); obsBitrate(lvKbit(target)); } else bcApplyCfg(bcStreamCfg(bcStr("encoder")));
             bcSet("adaptKbit", target > 0 ? lvKbit(target) : 0);   // Anzeige auch beim Notabstieg nachziehen (vorher veraltet)
@@ -2927,10 +2969,18 @@ static void bcAdaptTick() {
         }
         return;
     }
+    // Ohne Zuschauer beweist ein ruhiger Verlauf nichts: Stufe halten (der Zuschauer von eben kommt oft gleich wieder),
+    // nach 10 min ohne Zuschauer zurueck zur vollen Bitrate.
+    static ULONGLONG s_leerSeit = 0; const bool leer = bcInt("viewers", 0) <= 0;
+    if (!leer) s_leerSeit = 0; else if (!s_leerSeit) s_leerSeit = now;
+    if (leer) g_adaptGoodSince = 0;
+    const bool leerLang = leer && g_adaptLevel > 0 && now - (std::max)(s_leerSeit, g_adaptLastChange) > ADAPT_MERK_MS;
+    if (worstLoss >= QOS_SCHWER) bad = true;   // an der untersten Stufe oder kurz nach einer Senkung: nie als "sauber" werten
     if (bad) { if (!g_adaptBadSince) g_adaptBadSince = now; g_adaptGoodSince = 0; }
-    else { g_adaptBadSince = 0; if (!g_adaptGoodSince) g_adaptGoodSince = now; }
+    else { g_adaptBadSince = 0; if (!g_adaptGoodSince && !leer) g_adaptGoodSince = now; }
     int next = g_adaptLevel;
-    if (bad && g_adaptBadSince && now - g_adaptBadSince >= 8000 && g_adaptLevel < maxLevel) next = g_adaptLevel + 1;
+    if (leerLang) next = 0;
+    else if (bad && g_adaptBadSince && now - g_adaptBadSince >= 8000 && g_adaptLevel < maxLevel) next = g_adaptLevel + 1;
     else if (!bad && g_adaptGoodSince && now - g_adaptGoodSince >= 90000 && g_adaptLevel > 0 && now >= g_adaptUpHold) next = g_adaptLevel - 1;
     if (next == g_adaptLevel || now - g_adaptLastChange < 20000) return;
     bool goingDown = next > g_adaptLevel;
@@ -2973,10 +3023,21 @@ static json startBroadcast() {
     bcTlsAus();   // jeder Stream beginnt ohne Zertifikat der vorigen Sitzung
     g_bcStopping = false; g_adaptLevel = 0; g_adaptLastChange = 0; g_adaptBadSince = 0; g_adaptGoodSince = 0; g_adaptUpAt = 0; g_adaptUpHold = 0;
     g_capFastFails = 0; g_mtxFastFails = 0;
-    { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); }
+    { std::lock_guard<std::mutex> lk(g_qosMx); g_qosMap.clear(); g_rrMap.clear(); }
     bcDeadClear();
     const bool obs = jv(loadSettings(), "streamSource", "") == "obs";
     g_bcObs = obs; obsZuruecksetzen();
+    int merkKbit = 0;
+    {
+        json s = loadSettings(); const int basis = obs ? g_adaptMerk.basis : (std::max)(1000, jv(s, "streamUploadKbit", 8000));
+        const ULONGLONG now = GetTickCount64(); const int st = jv(s, "streamAdaptive", true) ? merkStufe(g_adaptMerk, obs, basis, now) : 0;
+        if (st > 0) {
+            g_adaptLevel = st; g_adaptLastChange = now; g_adaptUpHold = g_adaptMerk.sperre > now ? g_adaptMerk.sperre : 0;
+            merkKbit = (std::max)(obs ? (std::min)(basis, 3000) : 3000, (int)(basis * BC_ADAPT_F[st] / 100.0 / 100.0 + 0.5) * 100);
+            if (obs) obsBasisSetzen(basis);
+            bcLogStream("adapt: Neustart kurz nach einer Absenkung -> beginnt mit Stufe " + std::to_string(st) + " -> " + std::to_string(merkKbit) + " kbit");
+        }
+    }
     std::string enc = obs ? "obs" : bcShellEncoder();
     std::string lanLink = "http://" + bcLanIp() + ":" + std::to_string(BROADCAST_PORT) + "/";
     unsigned gen;
@@ -3014,6 +3075,7 @@ static json startBroadcast() {
     if (!g_streamSrvUp) g_streamSrvUp = g_streamSrv.start(BROADCAST_PORT, handleStreamHttp);
     if (!g_streamSrvUp)
         return fehlstart("Stream-Start fehlgeschlagen: Port 8787 wird von einem anderen Programm belegt.", "start: FEHLGESCHLAGEN (Port 8787 belegt)");
+    if (merkKbit) { bcSet("adaptKbit", merkKbit); if (obs) obsBitrate(merkKbit); }
     json cfg = bcStreamCfg(enc);
     const bool mitMic = !obs && jv(s, "streamMic", false);
     g_micStartHinweis = mitMic;   // Hinweis erst, wenn der Helfer meldet, ob das Mikrofon wirklich offen ist
@@ -3025,7 +3087,7 @@ static json startBroadcast() {
     bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
     bcPushState();   // Medien laufen, Vorschau kann verbinden (opening bleibt true bis Router-Phase durch)
     uiTimer(TIMER_VIEWER, 2000);
-    uiTimer(TIMER_ADAPT, 5000);
+    uiTimer(TIMER_ADAPT, 2000);
     uiTimer(TIMER_IPWATCH, 300000);   // 5min: IP-Wechsel, Lease- und Pinhole-Erneuerung
     if (jv(s, "streamTurnEnabled", false) && !jv(s, "streamTurnUrl", "").empty() && bcTurnUrl(s).empty())
         sendToUi("stream-error", "TURN-Adresse ungültig (nur DNS-Name oder IPv4, kein IPv6) – Stream läuft ohne TURN.");
@@ -3385,6 +3447,10 @@ static void bcRouterTeardown(const std::vector<std::string>& pins, bool unmap, b
 }
 static json bcStopCore(bool appEnde) {
     bool wasActive = bcActive();
+    if (wasActive) {
+        g_adaptMerk = {}; g_adaptMerk.obs = g_bcObs; g_adaptMerk.kbit = g_adaptLevel > 0 ? bcInt("adaptKbit", 0) : 0; g_adaptMerk.t = GetTickCount64(); g_adaptMerk.sperre = g_adaptUpHold;
+        g_adaptMerk.basis = g_bcObs ? obsBasisKbit(false) : 0;
+    }
     ULONGLONG since; int peak, switches, total;
     { BC_LOCK; since = g_bcSince; peak = g_bcPeakViewers; switches = g_bcSwitches; total = (int)g_bcSessionIds.size(); }
     if (wasActive && !appEnde && GetTickCount64() - since >= 10000) {   // Abschluss-Statistik
@@ -10173,6 +10239,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             qosBewerten(m, 14001, bad, w); pruef("Meldung aelter als 8 s loest keinen Notabstieg aus", w == 0);
             qosBewerten(m, 21001, bad, w); pruef("Meldung aelter als 15 s faellt heraus", m.empty() && !bad);
             QosEntry leer = qosFenster(nullptr, 1000, 0, 0, 0, 5, "x"); pruef("Leeres Fenster zaehlt nicht als Verlust", !leer.bad && leer.lossRate == 0 && leer.schwerStreak == 0);
+        }
+        {   // Empfangsberichte an das Relay: Takte zu 2 s, je {verloren, gesendet}; Rueckgabe = Takt der Bestaetigung (0 = nie)
+            auto rr = [](std::vector<std::pair<int, int>> f, double* q = nullptr, uint32_t start = 1000) {
+                RrStand r; long long p; uint32_t h = start; long long v = 5; r.hoch = h; r.verl = v;
+                for (size_t i = 0; i < f.size(); ++i) { h += f[i].second; v += f[i].first; const double x = rrTakt(r, h, v, p); if (x > 0) { if (q) *q = x; return (int)i + 1; } }
+                return 0;
+            };
+            double q = 0; const std::pair<int, int> gut{ 0, 5000 }, weg{ 3800, 5000 }, halb{ 2000, 5000 }, mittel{ 1000, 5000 };
+            pruef("Empfangsbericht: 76 % Verlust -> nach 2 Takten (4 s)", rr({ weg, weg, weg, weg }, &q) == 2 && q > 0.75 && q < 0.77);
+            pruef("Empfangsbericht: 40 % Verlust -> nach 3 Takten (6 s)", rr({ halb, halb, halb, halb }, &q) == 3 && q > 0.39 && q < 0.41);
+            pruef("Empfangsbericht: 20 % Verlust -> nach 5 Takten (10 s)", rr({ mittel, mittel, mittel, mittel, mittel, mittel }, &q) == 5 && q > 0.19 && q < 0.21);
+            pruef("Empfangsbericht: 4 s schwerer Anlauf, danach sauber -> nichts", rr({ halb, halb, gut, gut, halb, halb, gut, weg, gut, weg, gut }) == 0);
+            pruef("Empfangsbericht: maessiger Verlust (5 %) -> nichts", rr({ { 250, 5000 }, { 250, 5000 }, { 250, 5000 }, { 250, 5000 }, { 250, 5000 }, { 250, 5000 } }) == 0);
+            pruef("Empfangsbericht: zu wenige Pakete oder kein neuer Bericht -> nichts", rr({ { 100, 200 }, { 100, 200 }, { 100, 200 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }) == 0);
+            pruef("Empfangsbericht: nachgelieferte Pakete zaehlen nicht als Verlust", rr({ { -400, 5000 }, { -400, 5000 }, { -400, 5000 }, gut, gut }) == 0);
+            pruef("Empfangsbericht: Umlauf der Folgenummer stoert nicht", rr({ gut, gut, gut, gut, gut }, nullptr, 0xFFFFF000u) == 0 && rr({ weg, weg, weg }, nullptr, 0xFFFFF000u) == 2);
+            pruef("Notabstieg: 2 bis 5 Stufen je nach Verlust", notStufen(0.9) == 5 && notStufen(0.2) == 2 && notStufen(0.4) == 3 && notStufen(0.76) == 4);
+            AdaptMerk m; m.kbit = 12600; m.basis = 25200; m.obs = true; m.t = 1000;
+            pruef("Neustart: gleiche Quelle beginnt mit der zuletzt noetigen Stufe", merkStufe(m, true, 25200, 31000) == 2);
+            pruef("Neustart: Bitrate inzwischen selbst gesenkt -> volle Bitrate", merkStufe(m, true, 12000, 31000) == 0);
+            pruef("Neustart: nach 10 min oder mit anderer Quelle -> volle Bitrate", merkStufe(m, true, 25200, 602000) == 0 && merkStufe(m, false, 25200, 31000) == 0);
+            pruef("Neustart ohne vorherige Absenkung -> volle Bitrate", merkStufe(AdaptMerk{}, true, 25200, 1000) == 0);
         }
         res = "regelung-Selbsttest: " + std::string(fehler ? "FEHLER" : "ok") + "\n" + res;
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", res);
