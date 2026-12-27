@@ -210,6 +210,7 @@
     <h2>Being honest: what the analysis can and cannot do</h2>
     <p>Lumora delivers <strong>well-founded suspicions, not proof</strong>. A program being conspicuous during a stutter makes it a plausible culprit – which is why we count how often it happened: a hit in 8 out of 10 stutters is a pattern, one in 10 is coincidence. That number deliberately appears in every report.</p>
     <p>Equally honest: causes <em>inside</em> the game – shader compilation, streaming of world data – cannot be traced to a line of code from the outside. Lumora does recognise them as such and says so clearly, instead of blaming an innocent process.</p>
+    <p>One more distinction, because the terms are often mixed up: this is about <strong>frame time problems on your own PC</strong> – not about network lag or ping in online matches. If your picture hitches locally although the connection is fine, you are in the right place.</p>
 
     <h2>Costs practically no performance</h2>
     <p>Measurement runs through the event tracing built into Windows – the same foundation professional analysis tools use. Reading it happens at low priority and is designed to stay <strong>below one percent CPU load</strong>; a built-in watchdog automatically drops the most expensive stage should it ever exceed that. With no measurement running there is no load at all. <strong>No additional drivers are installed.</strong></p>

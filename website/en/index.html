@@ -1615,8 +1615,14 @@
     <p class="section-sub">
       Lumora itself is open source: the complete source code is available under the GNU AGPL v3 at
       <a href="https://github.com/kara2010/k-toolz" target="_blank" rel="noopener">github.com/kara2010/k-toolz</a> —
-      every line is publicly verifiable. Lumora is built entirely from freely available
-      open-source components; here is a complete list of all third-party technologies used.
+      every line is publicly verifiable. Since the native version, Lumora is
+      <strong>our own C++ code throughout</strong>: screen capture (Windows Graphics Capture),
+      hardware encoding (NVENC/AMF/QuickSync directly), MPEG-TS muxing, the WebRTC media relay,
+      HDR switching, FPS measurement (ETW), gamepad control (XInput) and
+      <a href="input-bridge.html">the input bridge</a> (RawInput) use nothing but Windows system interfaces.
+      The remaining building blocks are listed here in full — in four separate groups, because only the
+      first one is real third-party code running inside Lumora. The rest are interface definitions from
+      the hardware vendors, Windows components and build tools.
     </p>
 
     <div class="table-scroll"><table class="tech-table">
@@ -1630,42 +1636,106 @@
         </tr>
       </thead>
       <tbody>
+        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">📚 Libraries — third-party code that runs inside Lumora (statically linked, pinned versions)</th></tr>
         <tr>
-          <td><strong>Electron</strong></td>
-          <td>42.3.0</td>
-          <td>App framework, bundles Node.js + Chromium</td>
+          <td><strong>libdatachannel</strong></td>
+          <td>0.23</td>
+          <td>WebRTC stack (WHEP) in our own media relay — distributes the stream to the viewers’ browsers</td>
+          <td><span class="badge badge-mit">MPL 2.0</span></td>
+          <td><a href="https://github.com/paullouisageneau/libdatachannel" target="_blank" rel="noopener">github.com/paullouisageneau/libdatachannel</a><br>
+              <small style="color:var(--muted)">© Paul-Louis Ageneau</small></td>
+        </tr>
+        <tr>
+          <td><strong>libjuice</strong></td>
+          <td>1.x</td>
+          <td>ICE/STUN/TURN (connection setup through NAT/routers) in the media relay</td>
           <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://www.electronjs.org" target="_blank" rel="noopener">electronjs.org</a></td>
+          <td><a href="https://github.com/paullouisageneau/libjuice" target="_blank" rel="noopener">github.com/paullouisageneau/libjuice</a></td>
         </tr>
         <tr>
-          <td><strong>Node.js</strong></td>
-          <td>(included in Electron)</td>
-          <td>File system, process management, IPC</td>
+          <td><strong>libSRTP</strong></td>
+          <td>2.x</td>
+          <td>Encryption of the media streams (SRTP) in the media relay</td>
+          <td><span class="badge badge-mit">BSD-3</span></td>
+          <td><a href="https://github.com/cisco/libsrtp" target="_blank" rel="noopener">github.com/cisco/libsrtp</a><br>
+              <small style="color:var(--muted)">© Cisco Systems</small></td>
+        </tr>
+        <tr>
+          <td><strong>Mbed TLS</strong></td>
+          <td>3.6</td>
+          <td>DTLS encryption (WebRTC handshake) in the media relay</td>
+          <td><span class="badge badge-mit">Apache 2.0</span></td>
+          <td><a href="https://github.com/Mbed-TLS/mbedtls" target="_blank" rel="noopener">github.com/Mbed-TLS/mbedtls</a></td>
+        </tr>
+        <tr>
+          <td><strong>libopus</strong></td>
+          <td>1.5.x</td>
+          <td>Opus audio encoding for the stream sound (WebRTC-ready, patent-free)</td>
+          <td><span class="badge badge-mit">BSD-3</span></td>
+          <td><a href="https://opus-codec.org" target="_blank" rel="noopener">opus-codec.org</a><br>
+              <small style="color:var(--muted)">&copy; Xiph.Org, Skype, Mozilla et al.</small></td>
+        </tr>
+        <tr>
+          <td><strong>usrsctp</strong></td>
+          <td>0.9.x</td>
+          <td>SCTP transport (WebRTC data channels) — part of the libdatachannel stack in the media relay</td>
+          <td><span class="badge badge-mit">BSD-3</span></td>
+          <td><a href="https://github.com/sctplab/usrsctp" target="_blank" rel="noopener">github.com/sctplab/usrsctp</a></td>
+        </tr>
+        <tr>
+          <td><strong>ViGEmClient</strong></td>
+          <td>1.x</td>
+          <td>Drives the virtual Xbox controller for <a href="input-bridge.html">the input bridge</a> (joystick/wheel → XInput)</td>
           <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://nodejs.org" target="_blank" rel="noopener">nodejs.org</a></td>
+          <td><a href="https://github.com/nefarius/ViGEmClient" target="_blank" rel="noopener">github.com/nefarius/ViGEmClient</a><br>
+              <small style="color:var(--muted)">© Benjamin Höglinger-Stelzer</small></td>
         </tr>
         <tr>
-          <td><strong>Chromium</strong></td>
-          <td>(included in Electron)</td>
-          <td>Rendering engine for the user interface</td>
-          <td><span class="badge badge-mit">BSD/MIT</span></td>
-          <td><a href="https://www.chromium.org" target="_blank" rel="noopener">chromium.org</a></td>
-        </tr>
-        <tr>
-          <td><strong>HDRCmd.exe</strong><br><small style="color:var(--muted)">part of HDRTray</small></td>
-          <td>0.5.5</td>
-          <td>Command-line tool to turn Windows HDR on/off</td>
-          <td><span class="badge badge-gpl">GPL v3</span></td>
-          <td><a href="https://github.com/res2k/HDRTray" target="_blank" rel="noopener">github.com/res2k/HDRTray</a><br>
-              <small style="color:var(--muted)">© 2022–2025 Frank Richter</small></td>
-        </tr>
-        <tr>
-          <td><strong>PresentMon</strong></td>
-          <td>2.5.1</td>
-          <td>Precise FPS/frametime measurement for the OSD (ETW-based, no game injection)</td>
+          <td><strong>nlohmann/json</strong></td>
+          <td>3.x</td>
+          <td>JSON processing (settings, IPC, APIs)</td>
           <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://github.com/GameTechDev/PresentMon" target="_blank" rel="noopener">github.com/GameTechDev/PresentMon</a><br>
+          <td><a href="https://github.com/nlohmann/json" target="_blank" rel="noopener">github.com/nlohmann/json</a><br>
+              <small style="color:var(--muted)">© Niels Lohmann</small></td>
+        </tr>
+        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🔌 Vendor interfaces — API definitions only, used to talk to the NVIDIA/AMD/Intel encoders (the same ones FFmpeg uses)</th></tr>
+        <tr>
+          <td><strong>nv-codec-headers</strong></td>
+          <td>13.x</td>
+          <td>NVENC API headers for NVIDIA hardware encoding in the capture helper</td>
+          <td><span class="badge badge-mit">MIT</span></td>
+          <td><a href="https://github.com/FFmpeg/nv-codec-headers" target="_blank" rel="noopener">github.com/FFmpeg/nv-codec-headers</a></td>
+        </tr>
+        <tr>
+          <td><strong>AMF SDK</strong></td>
+          <td>1.4.x</td>
+          <td>AMD hardware encoding API (AMF) for Radeon GPUs in the capture helper</td>
+          <td><span class="badge badge-mit">MIT</span></td>
+          <td><a href="https://github.com/GPUOpen-LibrariesAndSDKs/AMF" target="_blank" rel="noopener">github.com/GPUOpen-LibrariesAndSDKs/AMF</a></td>
+        </tr>
+        <tr>
+          <td><strong>libvpl</strong></td>
+          <td>2.x</td>
+          <td>Intel oneVPL dispatcher for QuickSync hardware encoding (statically linked)</td>
+          <td><span class="badge badge-mit">MIT</span></td>
+          <td><a href="https://github.com/intel/libvpl" target="_blank" rel="noopener">github.com/intel/libvpl</a><br>
               <small style="color:var(--muted)">© Intel Corporation</small></td>
+        </tr>
+        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🖥️ Windows components &amp; optional drivers — not part of the Lumora program itself</th></tr>
+        <tr>
+          <td><strong>WebView2</strong><br><small style="color:var(--muted)">Microsoft Edge WebView2</small></td>
+          <td>Evergreen</td>
+          <td>Rendering of the user interface (Chromium-based, Windows system component — preinstalled on Windows 11)</td>
+          <td><span class="badge badge-mit">BSD (Loader)</span></td>
+          <td><a href="https://developer.microsoft.com/microsoft-edge/webview2" target="_blank" rel="noopener">developer.microsoft.com</a></td>
+        </tr>
+        <tr>
+          <td><strong>ViGEmBus</strong></td>
+          <td>1.22</td>
+          <td>Signed driver for virtual gamepads (<a href="input-bridge.html">input bridge</a>) — <em>not</em> bundled, but installed from the official source on request (signature is verified); uninstallable via “Apps &amp; Features”</td>
+          <td><span class="badge badge-mit">BSD-3</span></td>
+          <td><a href="https://github.com/nefarius/ViGEmBus" target="_blank" rel="noopener">github.com/nefarius/ViGEmBus</a><br>
+              <small style="color:var(--muted)">© Benjamin Höglinger-Stelzer / Nefarius</small></td>
         </tr>
         <tr>
           <td><strong>PawnIO</strong></td>
@@ -1676,89 +1746,32 @@
               <small style="color:var(--muted)">© namazso</small></td>
         </tr>
         <tr>
-          <td><strong>PawnIO-Module</strong><br><small style="color:var(--muted)">AMDFamily17, IntelMSR</small></td>
+          <td><strong>PawnIO modules</strong><br><small style="color:var(--muted)">AMDFamily17, IntelMSR</small></td>
           <td>0.2.9</td>
           <td>Official, verified sensor definitions for AMD/Intel CPUs (run sandboxed in the PawnIO driver)</td>
           <td><span class="badge badge-gpl">LGPL 2.1</span></td>
           <td><a href="https://github.com/namazso/PawnIO.Modules" target="_blank" rel="noopener">github.com/namazso/PawnIO.Modules</a><br>
               <small style="color:var(--muted)">© namazso</small></td>
         </tr>
+        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🔧 Build tools — used for building only, not included in the app</th></tr>
         <tr>
-          <td><strong>koffi</strong></td>
-          <td>3.1</td>
-          <td>Binding to Windows APIs (sensors, gamepad, shared memory)</td>
-          <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://koffi.dev" target="_blank" rel="noopener">koffi.dev</a><br>
-              <small style="color:var(--muted)">© Niels Martignène</small></td>
-        </tr>
-        <tr>
-          <td><strong>FFmpeg</strong></td>
-          <td>Git-Build (LGPL)</td>
-          <td>Image capture and hardware encoding for streaming</td>
-          <td><span class="badge badge-gpl">LGPL&nbsp;v3</span></td>
-          <td><a href="https://ffmpeg.org" target="_blank" rel="noopener">ffmpeg.org</a><br>
-              <small style="color:var(--muted)">Build: github.com/BtbN/FFmpeg-Builds (without GPL components)</small></td>
-        </tr>
-        <tr>
-          <td><strong>mediamtx</strong></td>
-          <td>1.19.2</td>
-          <td>WebRTC server — distributes the stream to viewers’ browsers</td>
-          <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://github.com/bluenviron/mediamtx" target="_blank" rel="noopener">github.com/bluenviron/mediamtx</a></td>
-        </tr>
-        <tr>
-          <td><strong>Vortice.Windows</strong></td>
-          <td>3.6.2</td>
-          <td>Direct3D / Windows Graphics Capture in the capture helper</td>
-          <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://github.com/amerkoleci/Vortice.Windows" target="_blank" rel="noopener">github.com/amerkoleci/Vortice.Windows</a></td>
-        </tr>
-        <tr>
-          <td><strong>NAudio</strong></td>
-          <td>2.2.1</td>
-          <td>System audio (WASAPI loopback) for the stream sound</td>
-          <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://github.com/naudio/NAudio" target="_blank" rel="noopener">github.com/naudio/NAudio</a></td>
-        </tr>
-        <tr>
-          <td><strong>.NET-Runtime</strong></td>
-          <td>8.0</td>
-          <td>Runtime of the capture helper (k-toolz-capture.exe)</td>
-          <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://dotnet.microsoft.com" target="_blank" rel="noopener">dotnet.microsoft.com</a></td>
-        </tr>
-        <tr>
-          <td><strong>electron-updater</strong></td>
-          <td>6.x</td>
-          <td>Automatic updates</td>
-          <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://www.electron.build" target="_blank" rel="noopener">electron.build</a></td>
-        </tr>
-        <tr>
-          <td><strong>electron-builder</strong></td>
-          <td>26.8.1</td>
+          <td><strong>NSIS</strong></td>
+          <td>3.x</td>
           <td>Build tool for creating the installer (not included in the app)</td>
-          <td><span class="badge badge-mit">MIT</span></td>
-          <td><a href="https://www.electron.build" target="_blank" rel="noopener">electron.build</a></td>
+          <td><span class="badge badge-mit">zlib</span></td>
+          <td><a href="https://nsis.sourceforge.io" target="_blank" rel="noopener">nsis.sourceforge.io</a></td>
         </tr>
       </tbody>
     </table></div>
 
     <div class="note-box">
-      <strong>Note on HDRCmd / GPL v3:</strong>
-      HDRCmd.exe is started as a standalone process (comparable to a call from a shell script) — no code linking takes place.
-      The GPL v3 copyleft obligation therefore does not extend to the launcher code.
-      The full GPL v3 license ships with the installed application as <code>resources/app.asar</code>
-      and can be viewed in the HDRTray GitHub repository.
-    </div>
-
-    <div class="note-box">
-      <strong>Note on FFmpeg &amp; mediamtx (streaming):</strong>
-      Both run as standalone processes — no code linking with the launcher takes place.
-      FFmpeg is deliberately used as an <strong>LGPL build without GPL components</strong> (no x264/x265);
-      encoding is done exclusively via the graphics card’s hardware encoders. The license texts of FFmpeg,
-      mediamtx and the .NET libraries (Vortice, NAudio) ship with the installation in the
-      <code>resources</code> folder; the sources can be viewed via ffmpeg.org or the respective repositories.
+      <strong>What earlier versions used:</strong>
+      Before the native version, Lumora was based on Electron (Node.js/Chromium), FFmpeg, mediamtx,
+      HDRTray, PresentMon and .NET libraries (Vortice, NAudio). All of that has been replaced by our own
+      C++ code — screen capture, encoding, streaming relay, HDR switching and FPS measurement now talk
+      directly to the Windows and GPU vendor interfaces. The result: an installer of a few megabytes
+      instead of well over a hundred. The license texts of the remaining building blocks ship with the
+      installation (<code>*-LICENSE.txt</code> in the program folder).
     </div>
 
     <div class="note-box">
@@ -1847,7 +1860,7 @@
     list:  { img: '../1.webp', alt: 'Lumora – Listenansicht', cap: 'List view – details, description & per-game HDR toggle' },
     cover: { img: '../2.webp', alt: 'Lumora – Cover view', cap: 'Cover view – your library as a grid of game covers' },
     osd:   { img: '../3.webp', alt: 'Lumora – Gaming OSD with GPU, CPU and FPS values over a running game', cap: 'Gaming OSD – GPU, CPU & FPS live over the running game (real values)' },
-    streaming: { img: '../stream.webp', alt: 'Lumora – Stream tab with live preview, share link and “Invite friends”', cap: 'Stream tab – live preview, share link & “Invite friends”' },
+    streaming: { img: '../stream.webp', alt: 'Lumora – Stream tab with source, resolution, frame rate and bitrate', cap: 'Stream tab – choose source, resolution and bitrate' },
     review: { img: '../rueckblick.webp', alt: 'Lumora – playtime recap with total playtime, most-played title, favourite genre and top games', cap: 'Playtime recap – total time, most played, favourite genre & top games' }
   };
   function setView(v) {
