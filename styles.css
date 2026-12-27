@@ -494,13 +494,6 @@ body::before {
   border: 2px solid rgba(255,255,255,.22); border-top-color: var(--accent); border-radius: 50%;
   animation: groupSpin .8s linear infinite; }
 @keyframes groupSpin { to { transform: rotate(360deg); } }
-/* Nach der Einrichtung: Code+Link-Zeile leuchtet EINMAL ruhig auf - das Ergebnis
-   rueckt in den Fokus, ohne zu scrollen oder zu springen. */
-.group-highlight { animation: groupFlash 1.4s ease-out; }
-@keyframes groupFlash {
-  0%   { box-shadow: 0 0 0 2px var(--accent), 0 0 18px rgba(var(--accent-rgb), .45); }
-  100% { box-shadow: 0 0 0 2px transparent; }
-}
 .stream-advanced .setting-toggle-row { padding: 6px 0; }
 
 .setting-toggle-row {
@@ -1838,6 +1831,15 @@ body:not(.nav-mode) .game-item:hover .game-item-fav { opacity: 1; }
 }
 .btn-stream-toggle.streaming:hover { box-shadow: 0 7px 22px rgba(231, 76, 60, .42); }
 .btn-stream-toggle:disabled { opacity: .6; cursor: default; transform: none; }
+/* Vor dem Start stehen zwei gleich grosse Wege nebeneinander: allein oder als Gruppe. */
+.stream-start-row { display: flex; flex-wrap: wrap; gap: 12px; }
+.stream-start-col { flex: 1 1 220px; min-width: 0; }
+.stream-start-col .btn-stream-toggle { min-height: 48px; }
+.stream-start-hint { margin: 7px 2px 0; font-size: 12.5px; color: #9a9ab0; line-height: 1.4; text-align: center; }
+.btn-group-start { background: linear-gradient(135deg, var(--accent), #6a8cff); box-shadow: 0 4px 16px rgba(var(--accent-rgb), .28); }
+.btn-group-start:hover { box-shadow: 0 7px 22px rgba(var(--accent-rgb), .42); }
+.group-steps { margin-top: 10px; padding: 10px 12px; background: rgba(255,255,255,.04); border-radius: 10px; }
+.group-code { font-family: monospace; font-weight: 700; letter-spacing: 1.5px; color: #ddd; user-select: text; cursor: text; }
 
 .dialog-actions {
   display: flex;
@@ -2631,7 +2633,7 @@ body.nav-mode .grid-card.nav-focus .grid-cover::after {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* ---- "Freunde dazuholen": auffaellige CTA-Zeile am laufenden Stream ---- */
+/* ---- "Zur Gruppe machen": auffaellige Zeile am laufenden Stream ---- */
 .invite-row {
   display: flex; align-items: center; gap: 12px;
   margin: 10px 0 4px; padding: 12px 14px;

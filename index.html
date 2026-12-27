@@ -839,9 +839,22 @@
 
           <!-- Sektion 2: Stream (bei laufendem Stream via CSS nach oben – Vorschau als Highlight) -->
           <div class="form-group stream-sec stream-sec-stream">
-            <button class="btn-stream-toggle" id="streamToggleBtn" onclick="toggleBroadcast()">
-              <span class="bst-ico" id="streamToggleIco">▶</span><span id="streamToggleLabel">Stream starten</span><span id="streamTimer" style="font-variant-numeric:tabular-nums; opacity:.75; font-weight:600"></span>
-            </button>
+            <!-- Zwei klar getrennte Wege, bevor etwas laeuft: allein streamen oder gemeinsam.
+                 Laeuft der Stream oder ist man schon in einer Gruppe, bleibt nur der linke Knopf. -->
+            <div class="stream-start-row">
+              <div class="stream-start-col">
+                <button class="btn-stream-toggle" id="streamToggleBtn" onclick="toggleBroadcast()">
+                  <span class="bst-ico" id="streamToggleIco">▶</span><span id="streamToggleLabel">Stream starten</span><span id="streamTimer" style="font-variant-numeric:tabular-nums; opacity:.75; font-weight:600"></span>
+                </button>
+                <p class="stream-start-hint" id="streamStartHint">Nur du streamst, andere schauen zu.</p>
+              </div>
+              <div class="stream-start-col" id="groupStartCol">
+                <button class="btn-stream-toggle btn-group-start" id="groupStartBtn" onclick="groupStartClick()">👥 Gruppe starten</button>
+                <p class="stream-start-hint">Ihr streamt gemeinsam und seht euch gegenseitig.</p>
+              </div>
+            </div>
+            <!-- Einrichtungs-Schritte beim Gruenden, direkt unter dem Klickpunkt -->
+            <div id="groupStartSteps" class="group-steps" style="display:none"></div>
             <div id="streamInfo" style="display:none; margin-top:14px">
               <div id="streamPreviewWrap" style="margin:0 0 12px; background:#000; border-radius:10px; overflow:hidden; aspect-ratio:16/9; position:relative">
                 <img id="streamPreview" alt="" style="width:100%; height:100%; object-fit:contain; display:block; background:#000">
@@ -849,7 +862,7 @@
                 <span id="streamPreviewWait" style="position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#888; font-size:12px">Vorschau lädt…</span>
               </div>
               <div class="osd-field">
-                <span class="osd-field-label">Link</span>
+                <span class="osd-field-label" id="streamLinkLabel">Link</span>
                 <input type="text" id="streamLink" class="sort-select" style="flex:1; font-family:monospace" readonly onclick="this.select()">
                 <button class="btn-browse" id="streamCopyBtn" onclick="copyStreamLink()">Kopieren</button>
               </div>
@@ -860,13 +873,12 @@
                 <button class="btn-browse" onclick="shareStream('discord')">Discord</button>
                 <button class="btn-browse" onclick="shareStream('email')">E-Mail</button>
               </div>
-              <!-- Aus dem laufenden Stream wird mit EINEM Klick eine Gruppe: erstellt
-                   den Raum und kopiert den Einladungslink. Freunde mit K-Toolz sind
-                   ueber den Link mit einem Klick dabei (lumora://join), alle anderen
-                   schauen im Browser zu. Sichtbar nur, solange KEINE Gruppe laeuft. -->
+              <!-- Aus dem laufenden Stream wird mit EINEM Klick eine Gruppe. Sichtbar nur,
+                   solange KEINE Gruppe laeuft. Der Einzelstream-Raum bleibt bestehen, wer
+                   schon zuschaut, bleibt also verbunden. -->
               <div class="invite-row" id="streamGroupInvite" style="display:none">
-                <button class="btn-invite" id="inviteFriendsBtn" onclick="inviteFriendsClick()">👥 Freunde dazuholen</button>
-                <span class="invite-hint">Macht aus deinem Stream eine Gruppe: Der Einladungslink wird kopiert – Freunde streamen mit einem Klick mit, alle anderen schauen im Browser zu.</span>
+                <button class="btn-invite" id="inviteFriendsBtn" onclick="groupStartClick()">👥 Zur Gruppe machen</button>
+                <span class="invite-hint">Danach können Freunde mitstreamen. Der Einladungslink wird kopiert. Wer schon zuschaut, bleibt verbunden.</span>
               </div>
               <div id="streamQr" style="text-align:center; margin:14px 0"></div>
               <p class="settings-hint" id="streamStats">Zuschauer: 0</p>
@@ -905,29 +917,24 @@
 
           <!-- Sektion 4: Gruppe (mehrere Streams gemeinsam im Grid ansehen) -->
           <div class="form-group stream-sec">
-            <label>Gruppe</label>
-            <p class="settings-hint" id="groupSectionHint">Seht euch gegenseitig im Grid – ideal fürs gemeinsame Zocken im Discord-Call. Eine Gruppe erstellst du mit „Freunde dazuholen" am laufenden Stream.</p>
+            <label id="groupSectionLabel">Gruppe beitreten</label>
 
             <div id="groupIdleBox">
               <!-- LAN-Erkennung: laeuft auf einem anderen eigenen Rechner im selben
                    Netz bereits eine Gruppe, erscheint sie hier PROAKTIV - Beitritt
                    ist EIN Klick, kein Code-Abtippen zwischen den eigenen Geraeten. -->
               <div id="lanGroupHint" style="display:none"></div>
-              <!-- Beitreten per Code/Link: der Fallback-Weg (z. B. Code aus dem
-                   Discord-Chat). Der Normalweg ist der Einladungslink (ein Klick
-                   im Browser oeffnet K-Toolz) bzw. die LAN-Erkennung oben. -->
-              <details class="sgdb-guide" id="groupJoinDetails" style="margin-top:6px">
-                <summary>Einer Gruppe beitreten (Code oder Link)</summary>
-                <div class="osd-field" style="margin-top:8px">
-                  <span class="osd-field-label">Beitreten</span>
-                  <input type="text" id="groupJoinInput" class="sort-select" style="flex:1" placeholder="Gruppen-Code oder Link einfügen" onkeydown="if(event.key==='Enter')groupJoinClick()">
-                  <button class="btn-browse" id="groupJoinBtn" onclick="groupJoinClick()">Beitreten</button>
-                </div>
-              </details>
+              <!-- Beitreten: Link eines Freundes. Wer den Link im Browser oeffnet, kommt ueber
+                   "Mit K-Toolz mitstreamen" ohne dieses Feld in die Gruppe. -->
+              <p class="settings-hint" style="margin-top:0">Einladung von einem Freund erhalten? Link oder Code hier einfügen. Dein Stream läuft dann in der Gruppe mit.</p>
+              <div class="osd-field">
+                <input type="text" id="groupJoinInput" class="sort-select" style="flex:1; margin-left:0" placeholder="Einladungslink oder Code" onkeydown="if(event.key==='Enter')groupJoinClick()">
+                <button class="btn-browse" id="groupJoinBtn" onclick="groupJoinClick()">Beitreten</button>
+              </div>
               <!-- Einrichtungs-Schritte: fuellen sich ADDITIV unter dem Klickpunkt
                    (fertige Zeilen bleiben stehen, neue kommen dazu) - zeigt sichtbar,
                    was K-Toolz gerade alles prueft und einrichtet. -->
-              <div id="groupSetupSteps" style="display:none; margin-top:10px; padding:10px 12px; background:rgba(255,255,255,.04); border-radius:10px"></div>
+              <div id="groupSetupSteps" class="group-steps" style="display:none"></div>
             </div>
 
             <div id="groupActiveBox" style="display:none">
@@ -935,13 +942,14 @@
               <p class="settings-hint" id="groupRelayHint" style="display:none; border-left:3px solid #f5b942; padding-left:10px; margin-top:8px">
                 ⚠️ Vermittlungs-Server gerade nicht erreichbar – laufende Streams funktionieren weiter, aber neue Mitglieder können momentan nicht beitreten.
               </p>
-              <div class="osd-field" id="groupCodeRow" style="border-radius:8px">
-                <span class="osd-field-label">Code</span>
-                <input type="text" id="groupCode" class="sort-select" style="flex:0 0 190px; font-family:monospace; font-size:16px; font-weight:700; letter-spacing:2px; text-align:center" readonly onclick="this.select()">
+              <!-- Der Einladungslink steht genau EINMAL: bei laufendem Stream oben beim Stream
+                   (mit Teilen-Knoepfen), nur bei gestopptem Stream hier. -->
+              <div class="osd-field" id="groupLinkRow" style="display:none">
+                <span class="osd-field-label">Einladungslink</span>
                 <input type="text" id="groupLink" class="sort-select" style="flex:1; font-family:monospace" readonly onclick="this.select()">
                 <button class="btn-browse" onclick="copyGroupLink()">Link kopieren</button>
               </div>
-              <p class="settings-hint" style="margin-top:4px">Freunde mit K-Toolz brauchen nur den <b>Code</b> · der <b>Link</b> ist für Zuschauer im Browser (auch iPhone).</p>
+              <p class="settings-hint" style="margin-top:4px">Code zum Durchsagen: <span id="groupCode" class="group-code"></span></p>
               <div id="groupMemberBox" style="margin:10px 0 4px">
                 <div style="font-weight:600; font-size:13px; margin-bottom:6px; opacity:.85">Mitglieder</div>
                 <div id="groupMemberList"></div>
@@ -1659,7 +1667,6 @@ const I18N_EN = {
   "Klick auf ein Bauteil des Controllers unten – dann am Gerät den gewünschten Knopf drücken oder die Achse bewegen.": "Click a part of the controller below – then press the desired button or move the axis on your device.",
   "Nur nötig, wenn der Test oben „nicht erreichbar\" meldet. Zugangsdaten kommen vom Relay-Anbieter oder deinem eigenen coturn-Server („turn:\" nicht nötig).": "Only needed if the test above reports \"unreachable\". Credentials come from your relay provider or your own coturn server (\"turn:\" prefix not needed).",
   "Puffer: kurz = wenig Verzögerung, länger = ruhiger bei schwankender Leitung. Automatisch anpassen: senkt die Bitrate vorübergehend, wenn Zuschauer (z. B. über Mobilfunk) schlechten Empfang melden – und hebt sie wieder an, sobald es stabil läuft.": "Buffer: short = low latency, longer = smoother on an unstable connection. Auto-adjust: temporarily lowers the bitrate when viewers (e.g. on mobile data) report poor reception – and raises it again once things are stable.",
-  "Seht euch gegenseitig im Grid – ideal fürs gemeinsame Zocken im Discord-Call. Eine Gruppe erstellst du mit „Freunde dazuholen\" am laufenden Stream.": "See each other in the grid – ideal for gaming together on a Discord call. Create a group via \"Invite friends\" on a running stream.",
   "Standard aus. Ist er an, sieht deinen Stream nur, wen du ausdrücklich freigibst – auch wer den Link oder die IP kennt, kommt nicht ungefragt hinein. Jeder neue Zuschauer wird dir einzeln zur Freigabe angezeigt (Fenster überm Spiel); ein Ablehnen gilt nur kurz. Ausnahme Gruppe: Wer den Gruppen-Link öffnet, sieht deinen Stream ohne Einzelfreigabe – dort schützt der Gruppencode.": "Off by default. When on, only people you explicitly approve can watch your stream – even someone who knows the link or IP can't get in unasked. Each new viewer is shown to you individually for approval (window over the game); a rejection only lasts briefly. Exception for groups: anyone who opens the group link sees your stream without individual approval – there the group code is the protection.",
   "Startet das Spiel (egal ob über K-Toolz oder direkt), aktiviert sich das verknüpfte Profil automatisch – aber erst, wenn das Spiel wirklich läuft. Beim Beenden geht das virtuelle Pad wieder aus.": "When the game starts (whether via K-Toolz or directly), the linked profile activates automatically – but only once the game is really running. On exit the virtual pad turns off again.",
   "Zeigt rohe Geräte-Eingaben und (bei aktivem Pad) das Ergebnis am virtuellen Controller.": "Shows raw device inputs and (with an active pad) the result on the virtual controller.",
@@ -1925,9 +1932,23 @@ const I18N_EN = {
   'Wer schaut zu': 'Who is watching',
   'Beim Start öffnet K-Toolz automatisch den nötigen Port am Router (UPnP) und schließt ihn beim Stoppen wieder.': 'On start, K-Toolz opens the required router port automatically (UPnP) and closes it again when you stop.',
   'Gruppe': 'Group',
-  'Seht euch gegenseitig im Grid – ideal fürs gemeinsame Zocken im Discord-Call. Eine Gruppe erstellst du mit „Freunde dazuholen" am laufenden Stream.': 'Watch each other in a grid – perfect for playing together on a voice call. Create a group with "Invite friends" on your running stream.',
-  'Einer Gruppe beitreten (Code oder Link)': 'Join a group (code or link)',
-  '👥 Freunde dazuholen': '👥 Invite friends',
+  'Nur du streamst, andere schauen zu.': 'Only you stream, others watch.',
+  '👥 Gruppe starten': '👥 Start group',
+  'Ihr streamt gemeinsam und seht euch gegenseitig.': 'You all stream and see each other.',
+  'Gruppe beitreten': 'Join a group',
+  'Deine Gruppe': 'Your group',
+  'Einladung von einem Freund erhalten? Link oder Code hier einfügen. Dein Stream läuft dann in der Gruppe mit.': 'Got an invite from a friend? Paste the link or code here. Your stream then becomes part of the group.',
+  'Einladungslink oder Code': 'Invite link or code',
+  'Einladungslink': 'Invite link',
+  'Link': 'Link',
+  'Code zum Durchsagen:': 'Code to read out:',
+  '👥 Zur Gruppe machen': '👥 Turn into a group',
+  'Danach können Freunde mitstreamen. Der Einladungslink wird kopiert. Wer schon zuschaut, bleibt verbunden.': 'Friends can then stream along. The invite link is copied. Anyone already watching stays connected.',
+  '✅ Gruppe erstellt – schick den Einladungslink jetzt deinen Freunden.': '✅ Group created – now send the invite link to your friends.',
+  'Komm in meine Stream-Gruppe: ': 'Join my stream group: ',
+  'Komm in meine Stream-Gruppe': 'Join my stream group',
+  'Meine Stream-Gruppe': 'My stream group',
+  '📋 Einladungslink kopiert – einfach an Freunde schicken.': '📋 Invite link copied – just send it to your friends.',
   '✅ Gruppe erstellt – Einladungslink kopiert! Schick ihn deinen Freunden.': '✅ Group created – invite link copied! Send it to your friends.',
   'ℹ️ Du bist bereits in einer Gruppe – erst die aktuelle verlassen.': 'ℹ️ You are already in a group – leave the current one first.',
   'Auf {name} läuft die Gruppe {code} – gleich beitreten?': 'A group {code} is running on {name} – join now?',
@@ -1981,7 +2002,6 @@ const I18N_EN = {
   'Qualität': 'Quality',
   'Nativ': 'Native',
   'Qualitätswechsel während des Streams: ': 'Quality switches during the stream: ',
-  'Macht aus deinem Stream eine Gruppe: Der Einladungslink wird kopiert – Freunde streamen mit einem Klick mit, alle anderen schauen im Browser zu.': 'Turns your stream into a group: the invite link is copied – friends stream along with one click, everyone else watches in the browser.',
   'Mit dem Beitritt geht dein eigener Stream für die Gruppe live. Wähle vorher, was übertragen wird:': 'Joining takes your own stream live for the group. Choose what to share first:',
   'Über K-Toolz': 'About K-Toolz',
   'enthält': 'includes',
@@ -2043,7 +2063,6 @@ const I18N_EN = {
   'Unten links': 'Bottom left',
   'Unten rechts': 'Bottom right',
   'Liste aktualisieren (z. B. nach Spielstart)': 'Refresh list (e.g. after launching the game)',
-  'Gruppen-Code oder Link einfügen': 'Paste group code or link',
   'Schnellstart per Tastatur': 'Quick start via keyboard',
   'z. B. turn.mein-server.de:3478': 'e.g. turn.my-server.com:3478',
   'vom Anbieter (leer = ohne)': 'from your provider (empty = none)',
@@ -2177,9 +2196,9 @@ const I18N_EN = {
   'Gruppenraum konnte nicht erstellt werden': 'Could not create group room',
   'Gruppe wird beigetreten…': 'Joining group…',
   'Gruppenraum wird erstellt…': 'Creating group room…',
-  'Gib den <b>Code</b> an Freunde mit K-Toolz weiter oder teile den <b>Link</b> mit Zuschauern. Die Gruppe bleibt bestehen, egal wer kommt oder geht.': 'Give the <b>code</b> to friends with K-Toolz, or share the <b>link</b> with viewers. The group stays alive no matter who joins or leaves.',
+  'Schick deinen Freunden den <b>Einladungslink</b>. Mit K-Toolz streamen sie mit, alle anderen schauen im Browser zu.': 'Send your friends the <b>invite link</b>. With K-Toolz they stream along, everyone else watches in the browser.',
   '<br><span style="opacity:.8">⏸ Dein Stream ist gerade aus – die anderen sehen dich als pausiert. Starte ihn, um wieder gesehen zu werden.</span>': '<br><span style="opacity:.8">⏸ Your stream is currently off – the others see you as paused. Start it to be seen again.</span>',
-  'Noch allein hier – teile Code oder Link.': 'Alone here so far – share the code or link.',
+  'Noch allein hier – teile den Einladungslink.': 'Alone here so far – share the invite link.',
   '(du)': '(you)',
   '· ⏸ pausiert': '· ⏸ paused',
   'Spieler': 'Player',
@@ -2252,9 +2271,6 @@ const I18N_EN = {
   "Ganzer": "Whole",
   "oder gezielt ein": "or a specific",
   "– dann landet nur dieses Fenster im Stream (auch im Vollbild). Läuft das Spiel noch nicht, erst starten, dann ↻.": "– then only this window ends up in the stream (in fullscreen too). If the game is not running yet, start it first, then ↻.",
-  "Freunde mit K-Toolz brauchen nur den": "Friends with K-Toolz only need the",
-  "· der": "· the",
-  "ist für Zuschauer im Browser (auch iPhone).": "is for viewers in the browser (iPhone too).",
   "Die Gruppen-Vermittlung läuft über ein kleines PHP-Skript. Es wird mit K-Toolz mitgeliefert (": "The group brokering runs through a small PHP script. It ships with K-Toolz (",
   "im Installationsordner) – lege es auf einen beliebigen PHP-Webspace und trage hier die Adresse ein. Leer = Standard-Server. Der Video-Traffic läuft nie über diesen Server.": "in the installation folder) – put it on any PHP web space and enter the address here. Empty = default server. The video traffic never goes through this server.",
   "Startet/stoppt die Freigabe von überall –": "Starts/stops sharing from anywhere –",
@@ -5622,7 +5638,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       // Box auf (streamInfo, ~350px!) und die Stream-Sektion wird umsortiert -
       // beides schiebt sonst den Klickpunkt des Nutzers weg. Darum die Anker-
       // Position VOR allen Aenderungen messen und am ENDE exakt ausgleichen.
-      const _cAnchor = _groupBusy ? document.getElementById('groupIdleBox') : null
+      const _cAnchor = _groupBusy ? document.getElementById(_groupJoinMode ? 'groupIdleBox' : 'groupStartSteps') : null
       const _cScroller = _cAnchor ? document.getElementById('settingsView') : null
       const _cBefore = (_cAnchor && _cScroller) ? _cAnchor.getBoundingClientRect().top : null
       // Live-Indikator im Header (immer sichtbar, solange der Stream läuft)
@@ -5721,7 +5737,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       // der Router noch geprueft wird -> das erste Bild soll sofort kommen.
       _streamPort = st.port || _streamPort
       _streamActive = on
-      updateInviteRow()   // "Freunde dazuholen" nur am laufenden Stream (und ohne aktive Gruppe)
+      updateGroupButtons()   // Startknoepfe, Einladungslink und "Zur Gruppe machen" an den Zustand anpassen
       refreshStreamPreview()
       // Gesamt-Ausgleich (siehe Funktionsanfang): Anker exakt dorthin zurueck-
       // scrollen, wo er vor SAEMTLICHEN Layout-Aenderungen dieses Renderings war.
@@ -5861,7 +5877,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       // bad-key im laufenden Betrieb: Server erkennt den Mitgliedsschluessel nicht -> einmal Hinweis
       if (st && st.active && st.keyError === true) { if (!_groupKeyErrShown) { _groupKeyErrShown = true; groupErrorToast({ error: 'bad-key' }) } }
       else _groupKeyErrShown = false
-      updateInviteRow()
+      updateGroupButtons()
       renderLanGroups()
       const idle = document.getElementById('groupIdleBox'), active = document.getElementById('groupActiveBox')
       if (!idle || !active) return
@@ -5886,8 +5902,8 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       // am eigenen Streamen - das dem Nutzer auch sagen.
       const pauseNote = _streamActive ? '' : window.tr('<br><span style="opacity:.8">⏸ Dein Stream ist gerade aus – die anderen sehen dich als pausiert. Starte ihn, um wieder gesehen zu werden.</span>')
       document.getElementById('groupRoleHint').innerHTML =
-        window.tr('Gib den <b>Code</b> an Freunde mit K-Toolz weiter oder teile den <b>Link</b> mit Zuschauern. Die Gruppe bleibt bestehen, egal wer kommt oder geht.') + pauseNote
-      document.getElementById('groupCode').value = st.code || ''
+        window.tr('Schick deinen Freunden den <b>Einladungslink</b>. Mit K-Toolz streamen sie mit, alle anderen schauen im Browser zu.') + pauseNote
+      document.getElementById('groupCode').textContent = st.code || ''
       document.getElementById('groupLink').value = st.link || ''
       const el = document.getElementById('groupMemberList')
       el.innerHTML = (st.members || []).map((m) => {
@@ -5895,7 +5911,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         const pause = m.streaming === false ? ' <span style="opacity:.6">' + window.tr('· ⏸ pausiert') + '</span>' : ''
         return '<div style="display:flex; align-items:center; gap:8px; padding:8px 10px; background:rgba(255,255,255,.05); border-radius:8px; margin-bottom:6px; font-size:13px">'
           + '<span style="flex:1">' + escHtml(m.name || window.tr('Spieler')) + you + pause + '</span></div>'
-      }).join('') || ('<p class="settings-hint" style="margin:0">' + window.tr('Noch allein hier – teile Code oder Link.') + '</p>')
+      }).join('') || ('<p class="settings-hint" style="margin:0">' + window.tr('Noch allein hier – teile den Einladungslink.') + '</p>')
     }
     // Waehrend "Gruppe starten"/"Beitreten" laeuft ggf. der automatische Stream-Start
     // inkl. Router-Pruefung (einige Sekunden). Die Knoepfe weichen dabei AN ORT UND
@@ -5908,7 +5924,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     let _groupBusy = false, _groupBusySince = 0, _groupStepTimer = null, _groupJoinMode = false
     const groupSleep = (ms) => new Promise((r) => setTimeout(r, ms))
     function groupStepsRender(state) {   // state: 'run' | 'done' | 'fail'
-      const box = document.getElementById('groupSetupSteps')
+      const box = document.getElementById(_groupJoinMode ? 'groupSetupSteps' : 'groupStartSteps')
       if (!box) return
       const spin = '<span class="group-spinner" style="width:11px; height:11px; border-width:2px"></span>'
       const ok = '<span style="color:#4ade80; font-weight:700">✓</span>'
@@ -5940,29 +5956,31 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     }
     function groupSetBusy(busy, which) {
       _groupBusy = busy
-      const bStart = document.getElementById('groupStartBtn')   // existiert seit dem Umbau nicht mehr (defensiv belassen)
+      const bStart = document.getElementById('groupStartBtn')
       const bJoin = document.getElementById('groupJoinBtn')
       const bInvite = document.getElementById('inviteFriendsBtn')
       const inp = document.getElementById('groupJoinInput')
-      const steps = document.getElementById('groupSetupSteps')
-      if (bStart) { bStart.disabled = busy; if (!busy) bStart.textContent = window.tr('Gruppe starten') }
-      if (bInvite) bInvite.disabled = busy
-      if (bJoin) { bJoin.disabled = busy; if (!busy) bJoin.textContent = window.tr('Beitreten') }
-      if (inp) inp.disabled = busy
+      const alleSteps = ['groupSetupSteps', 'groupStartSteps'].map((id) => document.getElementById(id))
+      bStart.disabled = busy; if (!busy) bStart.textContent = window.tr('👥 Gruppe starten')
+      bInvite.disabled = busy
+      bJoin.disabled = busy; if (!busy) bJoin.textContent = window.tr('Beitreten')
+      inp.disabled = busy
       clearInterval(_groupStepTimer); _groupStepTimer = null
       if (busy) {
         _groupBusySince = Date.now()
         _groupJoinMode = which === 'join'
-        const btn = which === 'join' ? bJoin : bStart
-        if (btn) btn.innerHTML = '<span class="group-spinner" style="width:12px; height:12px; border-width:2px"></span> ' + window.tr('Wird eingerichtet…')
-        if (steps) steps.style.display = 'block'
+        const steps = alleSteps[_groupJoinMode ? 0 : 1]
+        const btn = _groupJoinMode ? bJoin : bStart
+        btn.innerHTML = '<span class="group-spinner" style="width:12px; height:12px; border-width:2px"></span> ' + window.tr('Wird eingerichtet…')
+        steps.style.display = 'block'
         groupStepsRender('run')
         _groupStepTimer = setInterval(() => groupStepsRender('run'), 300)   // Schritte folgen dem ECHTEN Fortschritt
       } else {
-        if (steps) steps.style.display = 'none'
+        alleSteps.forEach((x) => { x.style.display = 'none' })
         // Gemerkter Link-Beitritt (kam waehrend der Einrichtung): jetzt nachholen.
         if (_deepJoinQueued) { const c = _deepJoinQueued; _deepJoinQueued = null; setTimeout(() => runDeepJoin(c), 0) }
       }
+      updateGroupButtons()
     }
     // Laeuft der Stream schon (z. B. zweiter Gruppenstart), waere alles in
     // Millisekunden vorbei - Mindestdauer, damit die Haken sichtbar sind.
@@ -5970,35 +5988,17 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const rest = 700 - (Date.now() - _groupBusySince)
       if (rest > 0) await groupSleep(rest)
     }
-    // Abschluss: alle Haken zeigen, kurz stehen lassen, DANN zum Ergebnis wechseln
-    // und sanft zur Code+Link-Zeile scrollen. WICHTIG (Ursache des frueheren
-    // "Sprungs nach oben"): scrollIntoView startete, WAEHREND drei Layout-Wechsel
-    // liefen (Schrittliste weg, aktive Box rein, ggf. Live-Umsortierung) - dabei
-    // schrumpfte der Scrollbereich kurz, der Browser klemmte die Position ab bzw.
-    // brach den Smooth-Scroll ab. Darum: erst ALLE Layout-Aenderungen anwenden,
-    // zwei Frames auf stabiles Layout warten, dann die Zielposition SELBST
-    // berechnen und den Einstellungs-Scroller gezielt fahren.
+    // Abschluss: alle Haken zeigen, kurz stehen lassen, DANN zum Ergebnis wechseln:
+    // die Stream-Sektion mit Vorschau und Einladungslink. Gescrollt wird erst nach allen
+    // Layout-Aenderungen (scrollToStreamSection wartet zwei Frames), sonst klemmt der
+    // Browser die Position ab.
     async function groupFinishSequence(st) {
       clearInterval(_groupStepTimer); _groupStepTimer = null
       groupStepsRender('done')
       await groupSleep(900)
       groupSetBusy(false)
       renderGroupState(st)
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
-      const row = document.getElementById('groupCodeRow')
-      const scroller = document.getElementById('settingsView')
-      if (row && scroller) {
-        const rRect = row.getBoundingClientRect(), sRect = scroller.getBoundingClientRect()
-        const target = scroller.scrollTop + (rRect.top - sRect.top) - scroller.clientHeight / 2 + rRect.height / 2
-        scroller.scrollTo({ top: Math.max(0, target), behavior: 'smooth' })
-        row.classList.remove('group-highlight'); void row.offsetWidth; row.classList.add('group-highlight')
-      }
-      // Code erst NACH dem Scroll markieren - ein sofortiger Fokus konkurriert
-      // mit dem laufenden Smooth-Scroll und kann ihn abbrechen.
-      setTimeout(() => {
-        const codeEl = document.getElementById('groupCode')
-        if (codeEl && codeEl.value) { codeEl.focus({ preventScroll: true }); codeEl.select() }
-      }, 650)
+      await scrollToStreamSection()
     }
     async function groupFailSequence(st) {
       clearInterval(_groupStepTimer); _groupStepTimer = null
@@ -6009,6 +6009,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     }
     function groupErrorToast(st) {
       const e = st && st.error
+      if (e === 'abgebrochen') return   // Nutzer hat den Stream waehrend der Einrichtung selbst gestoppt
       if (e === 'no-encoder') streamToast(window.tr('⚠️ Streaming braucht eine GPU mit Video-Encoder (NVIDIA, AMD oder Intel).'))
       else if (e === 'stream-start-failed') streamToast(window.tr('❌ Dein Stream konnte nicht gestartet werden – prüfe den Stream-Bereich oben.'))
       else if (e === 'bad-code') streamToast(window.tr('❌ Das sieht nicht wie ein Gruppen-Code oder -Link aus (Code: 10 Zeichen, z. B. TG7KP2MX4Q).'))
@@ -6022,23 +6023,40 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       else if (e === 'relay-unreachable') streamToast(window.tr('❌ Vermittlungs-Server nicht erreichbar – Internet prüfen (oder die Skript-URL unter „Eigener Vermittlungs-Server").'))
       else streamToast(window.tr('❌ Das hat nicht geklappt – bitte nochmal versuchen.'))
     }
-    // "Freunde dazuholen" am LAUFENDEN Stream: erstellt die Gruppe (der Stream
-    // laeuft schon -> geht in Sekunden, kein Schritte-Flow noetig) und kopiert
-    // sofort den Einladungslink - ein Klick, fertig zum Verschicken.
-    function updateInviteRow() {
-      const row = document.getElementById('streamGroupInvite')
-      if (row) row.style.display = (_streamActive && !_groupActive) ? 'flex' : 'none'
+    // Ein Zustand -> genau die passenden Bedienelemente:
+    //   nichts laeuft          "Stream starten" + "Gruppe starten"
+    //   Stream ohne Gruppe     "Stream stoppen", Link, "Zur Gruppe machen"
+    //   Gruppe, Stream laeuft  "Stream stoppen", Einladungslink oben beim Stream
+    //   Gruppe, Stream aus     "Stream starten", Einladungslink in der Gruppen-Sektion
+    function updateGroupButtons() {
+      const zeig = (id, an, art) => { document.getElementById(id).style.display = an ? art : 'none' }
+      const gruendet = _groupBusy && !_groupJoinMode
+      zeig('groupStartCol', !_groupActive && !_streamActive, 'block')
+      zeig('streamStartHint', !_groupActive && !_streamActive, 'block')
+      zeig('streamGroupInvite', _streamActive && !_groupActive && !gruendet, 'flex')
+      zeig('groupLinkRow', _groupActive && !_streamActive, 'flex')
+      document.getElementById('streamLinkLabel').textContent = window.tr(_groupActive ? 'Einladungslink' : 'Link')
+      document.getElementById('groupSectionLabel').textContent = window.tr(_groupActive ? 'Deine Gruppe' : 'Gruppe beitreten')
     }
-    async function inviteFriendsClick() {
-      if (_groupBusy) return
-      const btn = document.getElementById('inviteFriendsBtn')
-      if (btn) { btn.disabled = true; btn.innerHTML = '<span class="group-spinner" style="width:12px; height:12px; border-width:2px"></span> ' + window.tr('Wird eingerichtet…') }
+    // Einladungslink kopieren und das Ergebnis ehrlich melden: ohne Fensterfokus lehnt der
+    // Browserkern das Kopieren ab - dann steht der Link da, gilt aber nicht als kopiert.
+    async function groupInviteCopied(st) {
+      const link = st && st.link
+      const ok = link ? await navigator.clipboard.writeText(link).then(() => true, () => false) : false
+      if (ok) flashCopied(true)
+      streamToast(window.tr(ok ? '✅ Gruppe erstellt – Einladungslink kopiert! Schick ihn deinen Freunden.' : '✅ Gruppe erstellt – schick den Einladungslink jetzt deinen Freunden.'))
+    }
+    // "Gruppe starten" (nichts laeuft) und "Zur Gruppe machen" (Stream laeuft): die Shell startet
+    // bei Bedarf den Stream mit der oben gewaehlten Quelle, wartet die Router-Phase ab und legt
+    // die Gruppe an.
+    async function groupStartClick() {
+      if (_groupBusy || _groupActive) return
+      groupSetBusy(true, 'start')
       const st = await ipcRenderer.invoke('group-start').catch(() => null)
-      if (btn) { btn.disabled = false; btn.innerHTML = window.tr('👥 Freunde dazuholen') }
-      if (!st || !st.active) { groupErrorToast(st); return }
-      renderGroupState(st)
-      if (st.link) navigator.clipboard.writeText(st.link).catch(() => {})
-      streamToast(window.tr('✅ Gruppe erstellt – Einladungslink kopiert! Schick ihn deinen Freunden.'))
+      if (!st || !st.active) { await groupFailSequence(st); return }
+      await groupBusyMinTime()
+      await groupFinishSequence(st)
+      await groupInviteCopied(st)
     }
     // LAN-Erkennung: main.js meldet fremde Gruppen im eigenen Netz (UDP-Beacon).
     // Solange man selbst in keiner Gruppe ist, erscheint ein proaktiver Hinweis
@@ -6083,8 +6101,6 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     function runDeepJoin(code) {
       showSettings('stream')
       if (_groupActive) { streamToast(window.tr('ℹ️ Du bist bereits in einer Gruppe – erst die aktuelle verlassen.')); return }
-      const det = document.getElementById('groupJoinDetails')
-      if (det) det.open = true
       const input = document.getElementById('groupJoinInput')
       if (input) input.value = code
       groupJoinClick({ fromLink: true })   // Link-Beitritt: IMMER mit Bestaetigung in der App
@@ -6241,12 +6257,13 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       }
       await groupBusyMinTime()
       if (!st || !st.active) { await groupFailSequence(st); return }
-      // Die Eingabe bewusst NICHT leeren: nach einem Stream-Stopp ist der
+      // Eigener Stream-Link eingegeben: die Shell hat daraus eine neue Gruppe gemacht.
+      if (st.created) input.value = ''
+      // Sonst die Eingabe bewusst NICHT leeren: nach dem Verlassen ist der
       // Wiederbeitritt damit ein einziger Klick (Code merkt sich main.js zusaetzlich).
+      // Der Abschluss holt die Vorschau in den Blick - man sieht sofort, was live geht.
       await groupFinishSequence(st)
-      // Der Beitritt hat den eigenen Stream mitgestartet - die Vorschau in den
-      // Blick holen, damit man sofort sieht, was live geht.
-      scrollToStreamSection()
+      if (st.created) await groupInviteCopied(st)
     }
     async function groupLeaveClick() {
       try {
@@ -6344,11 +6361,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     function shareStream(target) {
       const link = document.getElementById('streamLink').value
       if (_streamOpening || !link) { streamToast(window.tr('⏳ Link wird noch vorbereitet – gleich ist er da.')); return }
-      const msg = window.tr('Schau bei meinem Live-Stream zu: ') + link
+      const msg = window.tr(_groupActive ? 'Komm in meine Stream-Gruppe: ' : 'Schau bei meinem Live-Stream zu: ') + link
       const shell = require('electron').shell
       if (target === 'whatsapp') shell.openExternal('https://wa.me/?text=' + encodeURIComponent(msg))
-      else if (target === 'telegram') shell.openExternal('https://t.me/share/url?url=' + encodeURIComponent(link) + '&text=' + encodeURIComponent(window.tr('Schau bei meinem Live-Stream zu')))
-      else if (target === 'email') shell.openExternal('mailto:?subject=' + encodeURIComponent(window.tr('Mein Live-Stream')) + '&body=' + encodeURIComponent(msg))
+      else if (target === 'telegram') shell.openExternal('https://t.me/share/url?url=' + encodeURIComponent(link) + '&text=' + encodeURIComponent(window.tr(_groupActive ? 'Komm in meine Stream-Gruppe' : 'Schau bei meinem Live-Stream zu')))
+      else if (target === 'email') shell.openExternal('mailto:?subject=' + encodeURIComponent(window.tr(_groupActive ? 'Meine Stream-Gruppe' : 'Mein Live-Stream')) + '&body=' + encodeURIComponent(msg))
       else if (target === 'discord') {
         // Discord kennt keinen Teilen-Link -> Link kopieren + Discord öffnen, Nutzer fügt ein
         navigator.clipboard.writeText(link).catch(() => {})
@@ -6532,7 +6549,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     // Vermittlungs-Registrierung fuer den schoenen Link ist async).
     ipcRenderer.on('copy-stream-link', (e, link) => {
       if (!link) return
-      navigator.clipboard.writeText(link).then(() => { flashCopied(true); streamToast(window.tr('📋 Stream-Link kopiert – einfach an Freunde schicken.')) }).catch(() => {})
+      navigator.clipboard.writeText(link).then(() => { flashCopied(true); streamToast(window.tr(_groupActive ? '📋 Einladungslink kopiert – einfach an Freunde schicken.' : '📋 Stream-Link kopiert – einfach an Freunde schicken.')) }).catch(() => {})
     })
     // Einmalige Stream-Statistik nach dem Beenden (main.js sammelt waehrend des
     // Streams: Dauer, Zuschauer-Spitze/-Gesamt, encodierte Datenmenge, Wechsel).

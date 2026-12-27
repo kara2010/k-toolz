@@ -3639,16 +3639,22 @@ static std::string bcShareUrl() {
     return "";
 }
 // Gruppe lokal uebernehmen (nach erfolgreichem update) + Heartbeat/LAN-Beacon.
+static bool g_lanAnkuendigen = true;   // nur der Selbsttest schaltet das ab (sonst meldete er seine Testgruppe an andere PCs im Netz)
 static json groupAdopt(const std::string& code, const json& members) {
     { GROUP_LOCK; g_group = { {"code", code}, {"members", members.is_array() ? members : json::array()}, {"relayFails", 0} }; }
     settingsAendern([&](json& s) { s["groupLastCode"] = code; });
     g_lastCodeAlive = true;
     uiTimer(TIMER_GROUP, 8000);
-    lulan::beaconStart(code, groupDisplayName(), groupMemberId());   // eigene Gruppe im LAN bewerben
+    if (g_lanAnkuendigen) lulan::beaconStart(code, groupDisplayName(), groupMemberId());   // eigene Gruppe im LAN bewerben
+    bcLogStream("gruppe: aktiv, Mitglieder " + std::to_string(members.is_array() ? members.size() : 0));   // ohne Code (steht sonst im Klartext im Protokoll)
     groupPushState();
     std::string su = bcShareUrl(); if (!su.empty() && bcActive()) { bcSet("link", su); bcPushState(); }
     return groupPublicState();
 }
+// Gehoert der Code zum EIGENEN Einzelstream (laufend oder zuletzt)? Dann darf er nicht als Gruppenraum
+// dienen: derselbe Raumeintrag bekaeme abwechselnd den Einzelstream- und den Gruppenschluessel, und der
+// Stream-Stopp meldet sich aus diesem Raum ab. Die Eingabe bedeutet "Gruppe gruenden".
+static bool eigenerEinzelcode(const std::string& code) { BC_LOCK; return !code.empty() && (code == g_watchCode || code == g_prevWatchCode); }
 // Beitritts-Kern (Code ist bereits validiert, eigener Stream laeuft): Vermittlung updaten,
 // Gruppe uebernehmen, Heartbeat/LAN-Beacon starten. Genutzt vom IPC-Handler "group-join"
 // UND vom Auto-Join des Router-Threads (zweiter eigener PC im selben Netz).
@@ -3672,6 +3678,7 @@ static json groupStart() {
         if (!bcActive()) return { {"active", false}, {"error", "stream-start-failed"} };
     }
     for (int i = 0; i < 40 && bcActive() && bcBool("opening", true); ++i) Sleep(500);   // Router-Phase abwarten (linkV4/V6!)
+    if (!bcActive()) return { {"active", false}, {"error", "abgebrochen"} };   // waehrend der Einrichtung gestoppt: keine Gruppe ohne Stream anlegen
     json empty = json::object();
     json c = groupRelay("create", { {"len", "10"} }, &empty);   // 10-Zeichen-Code anfordern (aeltere Vermittlungen liefern weiter 6)
     std::string code = (c.is_object() && c.contains("code") && c["code"].is_string()) ? c["code"].get<std::string>() : "";
@@ -3741,9 +3748,11 @@ static void bcRegisterWatchLink() {
     json r = groupRelay("update", { {"code", code} }, &self);
     if (!relayOk(r)) { bcLogStream("watch-link: Registrierung fehlgeschlagen (" + relayErr(r) + ") -> IP-Link bleibt"); return; }
     bool ok;
-    { BC_LOCK; ok = g_bcGen.load() == gen && jv(g_bcState, "active", false); if (ok) { g_watchCode = code; g_bcState["link"] = streamShareUrl() + "?s=" + code; } }
+    { BC_LOCK; ok = g_bcGen.load() == gen && jv(g_bcState, "active", false); if (ok) g_watchCode = code; }
     if (!ok) { json leave = groupLeaveBody(); groupRelay("leave", { {"code", code} }, &leave); return; }
-    bcLogStream("watch-link: " + bcStr("link"));
+    // In einer Gruppe bleibt der Gruppenlink DER Link (vorher stand nach einem Stream-Neustart kurz der Einzellink da).
+    std::string su = bcShareUrl(); if (!su.empty()) bcSetIfGen(gen, { {"link", su} });
+    bcLogStream("watch-link: " + streamShareUrl() + "?s=" + code);
     uiTimer(TIMER_WATCH, 20000);
     bcPushState();
 }
@@ -7735,12 +7744,19 @@ static json handleChannel(const std::string& channel, const json& args) {
             relayGewechselt = true;
             bcLogStream("gruppe: Vermittlung aus dem Link uebernommen: " + linkRelay);
         }
+        if (linkRelay.empty() && eigenerEinzelcode(code)) {   // eigener Stream-Link im Beitrittsfeld -> richtige Gruppe gruenden
+            bcLogStream("gruppe: eigener Stream-Link eingegeben -> neue Gruppe");
+            json st = groupStart();
+            if (jv(st, "active", false)) st["created"] = true;   // die UI meldet "erstellt" und kopiert den Einladungslink
+            return st;
+        }
         auto zurueck = [&]() { if (relayGewechselt) settingsAendern([&](json& s) { if (oldRelay.empty()) s.erase("groupRelayUrl"); else s["groupRelayUrl"] = oldRelay; }); };
         if (!bcActive()) {
             startBroadcast();
             if (!bcActive()) { zurueck(); return { {"active", false}, {"error", "stream-start-failed"} }; }
         }
         for (int i = 0; i < 40 && bcActive() && bcBool("opening", true); ++i) Sleep(500);
+        if (!bcActive()) { zurueck(); return { {"active", false}, {"error", "abgebrochen"} }; }   // waehrend der Einrichtung gestoppt
         json st = groupJoinCode(code);
         if (!(st.is_object() && st.contains("active") && st["active"] == true)) zurueck();   // fehlgeschlagen -> alter Server
         return st;
@@ -8900,6 +8916,59 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
         return 0;
+    }
+    for (int i = 1; i + 1 < argc; ++i) if (wcscmp(argv[i], L"--test-gruppe") == 0) {
+        // Gruppenablauf gegen eine LOKALE Vermittlung (Adresse als Argument, php -S). Der Stream wird nur
+        // als Zustand vorgegeben - keine Aufnahme, kein Relay, keine Portfreigabe, keine LAN-Ankuendigung.
+        g_lanAnkuendigen = false;
+        std::string url = narrow(argv[i + 1]), s; int fehl = 0;
+        settingsAendern([&](json& e) { e["groupRelayUrl"] = url; });
+        auto pruef = [&](const char* name, bool b) { if (!b) ++fehl; s += std::string(b ? "OK   " : "FEHL ") + name + "\n"; };
+        auto stream = [&](bool an, bool opening) { BC_LOCK; ++g_bcGen; g_bcState = an
+            ? json{ {"active", true}, {"opening", opening}, {"link", ""}, {"linkV4", "http://203.0.113.7:8787/"}, {"linkV6", ""} } : json{ {"active", false} }; };
+        auto mitglied = [&](const std::string& code) { json l = groupRelay("list", { {"code", code} }, nullptr); return relayOk(l) && jv(l, "members", json::array()).size() == 1; };
+        auto link = [&]() { return bcStr("link"); };
+        stream(true, false); bcRegisterWatchLink();
+        std::string einzel = bcWatchCode();
+        pruef("Einzelstream registriert, Link zeigt darauf", einzel.size() == 10 && link().find("stream.php?s=" + einzel) != std::string::npos);
+        // eigener Link im Beitrittsfeld
+        json st = handleChannel("group-join", json::array({ link() }));
+        std::string gr = groupCode();
+        pruef("eigener Stream-Link -> neue Gruppe mit eigenem Code", jv(st, "active", false) && jv(st, "created", false) && gr.size() == 10 && gr != einzel);
+        pruef("Link ist jetzt der Einladungslink", link().find("gruppe.php?code=" + gr) != std::string::npos && jv(st, "link", "") == link());
+        pruef("Einzelstream-Raum bleibt fuer laufende Zuschauer", mitglied(einzel) && mitglied(gr));
+        pruef("zweiter Beitritt abgelehnt", jv(handleChannel("group-join", json::array({ gr })), "error", "") == "already-in-group");
+        // Stream-Stopp: Gruppe bleibt, Einzelraum weg
+        bcUnregisterWatchLink(true); stream(false, false); groupTickOnce();
+        pruef("Stream-Stopp: Gruppe bleibt, Einzelraum ist weg", groupIsActive() && mitglied(gr) && !mitglied(einzel));
+        // Neustart in der Gruppe: Einladungslink bleibt der Link
+        stream(true, false); bcRegisterWatchLink();
+        pruef("Neustart in der Gruppe: Link bleibt der Einladungslink", bcHasWatchCode() && link().find("gruppe.php?code=" + gr) != std::string::npos);
+        groupLeave(true, 3000);
+        pruef("Verlassen: Link ist wieder der Stream-Link", !groupIsActive() && link().find("stream.php?s=" + bcWatchCode()) != std::string::npos && !mitglied(gr));
+        // Knopf "Gruppe starten" / "Zur Gruppe machen" bei laufendem Stream
+        json g2 = handleChannel("group-start", json::array());
+        std::string c2 = groupCode();
+        pruef("Gruppe starten am laufenden Stream", jv(g2, "active", false) && c2 != bcWatchCode() && mitglied(c2));
+        groupLeave(true, 3000);
+        // Abbruch waehrend der Einrichtung
+        for (bool beitritt : { false, true }) {
+            stream(true, true);
+            std::thread t = fadenStart([&]() { Sleep(700); stream(false, false); });
+            json a = beitritt ? handleChannel("group-join", json::array({ "ZZZZZZZZZZ" })) : handleChannel("group-start", json::array());
+            t.join();
+            pruef(beitritt ? "Beitritt waehrend der Einrichtung gestoppt" : "Gruenden waehrend der Einrichtung gestoppt", jv(a, "error", "") == "abgebrochen" && !groupIsActive());
+        }
+        // fremder Code weiterhin Beitritt
+        stream(true, false);
+        json leer = json::object(), c = groupRelay("create", { {"len", "10"} }, &leer);
+        json b = handleChannel("group-join", json::array({ jv(c, "code", "") }));
+        pruef("fremder Code: normaler Beitritt", jv(b, "active", false) && !jv(b, "created", false) && groupCode() == jv(c, "code", "?"));
+        groupLeave(true, 3000); bcUnregisterWatchLink(true); stream(false, false);
+        s += "Fehler: " + std::to_string(fehl) + "\n";
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        writeFile(std::wstring(tmp) + L"\\k-toolz-test.txt", s);
+        return fehl ? 1 : 0;
     }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-upnp") == 0) {
         WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
