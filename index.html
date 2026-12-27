@@ -787,14 +787,14 @@
                 <ol class="obs-schritte">
                   <li>Öffne in OBS „Einstellungen → Stream“ und trage ein:
                     <div class="obs-werte">
-                      <span>Plattform</span><b>WHIP</b>
+                      <span>Plattform</span><b>WHIP (weit unten in der Liste, zuerst auswählen)</b>
                       <span>Server</span><div><input type="text" id="obsUrl" class="sort-select" readonly aria-label="Server"><button class="btn-browse" onclick="obsKopieren('url', this)">Kopieren</button></div>
                       <span>Bearer Token</span><div><input type="password" id="obsToken" class="sort-select" readonly autocomplete="off" aria-label="Bearer Token"><button class="btn-browse" onclick="obsKopieren('token', this)">Kopieren</button></div>
                     </div>
                   </li>
                   <li>Wechsle in OBS zu „Ausgabe“ und stelle ein:
                     <div class="obs-werte">
-                      <span>Ausgabemodus</span><b>Erweitert</b>
+                      <span>Ausgabemodus</span><b>Erweitert, dann Reiter „Stream“</b>
                       <span>Videokodierer</span><b>ein Eintrag mit H.264</b>
                       <span>Bitrate</span><b>8000 Kbps (reicht für Full HD)</b>
                       <span>Keyframeintervall</span><b>1</b>
@@ -811,6 +811,7 @@
                 </ol>
                 <div class="obs-kopf">Wenn etwas nicht klappt</div>
                 <ul class="obs-schritte">
+                  <li><b>OBS meldet „URL und Streamschlüssel fehlen“</b><br>In OBS ist noch kein Server eingetragen. Klicke dort auf „Einstellungen öffnen“ und trage Plattform, Server und Bearer Token aus Schritt 1 ein.</li>
                   <li><b>OBS meldet „Verbindung fehlgeschlagen“</b><br>Läuft K-Toolz, und ist als Quelle OBS Studio gewählt? Dann kopiere Server und Bearer Token noch einmal nach OBS.</li>
                   <li><b>Kein Ton</b><br>Deine Freunde hören, was im Audiomixer von OBS ausschlägt.</li>
                   <li><b>Der Stream ruckelt bei mehreren Zuschauern</b><br>Senke die Bitrate in OBS. Jeder Zuschauer bekommt das Bild direkt von deinem PC, die Bitrate fällt also pro Zuschauer einmal an.</li>
@@ -2126,6 +2127,12 @@ const I18N_EN = {
   'IPv6 erzwingen (zum Testen)': 'Force IPv6 (for testing)',
   'Verbindung verschlüsseln (HTTPS)': 'Encrypt the connection (HTTPS)',
   'Verschlüsselt den Verbindungsaufbau zu deinem PC mit einem kostenlosen Zertifikat von Let\'s Encrypt – Bild und Ton sind ohnehin immer verschlüsselt. Für die Prüfung öffnet K-Toolz beim Streamstart kurz Port 80 am Router. Klappt das nicht, läuft der Stream unverschlüsselt weiter, und K-Toolz zeigt den Grund an. Let\'s Encrypt erhält dabei deine öffentliche IP-Adresse; jedes ausgestellte Zertifikat steht mit dieser Adresse dauerhaft in öffentlichen Listen. Bekommt dein Anschluss eine neue IP-Adresse, lässt K-Toolz das alte Zertifikat widerrufen.': 'Encrypts the connection setup to your PC with a free certificate from Let\'s Encrypt – video and audio are always encrypted anyway. For the check, K-Toolz briefly opens port 80 on your router when the stream starts. If that fails, the stream keeps running unencrypted and K-Toolz shows the reason. Let\'s Encrypt receives your public IP address; every certificate issued is permanently listed in public logs with that address. If your connection gets a new IP address, K-Toolz has the old certificate revoked.',
+  'WHIP (weit unten in der Liste, zuerst auswählen)': 'WHIP (near the end of the list, select it first)',
+  'Erweitert, dann Reiter „Stream“': 'Advanced, then the “Streaming” tab',
+  'Zuerst OBS einrichten': 'Set up OBS first',
+  'Das ist nur beim ersten Mal nötig. Folge der Anleitung hier auf der Seite, danach genügt in OBS ein Klick auf „Stream starten“.': 'You only need to do this once. Follow the guide on this page, after that one click on “Start Streaming” in OBS is enough.',
+  'OBS meldet „URL und Streamschlüssel fehlen“': 'OBS says “URL and Stream Key are missing”',
+  'In OBS ist noch kein Server eingetragen. Klicke dort auf „Einstellungen öffnen“ und trage Plattform, Server und Bearer Token aus Schritt 1 ein.': 'No server has been entered in OBS yet. Click “Open Settings” there and enter the service, server and bearer token from step 1.',
   "Let's Encrypt ist ein eigenständiger, kostenloser Dienst. K-Toolz gehört nicht dazu und wird von Let's Encrypt weder unterstützt noch empfohlen.": "Let's Encrypt is an independent, free service. K-Toolz is not affiliated with, sponsored or endorsed by Let's Encrypt.",
   "— kostenlose Zertifikate für verschlüsselte Stream-Verbindungen (optional) · eigenständiger Dienst, nicht mit K-Toolz verbunden ·": "— free certificates for encrypted stream connections (optional) · independent service, not affiliated with K-Toolz ·",
   '  ·  ⏳ Verschlüsselung wird eingerichtet…': '  ·  ⏳ Setting up encryption…',
@@ -6848,6 +6855,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       if (!_obsAufgeklappt) { _obsAufgeklappt = true; document.getElementById('obsAnleitung').open = !eingerichtet }   // danach bestimmt der Nutzer
       const l = _obs.live, setze = (id, t) => { const e = document.getElementById(id); if (e.textContent !== t) e.textContent = t }
       const T = _obs.belegt && !live ? ['halt', 'OBS kann sich nicht verbinden', 'Ein anderes Programm belegt den Anschluss 8890, auf dem K-Toolz auf OBS wartet. Beende es und klicke dann oben auf ↻.']
+        : !eingerichtet && phase !== 'da' && phase !== 'weg' ? ['warte', 'Zuerst OBS einrichten', 'Das ist nur beim ersten Mal nötig. Folge der Anleitung hier auf der Seite, danach genügt in OBS ein Klick auf „Stream starten“.']
         : phase === 'aus' ? ['', 'Bereit', 'Klick einfach in OBS auf „Stream starten“. Hier musst du nichts weiter tun.']
         : phase === 'da' ? ['gut', 'Stream läuft', '']
         : phase === 'weg' ? ['warte', 'OBS sendet nicht mehr', '']
