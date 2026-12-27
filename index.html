@@ -837,6 +837,48 @@
             </details>
           </div>
 
+          <!-- Mikrofon (freigegebener Entwurf): Standard aus, Einzelheiten erst wenn eingeschaltet -->
+          <div class="form-group stream-sec">
+            <label>Mikrofon</label>
+            <div class="setting-toggle-row">
+              <span class="setting-toggle-label">🎙️ Mikrofon mitsenden</span>
+              <label class="switch"><input type="checkbox" id="setStreamMic" aria-label="Mikrofon mitsenden" onchange="onMicToggle(this.checked)"><span class="switch-slider"></span></label>
+            </div>
+            <p class="settings-hint" style="margin-top:0">Zuschauer hören deine Stimme zusammen mit dem Spielton. Standard aus.</p>
+            <div id="micMehr" style="display:none">
+              <div class="osd-field">
+                <span class="osd-field-label">Gerät</span>
+                <select id="setMicDevice" class="sort-select" style="flex:1; min-width:0" aria-label="Mikrofon auswählen" onchange="micSpeichern({ streamMicDevice: this.value })"></select>
+                <button class="btn-browse" onclick="loadMics()" title="Liste aktualisieren">↻</button>
+              </div>
+              <div class="osd-field">
+                <span class="osd-field-label">Lautstärke</span>
+                <input type="range" id="setMicVolume" min="0" max="200" step="5" value="100" aria-label="Mikrofon-Lautstärke" oninput="onMicVolume()">
+                <span class="osd-field-val" id="micVolumeVal">100 %</span>
+              </div>
+              <div class="osd-field">
+                <span class="osd-field-label">Pegel</span>
+                <div class="mic-pegel"><i id="micPegel"></i></div>
+                <button class="btn-browse" id="micTestBtn" style="padding:7px 12px" onclick="micTestKlick()">Testen</button>
+              </div>
+              <p class="settings-hint" style="margin-top:0">Sprich normal: Der Balken sollte deutlich ausschlagen, aber nicht dauernd gelb werden.</p>
+              <div id="micWarn"></div>
+              <div class="setting-toggle-row" style="margin-top:10px">
+                <span class="setting-toggle-label">Echo und Rauschen mindern</span>
+                <label class="switch"><input type="checkbox" id="setMicFilter" checked aria-label="Echo und Rauschen mindern" onchange="micSpeichern({ streamMicFilter: this.checked })"><span class="switch-slider"></span></label>
+              </div>
+              <p class="settings-hint" style="margin-top:0">Nutzt die Filter von Windows und deinem Mikrofon, soweit vorhanden. Am besten klingt es mit Kopfhörern, sonst nimmt das Mikrofon den Spielton mit auf.</p>
+              <div class="hotkey-row" style="margin-top:12px">
+                <span class="hotkey-kind">⌨️</span>
+                <span class="setting-toggle-label" style="flex:1">Stummschalten per Taste</span>
+                <span class="hotkey-display" id="micHotkeyDisplay">Aus</span>
+                <button class="btn-browse" id="micHotkeyBtn" onclick="toggleHotkeyCapture('mic')">Ändern</button>
+                <button class="btn-cancel" onclick="clearHotkey('mic')">Aus</button>
+              </div>
+              <p class="settings-hint" style="margin:4px 0 0">Wirkt auch mitten im Spiel. Ein Ton und ein kurzer Hinweis zeigen, ob du stumm bist.</p>
+            </div>
+          </div>
+
           <!-- Sektion 2: Stream (bei laufendem Stream via CSS nach oben – Vorschau als Highlight) -->
           <div class="form-group stream-sec stream-sec-stream">
             <!-- Zwei klar getrennte Wege, bevor etwas laeuft: allein streamen oder gemeinsam.
@@ -846,11 +888,16 @@
                 <button class="btn-stream-toggle" id="streamToggleBtn" onclick="toggleBroadcast()">
                   <span class="bst-ico" id="streamToggleIco">▶</span><span id="streamToggleLabel">Stream starten</span><span id="streamTimer" style="font-variant-numeric:tabular-nums; opacity:.75; font-weight:600"></span>
                 </button>
-                <p class="stream-start-hint" id="streamStartHint">Nur du streamst, andere schauen zu.</p>
+                <p class="stream-start-hint" id="streamStartHint">Nur du streamst, andere schauen zu.<span id="micStartHint"></span></p>
               </div>
               <div class="stream-start-col" id="groupStartCol">
                 <button class="btn-stream-toggle btn-group-start" id="groupStartBtn" onclick="groupStartClick()">👥 Gruppe starten</button>
                 <p class="stream-start-hint">Ihr streamt gemeinsam und seht euch gegenseitig.</p>
+              </div>
+              <!-- Nur bei laufendem Stream: Mikrofon stumm/offen neben dem Stopp-Knopf -->
+              <div class="stream-start-col" id="micLiveCol" style="display:none">
+                <button class="mic-knopf" id="micKnopf" onclick="micKnopfKlick()"><span id="micKnopfText"></span><span class="fuell" id="micFuell"></span></button>
+                <p class="stream-start-hint" id="micKnopfHint"></p>
               </div>
             </div>
             <!-- Einrichtungs-Schritte beim Gruenden, direkt unter dem Klickpunkt -->
@@ -1932,6 +1979,48 @@ const I18N_EN = {
   'Wer schaut zu': 'Who is watching',
   'Beim Start öffnet K-Toolz automatisch den nötigen Port am Router (UPnP) und schließt ihn beim Stoppen wieder.': 'On start, K-Toolz opens the required router port automatically (UPnP) and closes it again when you stop.',
   'Gruppe': 'Group',
+  'Mikrofon': 'Microphone',
+  '🎙️ Mikrofon mitsenden': '🎙️ Send microphone',
+  'Mikrofon mitsenden': 'Send microphone',
+  'Zuschauer hören deine Stimme zusammen mit dem Spielton. Standard aus.': 'Viewers hear your voice together with the game audio. Off by default.',
+  'Gerät': 'Device',
+  'Mikrofon auswählen': 'Choose microphone',
+  'Lautstärke': 'Volume',
+  'Mikrofon-Lautstärke': 'Microphone volume',
+  'Pegel': 'Level',
+  'Testen': 'Test',
+  'Beenden': 'Stop',
+  'Sprich normal: Der Balken sollte deutlich ausschlagen, aber nicht dauernd gelb werden.': 'Speak normally: the bar should move clearly, but not stay yellow all the time.',
+  'Echo und Rauschen mindern': 'Reduce echo and noise',
+  'Nutzt die Filter von Windows und deinem Mikrofon, soweit vorhanden. Am besten klingt es mit Kopfhörern, sonst nimmt das Mikrofon den Spielton mit auf.': 'Uses the filters of Windows and your microphone, where available. It sounds best with headphones, otherwise the microphone also picks up the game audio.',
+  'Stummschalten per Taste': 'Mute with a key',
+  'Wirkt auch mitten im Spiel. Ein Ton und ein kurzer Hinweis zeigen, ob du stumm bist.': 'Works even mid-game. A sound and a short notice tell you whether you are muted.',
+  'Dein Mikrofon ist dabei.': 'Your microphone is included.',
+  '🎙️ Mikrofon an': '🎙️ Microphone on',
+  '🔇 Du bist stumm': '🔇 You are muted',
+  '🎙️ Mikrofon einschalten': '🎙️ Turn on microphone',
+  '⚠️ Mikrofon fehlt': '⚠️ Microphone missing',
+  'Klicken zum Stummschalten.': 'Click to mute.',
+  'Klicken, um wieder zu sprechen.': 'Click to speak again.',
+  'Zuschauer hören nur den Spielton.': 'Viewers only hear the game audio.',
+  'Dein Stream läuft weiter.': 'Your stream keeps running.',
+  'Windows-Standard': 'Windows default',
+  'Ausgewähltes Mikrofon (nicht verbunden)': 'Selected microphone (not connected)',
+  'Kein Mikrofon gefunden': 'No microphone found',
+  'Windows lässt K-Toolz nicht ans Mikrofon': 'Windows does not let K-Toolz use the microphone',
+  'In den Windows-Einstellungen ist der Mikrofonzugriff für Desktop-Apps ausgeschaltet. Der Stream läuft auch ohne Mikrofon.': 'Microphone access for desktop apps is turned off in the Windows settings. The stream also runs without a microphone.',
+  'Windows-Einstellungen öffnen': 'Open Windows settings',
+  'Es kommt kein Ton an': 'No sound is coming in',
+  'Ist das Mikrofon am Headset stummgeschaltet oder das falsche Gerät gewählt?': 'Is the microphone muted on the headset, or is the wrong device selected?',
+  'Mikrofon nicht mehr verbunden': 'Microphone no longer connected',
+  'Dein Stream läuft weiter, nur ohne deine Stimme. Steckst du es wieder ein, geht es von selbst weiter.': 'Your stream keeps running, just without your voice. Plug it back in and it continues by itself.',
+  'Mikrofon nicht verbunden': 'Microphone not connected',
+  'Stecke es ein oder wähle oben ein anderes Gerät.': 'Plug it in or choose another device above.',
+  'Deine Freunde könnten sich selbst hören': 'Your friends might hear themselves',
+  'Du streamst den ganzen Bildschirm. Dabei wird alles übertragen, was du hörst, auch die Stimmen aus der Gruppe. Mit einem einzelnen Fenster als Quelle passiert das nicht.': 'You are streaming the whole screen. This transmits everything you hear, including the voices from the group. That does not happen with a single window as the source.',
+  'Quelle ändern': 'Change source',
+  'Der Mikrofontest konnte nicht starten.': 'The microphone test could not start.',
+  'Liste aktualisieren': 'Refresh list',
   'Nur du streamst, andere schauen zu.': 'Only you stream, others watch.',
   '👥 Gruppe starten': '👥 Start group',
   'Ihr streamt gemeinsam und seht euch gegenseitig.': 'You all stream and see each other.',
@@ -4640,10 +4729,12 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       ipcRenderer.send('input-bridge-monitor', tab === 'eingabe')   // Live-Monitor nur bei offenem Eingabe-Tab
       if (tab !== 'eingabe') ibCancelCapture()   // Zuweisen endet mit dem Reiter
       if (tab === 'eingabe') ibOpen()
+      if (tab !== 'stream') micTestAus()
       if (tab === 'analyse') anOpen()
     }
     function showLibraryView() {   // zurück zur Bibliothek (setzt settingsTab=null)
       stopStreamPreview()
+      micTestAus()
       // WheelToPad: Live-Monitor und Zuweisen gehoeren zum Eingabe-Reiter - beim Verlassen der
       // Einstellungen liefen beide bisher weiter (10-Hz-Push, Zuweisung auf spaeteren Tastendruck).
       if (settingsTab === 'eingabe') { ipcRenderer.send('input-bridge-monitor', false); ibCancelCapture() }
@@ -4690,6 +4781,9 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       refreshHotkeyDisplay('osdAb')
       refreshHotkeyDisplay('osdProf')
       refreshHotkeyDisplay('stream')
+      appSettingsCache.streamMicHotkey = s.streamMicHotkey || ''
+      refreshHotkeyDisplay('mic')
+      fillMicUi(s)
       appSettingsCache.analyzeHotkey = s.analyzeHotkey !== undefined ? s.analyzeHotkey : 'Alt+A'
       refreshHotkeyDisplay('analyze')
       appSettingsCache.gamepadAnalyzeHotkey = Array.isArray(s.gamepadAnalyzeHotkey) ? s.gamepadAnalyzeHotkey : []
@@ -5646,7 +5740,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       if (ind) {
         ind.style.display = on ? 'flex' : 'none'
         const v = st && st.viewers || 0
-        document.getElementById('streamIndLabel').textContent = on ? (v > 0 ? window.tr('LIVE · ') + v + ' 👁' : window.tr('LIVE')) : window.tr('LIVE')
+        document.getElementById('streamIndLabel').textContent = (on ? (v > 0 ? window.tr('LIVE · ') + v + ' 👁' : window.tr('LIVE')) : window.tr('LIVE')) + micLiveZeichen(on)
       }
       const btn = document.getElementById('streamToggleBtn')
       btn.classList.toggle('streaming', on)
@@ -5737,6 +5831,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       // der Router noch geprueft wird -> das erste Bild soll sofort kommen.
       _streamPort = st.port || _streamPort
       _streamActive = on
+      renderMic()
       updateGroupButtons()   // Startknoepfe, Einladungslink und "Zur Gruppe machen" an den Zustand anpassen
       refreshStreamPreview()
       // Gesamt-Ausgleich (siehe Funktionsanfang): Anker exakt dorthin zurueck-
@@ -6032,6 +6127,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       const zeig = (id, an, art) => { document.getElementById(id).style.display = an ? art : 'none' }
       const gruendet = _groupBusy && !_groupJoinMode
       zeig('groupStartCol', !_groupActive && !_streamActive, 'block')
+      renderMic()   // Hinweis "Freunde koennten sich selbst hoeren" haengt an der Gruppe
       zeig('streamStartHint', !_groupActive && !_streamActive, 'block')
       zeig('streamGroupInvite', _streamActive && !_groupActive && !gruendet, 'flex')
       zeig('groupLinkRow', _groupActive && !_streamActive, 'flex')
@@ -6384,6 +6480,93 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
         streamDoorman: document.getElementById('setStreamDoorman').checked,
       })
     }
+    // ---- Mikrofon ----------------------------------------------------------------
+    // Eigene Schluessel (streamMic...), die nie die Aufnahme neu starten. Den Zustand meldet die
+    // Shell ('stream-mic-status'), den Pegel zehnmal je Sekunde ('stream-mic-level').
+    let _mic = { an: false, stumm: false, live: false, test: false, zustand: '', still: false }
+    let _micListe = { gesperrt: false, standard: '', geraete: [] }, _micGeraet = '', _micWarnArt = null
+    const micGesperrt = () => (_mic.live || _mic.test) ? _mic.zustand === 'gesperrt' : _micListe.gesperrt
+    const micFehlt = () => micGesperrt() || ((_mic.live || _mic.test) && _mic.zustand === 'weg')
+    const micLiveZeichen = on => on && _mic.an ? (_mic.stumm || micFehlt() ? ' 🔇' : ' 🎙️') : ''
+    function micSpeichern(patch) {
+      if ('streamMicDevice' in patch) _micGeraet = patch.streamMicDevice
+      return ipcRenderer.invoke('set-app-settings', patch)
+    }
+    function fillMicUi(s) {
+      _micGeraet = s.streamMicDevice || ''
+      const v = Math.max(0, Math.min(200, Number.isFinite(s.streamMicVolume) ? s.streamMicVolume : 100))
+      document.getElementById('setMicVolume').value = String(v)
+      document.getElementById('micVolumeVal').textContent = v + ' %'
+      document.getElementById('setMicFilter').checked = s.streamMicFilter !== false
+      ipcRenderer.invoke('mic-status').then(onMicStatus).catch(() => {})
+      if (settingsTab === 'stream' && s.streamMic === true) loadMics()
+    }
+    function onMicToggle(an) { _mic.an = an; renderMic(); micSpeichern({ streamMic: an }); if (an) loadMics(); else micTestAus() }
+    function onMicVolume() {
+      const v = parseInt(document.getElementById('setMicVolume').value, 10)
+      document.getElementById('micVolumeVal').textContent = v + ' %'
+      micSpeichern({ streamMicVolume: v })
+    }
+    async function loadMics() {
+      try { const l = await ipcRenderer.invoke('mic-list'); if (l && Array.isArray(l.geraete)) _micListe = l } catch (e) {}
+      const sel = document.getElementById('setMicDevice'); sel.textContent = ''
+      const dazu = (wert, text) => { const o = document.createElement('option'); o.value = wert; o.textContent = text; sel.appendChild(o) }
+      dazu('', _micListe.geraete.length ? window.tr('Windows-Standard') + (_micListe.standard ? ' (' + _micListe.standard + ')' : '') : window.tr('Kein Mikrofon gefunden'))
+      _micListe.geraete.forEach(g => dazu(g.id, g.name))
+      if (_micGeraet && !_micListe.geraete.some(g => g.id === _micGeraet)) dazu(_micGeraet, window.tr('Ausgewähltes Mikrofon (nicht verbunden)'))
+      sel.value = _micGeraet
+      renderMic()
+    }
+    async function micTestKlick() {
+      if (_mic.test) { micTestAus(); return }
+      const ok = await ipcRenderer.invoke('mic-test', true).catch(() => false)
+      if (!ok) streamToast(window.tr('Der Mikrofontest konnte nicht starten.'))
+    }
+    function micTestAus() { if (_mic.test) { _mic.test = false; ipcRenderer.invoke('mic-test', false).catch(() => {}); renderMic() } }
+    function micKnopfKlick() {
+      if (!_mic.an) onMicToggle(true)
+      else ipcRenderer.invoke('mic-mute').then(onMicStatus).catch(() => {})
+    }
+    function onMicStatus(m) { if (m) { _mic = m; if (_lastStreamState && _lastStreamState.active) renderStreamState(_lastStreamState); else renderMic() } }
+    function micPegelZeigen(v) {
+      const i = document.getElementById('micPegel'); i.style.width = v + '%'; i.classList.toggle('laut', v > 85)
+      document.getElementById('micFuell').style.width = v + '%'
+    }
+    function renderMic() {
+      const live = _streamActive, fehlt = micFehlt()
+      document.getElementById('setStreamMic').checked = _mic.an
+      document.getElementById('micMehr').style.display = _mic.an ? '' : 'none'
+      document.getElementById('micStartHint').textContent = _mic.an && !fehlt ? ' ' + window.tr('Dein Mikrofon ist dabei.') : ''
+      const t = document.getElementById('micTestBtn')
+      t.style.display = live ? 'none' : ''; t.textContent = window.tr(_mic.test ? 'Beenden' : 'Testen')
+      if (!_mic.an || !(live || _mic.test)) micPegelZeigen(0)
+      // Knopf neben "Stream stoppen"
+      document.getElementById('micLiveCol').style.display = live ? 'block' : 'none'
+      document.getElementById('micKnopf').className = 'mic-knopf' + (!_mic.an ? ' aus' : fehlt ? ' fehler' : _mic.stumm ? ' stumm' : '')
+      document.getElementById('micKnopfText').textContent = window.tr(!_mic.an ? '🎙️ Mikrofon einschalten' : fehlt ? '⚠️ Mikrofon fehlt' : _mic.stumm ? '🔇 Du bist stumm' : '🎙️ Mikrofon an')
+      document.getElementById('micKnopfHint').textContent = window.tr(!_mic.an ? 'Zuschauer hören nur den Spielton.' : fehlt ? 'Dein Stream läuft weiter.' : _mic.stumm ? 'Klicken, um wieder zu sprechen.' : 'Klicken zum Stummschalten.')
+      const ganzerSchirm = !String(document.getElementById('setStreamScreen').value).startsWith('window:')
+      const art = !_mic.an ? '' : micGesperrt() ? 'gesperrt' : fehlt ? (live ? 'weg' : 'wegTest') : _mic.still && !_mic.stumm ? 'still' : _groupActive && live && ganzerSchirm ? 'gruppe' : ''
+      if (art === _micWarnArt) return   // nicht staendig neu bauen (Fokus auf dem Knopf bliebe nicht)
+      _micWarnArt = art
+      const w = document.getElementById('micWarn'); w.textContent = ''
+      if (!art) return
+      const T = {
+        gesperrt: [window.tr('Windows lässt K-Toolz nicht ans Mikrofon'), window.tr('In den Windows-Einstellungen ist der Mikrofonzugriff für Desktop-Apps ausgeschaltet. Der Stream läuft auch ohne Mikrofon.'), window.tr('Windows-Einstellungen öffnen'), () => ipcRenderer.invoke('mic-privacy')],
+        still: [window.tr('Es kommt kein Ton an'), window.tr('Ist das Mikrofon am Headset stummgeschaltet oder das falsche Gerät gewählt?')],
+        weg: [window.tr('Mikrofon nicht mehr verbunden'), window.tr('Dein Stream läuft weiter, nur ohne deine Stimme. Steckst du es wieder ein, geht es von selbst weiter.')],
+        wegTest: [window.tr('Mikrofon nicht verbunden'), window.tr('Stecke es ein oder wähle oben ein anderes Gerät.')],
+        gruppe: [window.tr('Deine Freunde könnten sich selbst hören'), window.tr('Du streamst den ganzen Bildschirm. Dabei wird alles übertragen, was du hörst, auch die Stimmen aus der Gruppe. Mit einem einzelnen Fenster als Quelle passiert das nicht.'), window.tr('Quelle ändern'), () => { const e = document.getElementById('srcDdTrigger'); e.scrollIntoView({ block: 'center' }); e.focus() }],
+      }[art]
+      const box = stfEl('div', { className: 'mic-hinweis' }); box.appendChild(stfEl('b', null, '⚠️ ' + T[0])); box.appendChild(document.createTextNode(T[1]))
+      if (T[2]) { box.appendChild(document.createElement('br')); const b = stfEl('button', { className: 'btn-browse', style: 'padding:7px 12px' }, T[2]); b.onclick = T[3]; box.appendChild(b) }
+      w.appendChild(box)
+    }
+    ipcRenderer.on('stream-mic-status', (e, m) => onMicStatus(m))
+    ipcRenderer.on('stream-mic-level', (e, v) => { if (_mic.an && (_mic.live || _mic.test)) micPegelZeigen(Math.max(0, Math.min(100, Number(v) || 0))) })
+    ipcRenderer.on('stream-mic-sound', (e, d) => playMicSound(!!(d && d.on)))   // Taste im Spiel: hoch = offen, tief = stumm
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') micTestAus() })
+    ipcRenderer.invoke('mic-status').then(onMicStatus).catch(() => {})
     // Jitter-Puffer der Zuschauer: getrennt gespeichert, damit die Regler-Bewegung
     // KEINEN FFmpeg-Neustart ausloest (streamBufferMs ist davon ausgenommen). Der
     // Player holt den Wert per /cfg und wendet ihn live an.
@@ -6639,6 +6822,17 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
           o.start(now + p[1]); o.stop(now + p[1] + 0.28)
         })
         setTimeout(function () { try { ctx.close() } catch (e) {} }, 1100)
+      } catch (e) {}
+    }
+    function playMicSound(on) {
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)(), now = ctx.currentTime
+        const o = ctx.createOscillator(), g = ctx.createGain()
+        o.connect(g); g.connect(ctx.destination)
+        o.type = 'sine'; o.frequency.value = on ? 988 : 440
+        g.gain.setValueAtTime(0.0001, now); g.gain.exponentialRampToValueAtTime(0.18, now + 0.015); g.gain.exponentialRampToValueAtTime(0.0001, now + 0.2)
+        o.start(now); o.stop(now + 0.22)
+        setTimeout(function () { try { ctx.close() } catch (e) {} }, 600)
       } catch (e) {}
     }
     // --- Stream-Vorschau: JPEG-Standbild vom Capture-Helfer (5 Bilder/s) ------------
@@ -7271,6 +7465,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       osdAb:   { key: 'osdAbHotkey',   which: 'osdAb',   disp: 'osdAbHotkeyDisplay',   btn: 'osdAbHotkeyBtn' },
       osdProf: { key: 'osdProfHotkey', which: 'osdProf', disp: 'osdProfHotkeyDisplay', btn: 'osdProfHotkeyBtn' },   // naechstes PlainOSD-Profil
       stream:  { key: 'streamHotkey',  which: 'stream',  disp: 'streamHotkeyDisplay',  btn: 'streamHotkeyBtn' },
+      mic:     { key: 'streamMicHotkey', which: 'mic',   disp: 'micHotkeyDisplay',     btn: 'micHotkeyBtn' },
       analyze: { key: 'analyzeHotkey', which: 'analyze', disp: 'anHotkeyDisplay',      btn: 'anHotkeyBtn' },
     }
     let kbCaptureSlot = null           // null | 'main' | 'osd' | 'osdEdit'

@@ -2364,6 +2364,7 @@ static void killChild(ChildProc& cp) {   // Aufrufer haelt g_childMx
     cp.intentional = true;
     TerminateProcess(cp.proc, 0); CloseHandle(cp.proc); cp.proc = nullptr; cp.pid = 0; cp.serial = 0;
 }
+#include "stream_mic.h"
 // Kindprozess mit stdout/stderr-Capture starten (in ein LOKALES ChildProc - der Aufrufer uebernimmt
 // es unter g_childMx); Reader-Thread schreibt ins Stream-Log.
 static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* logPrefix) {
@@ -2381,8 +2382,8 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
     CloseHandle(wr); CloseHandle(pi.hThread);
     childJobAdd(pi.hProcess);   // stirbt mit der Shell - auch bei Absturz/Task-Manager (s. childJobEnsure)
     cp.proc = pi.hProcess; cp.outRd = rd; cp.pid = pi.dwProcessId; cp.intentional = false; cp.serial = ++g_childSerial;
-    std::string pfx = logPrefix;
-    fadenStart([rd, pfx]() {   // Ausgaben zeilenweise ins Log (wie die on-data-Handler)
+    std::string pfx = logPrefix; const unsigned serial = cp.serial;
+    fadenStart([rd, pfx, serial]() {   // Ausgaben zeilenweise ins Log (wie die on-data-Handler)
         try {
             std::string acc; char buf[2048]; DWORD got = 0;
             while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got) {
@@ -2392,6 +2393,7 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
                 while ((nl = acc.find('\n')) != std::string::npos) {
                     std::string line = acc.substr(0, nl); acc = acc.substr(nl + 1);
                     while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if ((pfx == "nat: " || pfx == "mic: ") && line.rfind("MIC", 0) == 0 && micZeile(line, pfx == "mic: ")) continue;   // Pegel: nicht ins Protokoll
                     if (!line.empty()) bcLogStream(pfx + line);
                     // Quelle liefert kein Bild (Fenster minimiert) / wieder da: Hinweis im Stream-Tab (s. index.html sourceIdle)
                     if (pfx == "nat: " && line.rfind("SOURCE: kein Bild", 0) == 0) {
@@ -2415,6 +2417,7 @@ static bool spawnChild(ChildProc& cp, const std::wstring& cmdLine, const char* l
             }
         } catch (...) {}
         CloseHandle(rd);
+        if (pfx == "mic: ") micTestEnde(serial);
     }).detach();
     return true;
 }
@@ -2958,12 +2961,15 @@ static json startBroadcast() {
                       {"encoder", enc}, {"since", (long long)time(nullptr) * 1000} };
     }
     g_bcForwardNotified = false;
+    micTestStopp(); micZuruecksetzen();   // "an" ist gemerkt, stumm beginnt jeder Stream neu
+    micSchreibe(); micMelden();
     bcPushState();
     auto fehlstart = [&](const std::string& meldung, const std::string& log) {
         bcLogStream(log);
         sendToUi("stream-error", meldung);
         { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); killChild(g_mtx); }
         { BC_LOCK; g_bcCopyPending.clear(); ++g_bcGen; g_bcState = { {"active", false} }; }   // Start fehlgeschlagen - nichts zu kopieren
+        micZuruecksetzen(); micMelden();
         bcPushState();
         return bcSnapshot();
     };
@@ -2979,10 +2985,13 @@ static json startBroadcast() {
     if (!g_streamSrvUp)
         return fehlstart("Stream-Start fehlgeschlagen: Port 8787 wird von einem anderen Programm belegt.", "start: FEHLGESCHLAGEN (Port 8787 belegt)");
     json cfg = bcStreamCfg(enc);
+    const bool mitMic = jv(s, "streamMic", false);
+    g_micStartHinweis = mitMic;   // Hinweis erst, wenn der Helfer meldet, ob das Mikrofon wirklich offen ist
     if (!bcStartNative(cfg, gen)) {   // vorher blieb der Stream "aktiv" ohne Bild
         if (g_streamSrvUp) { g_streamSrv.stop(); g_streamSrvUp = false; }
         return fehlstart("Stream-Start fehlgeschlagen: Die Bildaufnahme (k-toolz-capture) startet nicht.", "start: FEHLGESCHLAGEN (Capture-Helfer startet nicht)");
     }
+    if (!mitMic) hinweis(HW_LIVE, L"Stream läuft", L"Stream is live", L"Mikrofon aus", L"Microphone off");
     bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
     bcPushState();   // Medien laufen, Vorschau kann verbinden (opening bleibt true bis Router-Phase durch)
     uiTimer(TIMER_VIEWER, 2000);
@@ -3348,6 +3357,7 @@ static json bcStopCore(bool appEnde) {
         g_bcState = { {"active", false}, {"port", BROADCAST_PORT}, {"link", ""}, {"linkV4", ""}, {"linkV6", ""},
                       {"lanLink", ""}, {"viewers", 0}, {"quality", ""}, {"internet", false}, {"opening", false} };
     }
+    micZuruecksetzen(); micMelden();
     bcPushState();
     if (wasActive) bcLogStream("stop: Stream beendet");
     return bcSnapshot();
@@ -3962,7 +3972,7 @@ static void toggleMainWindow() {
 // verloren zu gehen. Genau das war die Ursache fuer "schnelles Toggeln kommt nicht an": Poll und
 // Toggle teilten sich den UI-Thread, der Toggle blockierte den Poll (nicht-deterministisch).
 #define WM_HOTKEY_CMD (WM_APP + 7)
-enum { HKC_MAIN = 1, HKC_OSD = 2, HKC_OSDEDIT = 3, HKC_AB = 4, HKC_STREAM = 5, HKC_ANALYZE = 6, HKC_PROF = 7 };
+enum { HKC_MAIN = 1, HKC_OSD = 2, HKC_OSDEDIT = 3, HKC_AB = 4, HKC_STREAM = 5, HKC_ANALYZE = 6, HKC_PROF = 7, HKC_MIC = 8 };
 static void toggleOsdSetting();   // (unten definiert)
 static void analyzeToggle();      // Ruckler-Blackbox: Messung an/aus (unten definiert)
 static void showAnalyzeOsd(bool on);                                   // Analyse-Overlay (unten)
@@ -7130,6 +7140,7 @@ static void rebuildKbHotkeys() {
     add(jv(s, "osdEditHotkey", "Alt+Shift+O"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_OSDEDIT, 0); });
     add(jv(s, "osdAbHotkey", "Alt+B"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_AB, 0); });
     add(jv(s, "streamHotkey", ""), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_STREAM, (LPARAM)GetForegroundWindow()); });
+    add(jv(s, "streamMicHotkey", ""), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_MIC, 0); });   // Mikrofon stumm/offen
     add(jv(s, "analyzeHotkey", "Alt+A"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_ANALYZE, 0); });   // Ruckler-Messung an/aus
     add(jv(s, "osdProfHotkey", "Alt+P"), []() { PostMessageW(g_hwnd, WM_HOTKEY_CMD, HKC_PROF, 0); });       // naechstes PlainOSD-Profil
     std::lock_guard<std::mutex> lk(g_kbMx);
@@ -7500,7 +7511,13 @@ static json handleChannel(const std::string& channel, const json& args) {
                 "streamTurnUrl", "streamTurnUser", "streamTurnPass", "streamTurnForce", "streamForceIPv6",
                 "streamLastHosts", "streamHotkey", "streamFastRestart", "streamDoorman", "streamHttps", "streamLeFail" };
             bool touch = false;
-            for (auto& [k, v] : upd.items()) if (k.rfind("stream", 0) == 0 && !noRestart.count(k)) touch = true;
+            for (auto& [k, v] : upd.items()) if (k.rfind("stream", 0) == 0 && k.rfind("streamMic", 0) != 0 && !noRestart.count(k)) touch = true;
+            // Mikrofon: wirkt ueber die eigene Steuerdatei sofort, nie mit Neustart der Aufnahme
+            for (auto& [k, v] : upd.items()) if (k.rfind("streamMic", 0) == 0) {
+                if (upd.contains("streamMic")) g_micStumm = false;
+                if (!micSchreibe()) bcLogStream("mic: Steuerdatei nicht schreibbar");
+                micMelden(); break;
+            }
             if (jv(upd, "streamAdaptive", true) == false && g_adaptLevel > 0 && bcActive()) {
                 g_adaptLevel = 0; g_adaptUpAt = 0; g_adaptUpHold = 0; touch = true;   // zurueck zur vollen Bitrate
             }
@@ -7617,7 +7634,7 @@ static json handleChannel(const std::string& channel, const json& args) {
     if (channel == "set-hotkey") {   // (accelerator, which) wie Electron; Rueckgabe {ok}
         std::string acc = args.size() >= 1 && args[0].is_string() ? args[0].get<std::string>() : "";
         std::string which = args.size() >= 2 && args[1].is_string() ? args[1].get<std::string>() : "";
-        std::string key = which == "osd" ? "osdHotkey" : which == "osdEdit" ? "osdEditHotkey" : which == "osdAb" ? "osdAbHotkey" : which == "osdProf" ? "osdProfHotkey" : which == "stream" ? "streamHotkey" : which == "analyze" ? "analyzeHotkey" : "toggleHotkey";
+        std::string key = which == "osd" ? "osdHotkey" : which == "osdEdit" ? "osdEditHotkey" : which == "osdAb" ? "osdAbHotkey" : which == "osdProf" ? "osdProfHotkey" : which == "stream" ? "streamHotkey" : which == "mic" ? "streamMicHotkey" : which == "analyze" ? "analyzeHotkey" : "toggleHotkey";
         settingsAendern([&](json& s) { s[key] = acc; });
         return { {"ok", registerHotkeys()} };
     }
@@ -7777,6 +7794,11 @@ static json handleChannel(const std::string& channel, const json& args) {
         return { {"mode", jv(s2, "streamHdrMode", 0)}, {"exposure", jv(s2, "streamHdrExposure", 0.3937)} };
     }
     if (channel == "list-sources") return enumSources();
+    if (channel == "mic-list") return micListe();
+    if (channel == "mic-status") return micStatus();
+    if (channel == "mic-mute") { micStummUm(false); return micStatus(); }
+    if (channel == "mic-test") { if (args.size() >= 1 && args[0] == true) return micTestStart(); micTestStopp(); return true; }
+    if (channel == "mic-privacy") { ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-microphone", nullptr, nullptr, SW_SHOWNORMAL); return true; }
     if (channel == "r-log") { if (args.size() >= 1 && args[0].is_string()) bcLogStream("ui: " + args[0].get<std::string>()); return nullptr; }
     if (channel == "test-connectivity") return runConnectivityTest();
     // ---- Gruppe (gruppe.php-Vermittlung) ----
@@ -8341,7 +8363,7 @@ static bool isSlowChannel(const std::string& c) {
     return c == "scan-games" || c == "fetch-cover" || c == "fetch-hero" || c == "fetch-game-info" ||
            c == "fetch-image-url" || c == "search-steam" || c == "search-msstore" || c == "search-sgdb" ||
            c == "launch-game" ||   // HDR-Wartezeit (3s) + AUMID-Suche
-           c == "start-broadcast" || c == "stop-broadcast" || c == "queue-copy-link" || c == "list-sources" ||   // Relay-Ready/Helfer-Lauf
+           c == "start-broadcast" || c == "stop-broadcast" || c == "queue-copy-link" || c == "list-sources" || c == "mic-list" || c == "mic-test" ||   // Relay-Ready/Helfer-Lauf
            c == "list-viewers" || c == "kick-viewer" ||
            c == "group-start" || c == "group-join" || c == "group-leave" || c == "group-status" ||
            c == "test-connectivity" ||   // STUN+UPnP-Proben ~10s   // Vermittlungs-Netz
@@ -8583,6 +8605,7 @@ static LRESULT CALLBACK wndProcKern(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (l > 0) SetTimer(h, (UINT_PTR)w, (UINT)l, nullptr); else KillTimer(h, (UINT_PTR)w);
         }
         return 0;
+    case WM_SHELL_HINWEIS: { std::unique_ptr<Hinweis> hw((Hinweis*)l); if (hw) hinweisZeigen(*hw); return 0; }
     case WM_SHELL_DOORSYNC:
         createDoormanWindow();
         bcSyncDoorman();
@@ -8677,6 +8700,7 @@ static LRESULT CALLBACK wndProcKern(HWND h, UINT m, WPARAM w, LPARAM l) {
             case HKC_OSDEDIT: if (g_osdEdit || moduleActive(loadSettings(), "osd")) setOsdEditMode(!g_osdEdit); break;
             case HKC_AB:      if (moduleActive(loadSettings(), "osd")) lurtss::toggleAbOsd(); break;
             case HKC_STREAM:  doStreamHotkey((HWND)l); break;
+            case HKC_MIC:     micStummUm(true); break;   // ohne laufenden Stream wirkungslos
             case HKC_PROF:    if (moduleActive(loadSettings(), "osd")) opNaechstes(1, true); break;   // Modul aus = wirkungslos
             case HKC_ANALYZE: if (moduleActive(loadSettings(), "stutter")) analyzeToggle(); break;   // Modul aus = Hotkey wirkungslos
         }
@@ -8745,6 +8769,7 @@ static LRESULT CALLBACK wndProcKern(HWND h, UINT m, WPARAM w, LPARAM l) {
         // App-Ende: Stream stoppen (Router-Abbau + Abmeldung der Teilen-URL synchron mit kurzem
         // Zeitlimit - der abgekoppelte Thread wurde vorher vom Prozessende abgeschnitten) und die
         // Gruppe verlassen (ebenso, hoechstens 2 s - vorher bis zu 8 s Einfrieren ODER gar nicht).
+        micTestStopp();
         if (bcActive()) stopBroadcast(true);
         if (groupIsActive()) groupLeave(true, 2000);
         destroyTray();
@@ -9506,6 +9531,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         return fehler ? 1 : 0;
     }
     // AMD-Kartenliste (je Karte EIN Eintrag) und Versionsnummer in Windows. Schreibt nur in einen eigenen Test-Schluessel.
+    for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-mikrofon") == 0) {   // Steuerzeile + Hinweisbilder (als PNG nach %TEMP%), oeffnet kein Mikrofon
+        wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+        std::string res; int fehler = 0;
+        auto pruef = [&](const char* was, bool ok) { res += std::string(ok ? "OK   " : "FEHL ") + was + "\n"; if (!ok) ++fehler; };
+        pruef("Standard: aus, 100 %, Filter an", micZeileFuer(json::object(), false) == "0 0 100 1 ");
+        pruef("alles gesetzt", micZeileFuer({ {"streamMic", true}, {"streamMicVolume", 150}, {"streamMicFilter", false}, {"streamMicDevice", "{0.0.1}.{ab}"} }, true) == "1 1 150 0 {0.0.1}.{ab}");
+        pruef("Grenzen und falsche Typen", micZeileFuer({ {"streamMic", "ja"}, {"streamMicVolume", 999}, {"streamMicDevice", "a\nb"} }, false) == "0 0 200 1 a b");
+        pruef("Pegelzeile wird verbraucht, Zustand nicht", micZeile("MICP 40", true) && !micZeile("MIC: zustand=weg hr=0x88890004", true) && g_micZustand == "weg");
+        pruef("kein Ton / Ton da", !micZeile("MIC: still", true) && g_micStill && !micZeile("MIC: ton", true) && !g_micStill);
+        micZuruecksetzen(); pruef("Zuruecksetzen", g_micZustand.empty() && !g_micStumm);
+        Gdiplus::GdiplusStartupInput gi; ULONG_PTR gt = 0; Gdiplus::GdiplusStartup(&gt, &gi, nullptr);
+        {
+            CLSID png; CLSIDFromString(L"{557CF406-1A04-11D3-9A73-0000F81EF32E}", &png);
+            const Hinweis hs[] = { { HW_LIVE, L"Stream läuft", L"Mikrofon an", HW_MIKRO }, { HW_LIVE, L"Stream läuft", L"Mikrofon aus", HW_LIVE }, { HW_STUMM, L"Mikrofon stumm", L"", HW_STUMM }, { HW_MIKRO, L"Mikrofon an", L"", HW_MIKRO }, { HW_WARNUNG, L"Mikrofon nicht verbunden", L"Der Stream läuft weiter", HW_WARNUNG } };
+            int nr = 0; for (auto& h : hs) { auto b = hinweisBild(h, 2.0f); pruef("Hinweisbild", b && b->Save((std::wstring(tmp) + L"\\ktoolz-hinweis-" + std::to_wstring(nr++) + L".png").c_str(), &png, nullptr) == Gdiplus::Ok); }
+        }
+        Gdiplus::GdiplusShutdown(gt);
+        res += fehler ? "FEHLER: " + std::to_string(fehler) + "\n" : "ALLES OK\n";
+        writeFile(std::wstring(tmp) + L"\\ktoolz-test-mikrofon.txt", res);
+        return fehler ? 1 : 0;
+    }
     for (int i = 1; i < argc; ++i) if (wcscmp(argv[i], L"--test-karten") == 0) {
         wchar_t tmp[MAX_PATH] = {}; GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
         std::string res; int fehler = 0;

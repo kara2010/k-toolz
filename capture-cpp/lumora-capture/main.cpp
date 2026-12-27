@@ -87,7 +87,7 @@ static bool pollCtlFile(const std::wstring& p, uint64_t& lastMt, std::string& co
     if (mt == lastMt) return false;
     if (mt == 0) { lastMt = 0; return false; }
     FILE* f = nullptr; if (_wfopen_s(&f, p.c_str(), L"rb") != 0 || !f) return false;   // naechster Poll versucht es erneut
-    char buf[64] = { 0 }; size_t n = fread(buf, 1, sizeof(buf) - 1, f); fclose(f);
+    char buf[512] = { 0 }; size_t n = fread(buf, 1, sizeof(buf) - 1, f); fclose(f);   // Mikrofon-Datei traegt eine Geraete-ID
     content.assign(buf, n); lastMt = mt; return true;
 }
 
@@ -722,6 +722,11 @@ static void buildDownmix(int ch, DWORD mask, std::vector<float>& cl, std::vector
     if (mask == 0 || c == 0 || sl == 0 || sr == 0) { cl.assign(ch, 0.0f); cr.assign(ch, 0.0f); cl[0] = 1.0f; cr[ch > 1 ? 1 : 0] = 1.0f; }   // unbekannt: wie frueher Kanaele 0/1
 }
 
+static std::string wideToUtf8(const std::wstring& w);
+#include "mic.h"
+static MicCapture& g_mic = *new MicCapture;   // laeuft ueber Quellwechsel hinweg weiter; absichtlich nie zerstoert (ein vorzeitiges return aus main
+                                              // riefe sonst mit laufendem Faden terminate() auf und verfaelschte den Rueckgabecode, z. B. EXIT_TDR)
+
 struct AudioCapture {
     std::thread th; std::atomic<bool> stop{ false }; std::mutex mtx; std::deque<AudioFrame> q;
     std::chrono::steady_clock::time_point epoch; uint64_t basePts = 0; int SR = 48000, CH = 2; DWORD targetPid = 0;
@@ -909,6 +914,7 @@ struct AudioCapture {
                     size_t take = haveFrames < (size_t)FR ? haveFrames : (size_t)FR;
                     if (take > 0) { memcpy(frame.data(), pending.data(), take * 2 * sizeof(int16_t)); pending.erase(pending.begin(), pending.begin() + take * 2); }
                 }
+                g_mic.mischen(frame.data(), FR);   // ohne Mikrofon: Frame bleibt unveraendert
                 int len = opus_encode(enc, frame.data(), FR, opkt.data(), (int)opkt.size());
                 uint64_t pts = basePts + inFrames * tickPerFrame; inFrames++;
                 if (len > 1) {   // >1 = echtes Paket (1 waere ein DTX-Leerpaket)
@@ -1282,10 +1288,12 @@ static HMONITOR monitorByKennung(const std::wstring& k) {
 //   6 = zur Laufzeit kein Encoder mehr lauffaehig (Resize/Quellwechsel)
 // 4-6 sind neu (Pruefbericht 05.12.): vorher lief der Helfer in diesen Faellen still ohne Bild
 // weiter und wurde nie neu gestartet. Ausbleibende Quell-Frames (ruhiges Bild) zaehlen NIE.
-enum { EXIT_TDR = 4, EXIT_DAUERFEHLER = 5, EXIT_KEIN_ENCODER = 6 };
+//   7 = unbekannte Angabe auf der Kommandozeile
+enum { EXIT_TDR = 4, EXIT_DAUERFEHLER = 5, EXIT_KEIN_ENCODER = 6, EXIT_ARGUMENT = 7 };
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    for (int i = 1; i < argc; ++i) { std::string a = argv[i]; if (a == "--list") return listWindows(); if (a == "--hdr-check") return hdrCheck(); }
+    for (int i = 1; i < argc; ++i) { std::string a = argv[i]; if (a == "--list") return listWindows(); if (a == "--hdr-check") return hdrCheck();
+        if (a == "--mic-list") return MicCapture::liste(); if (a == "--mic-test") return MicCapture::test(); if (a == "--mic-selbsttest") return micSelbsttest(); }
     int fps = 60, mbit = 20, port = 9998, maxFrames = 0, scaleH = 0, monIdx = 0; std::string host = "127.0.0.1", tsout, encName = "auto", codecName = "auto";
     HWND targetHwnd = nullptr; bool findWindow = false, forceHdr = false; DWORD audioPid = 0;
     int testWegVon = 0, testWegBis = 0;   // Selbsttest: Bildschirm gilt von..bis Sekunde als getrennt
@@ -1303,7 +1311,10 @@ int main(int argc, char** argv) {
         else if (a == "--hdr-force") forceHdr = true;   // Diagnose: HDR-Pfad (FP16+Tonemap) auch ohne aktives HDR erzwingen
         else if (a == "--audio-pid" && i + 1 < argc) { audioPid = (DWORD)strtoul(argv[++i], nullptr, 0); g_withAudio = true; }
         else if (a == "--audio") g_withAudio = true;
-        else if (a == "--audio-nobytes") { g_withAudio = true; g_audioNoBytes = true; } }
+        else if (a == "--mic-pruefton") g_mic.pruefton = true;   // Selbsttest: 440 Hz statt der Mikrofondaten
+        else if (a == "--audio-nobytes") { g_withAudio = true; g_audioNoBytes = true; }
+        // Unbekannte Angabe: NIE ersatzweise den Bildschirm aufnehmen (passiert mit einem neuen Kurzaufruf an einer aelteren Fassung)
+        else if (a.rfind("--", 0) == 0) { printf("FEHLER: unbekannte Angabe %s\n", a.c_str()); return EXIT_ARGUMENT; } }
     // Argumente absichern, BEVOR sie irgendwo als Divisor/Modulo dienen. fps==0 (aus
     // "--fps 0", nicht-numerischem atoi oder einem Settings-Fehler in der Shell) liess
     // "frameTick % fps" (weiter unten) hart abstuerzen - eine Stelle war gegen fps==0
@@ -1608,6 +1619,7 @@ int main(int argc, char** argv) {
     AudioCapture* audio = new AudioCapture();
     auto audioPidFor = [&](HWND hw) -> DWORD { if (audioPid) return audioPid; DWORD p = 0; if (hw) GetWindowThreadProcessId(hw, &p); return p; };
     if (g_withAudio) {
+        g_mic.start();
         audio->targetPid = audioPidFor(targetHwnd);   // Fenster-Modus: nur der Ton dieses Prozesses
         audio->start(t0, basePts);
         // Auf die erste Ton-Probe warten, BEVOR wir Video-Pakete senden: sonst sieht mediamtx
@@ -1975,7 +1987,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    if (g_withAudio) { audio->join(); printf("AUDIO-MUX: %llu Ton-Frames eingemuxt\n", (unsigned long long)g_audioMuxed); }
+    if (g_withAudio) { audio->join(); g_mic.join(); printf("AUDIO-MUX: %llu Ton-Frames eingemuxt\n", (unsigned long long)g_audioMuxed); }
     if (tsf) fclose(tsf);
     printf("Ende: %llu in / %llu out Frames (%s).\n", (unsigned long long)inFrame, (unsigned long long)outFrame, encoder ? encoder->name() : (encoderAv1 ? encoderAv1->name() : "-"));
     closedRev.revoke();

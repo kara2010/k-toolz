@@ -1835,6 +1835,19 @@ body:not(.nav-mode) .game-item:hover .game-item-fav { opacity: 1; }
 .stream-start-row { display: flex; flex-wrap: wrap; gap: 12px; }
 .stream-start-col { flex: 1 1 220px; min-width: 0; }
 .stream-start-col .btn-stream-toggle { min-height: 48px; }
+/* Mikrofon: Pegelbalken, grosser Knopf neben "Stream stoppen", Hinweiskasten */
+.mic-pegel { flex: 1; height: 10px; border-radius: 5px; background: #1b1b1f; border: 1px solid #2a2a2a; overflow: hidden; position: relative; }
+.mic-pegel i { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: 5px; background: #2ecc71; transition: width .08s linear; }
+.mic-pegel i.laut { background: #f5b942; }
+.mic-knopf { display: flex; align-items: center; justify-content: center; gap: 9px; width: 100%; min-height: 48px; padding: 13px 18px; border-radius: 12px; font-size: 15px; line-height: 1.2; box-sizing: border-box; font-weight: 700; color: #d8f7e4; cursor: pointer; background: #12291c; border: 1px solid #2a7d4b; position: relative; overflow: hidden; }
+.mic-knopf .fuell { position: absolute; left: 0; bottom: 0; height: 4px; width: 0; background: #2ecc71; transition: width .08s linear; }
+.mic-knopf.stumm { background: #2a1517; border-color: #a33b3b; color: #ffc9c4; }
+.mic-knopf.fehler { background: #2a2212; border-color: #8a6a22; color: #f7dfa8; }
+.mic-knopf.aus { background: #1a1b22; border-color: #343748; color: #c9cbdc; }
+.mic-knopf.stumm .fuell, .mic-knopf.fehler .fuell, .mic-knopf.aus .fuell { display: none; }
+.mic-hinweis { margin-top: 10px; padding: 12px 14px; border-radius: 10px; font-size: 13px; line-height: 1.5; background: rgba(245, 185, 66, .1); border: 1px solid rgba(245, 185, 66, .35); color: #ddd; }
+.mic-hinweis b { color: #f5b942; display: block; margin-bottom: 3px; }
+.mic-hinweis .btn-browse { margin-top: 9px; color: #ddd; border-color: #4a4a55; }
 .stream-start-hint { margin: 7px 2px 0; font-size: 12.5px; color: #9a9ab0; line-height: 1.4; text-align: center; }
 .btn-group-start { background: linear-gradient(135deg, var(--accent), #6a8cff); box-shadow: 0 4px 16px rgba(var(--accent-rgb), .28); }
 .btn-group-start:hover { box-shadow: 0 7px 22px rgba(var(--accent-rgb), .42); }
