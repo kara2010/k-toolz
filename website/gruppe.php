@@ -1570,15 +1570,55 @@ echo <<<'HTMLJS'
   // Fehler des <video>: Faellt die Tonausgabe des Geraets aus, haelt Chrome Bild UND Ton an. play() bewirkt
   // dann nichts, und weil weiter Bilder dekodiert werden, haelt der Watchdog die Kachel fuer gesund - sie
   // blieb dauerhaft stehen. Nur neues Anhaengen des Streams loescht den Fehler (hoechstens 3-mal je Minute).
-  function tileFehler(t) {
-    var v = t.video, so = v.srcObject, jetzt = Date.now()
-    if (!v.error || !so || (document.visibilityState !== 'visible' && !pipWin)) return
-    t.fehler = (t.fehler || []).filter(function (x) { return jetzt - x < 60000 })
-    if (t.fehler.length >= 3) return
-    t.fehler.push(jetzt)
-    v.srcObject = null; v.srcObject = so
-    v.play().catch(function () {})
+  // Chrome benutzt fuer ALLE Kacheln einer Seite EINE gemeinsame Tonausgabe, meldet ihren Ausfall aber nur
+  // einer Kachel und schliesst sie erst, wenn keine Kachel sie mehr benutzt. Darum immer alle Kacheln
+  // gemeinsam loesen und wieder anhaengen - bei nur einer bliebe der Ton der uebrigen dauerhaft weg.
+  var tonFehler = []
+  function alleNeuAnhaengen() {
+    var l = []
+    tiles.forEach(function (t) { if (t.video.srcObject) l.push([t.video, t.video.srcObject]) })
+    l.forEach(function (x) { x[0].srcObject = null })
+    l.forEach(function (x) { x[0].srcObject = x[1]; x[0].play().catch(function () {}) })
   }
+  function tileFehler(t) {
+    var jetzt = Date.now()
+    if (!t.video.error || !t.video.srcObject || (document.visibilityState !== 'visible' && !pipWin)) return
+    tonFehler = tonFehler.filter(function (x) { return jetzt - x < 60000 })
+    if (tonFehler.length >= 3) return
+    tonFehler.push(jetzt)
+    alleNeuAnhaengen()
+  }
+  // Ton-Waechter (wie im Einzelplayer, dort ausfuehrlich begruendet): das Geraet nimmt keinen Ton mehr ab,
+  // ohne dass Chrome einen Fehler meldet. Der Zaehler gilt fuer die gemeinsame Tonausgabe, es genuegt also
+  // die Statistik einer Kachel. Wartezeit je Versuch laenger, hoechstens 3 Versuche, bei einem Geraet, das
+  // noch nie Ton abgenommen hat, nur 1; ein Tipp auf den Ton erlaubt neue Versuche.
+  var tw = { n: -1, seit: 0, stand: Date.now(), vers: 0, zuletzt: 0, prueft: false }
+  setInterval(function () {
+    var a = null, jetzt = Date.now()
+    if (document.visibilityState === 'visible' || pipWin) tiles.forEach(function (t) {
+      var so = t.video.srcObject
+      if (!a && t.pc && so && so.getAudioTracks().length && !t.video.error && !t.video.paused) a = t
+    })
+    if (!a) { tw.n = -1; return }
+    if (tw.prueft || (jetzt - tw.stand > 10000 && jetzt - tw.zuletzt < 1900)) return
+    tw.prueft = true; tw.zuletzt = jetzt
+    a.pc.getStats().then(function (s) {
+      tw.prueft = false
+      var po = null, z = Date.now()
+      s.forEach(function (r) { if (r.type === 'media-playout') po = r })
+      if (!po || po.totalSamplesCount == null) { tw.n = -1; return }
+      if (po.totalSamplesCount !== tw.n) {
+        tw.n = po.totalSamplesCount; tw.seit = z
+        if (z - tw.stand > 10000) tw.vers = 0
+        return
+      }
+      if (z - tw.seit < 900 + tw.vers * 1000) return
+      tw.stand = z
+      if (tw.vers >= (tw.n > 0 ? 3 : 1)) return
+      tw.vers++; tw.seit = z
+      alleNeuAnhaengen()
+    }).catch(function () { tw.prueft = false })
+  }, 500)
   function framesDecoded(t) {
     return new Promise(function (res) {
       if (!t.pc) return res(null)
@@ -1619,6 +1659,7 @@ echo <<<'HTMLJS'
 
   function setActiveAudio(id) {
     everInteracted = true
+    tw.vers = 0
     document.getElementById('soundHint').classList.remove('show')
     activeAudioId = (activeAudioId === id) ? null : id
     // Wahl je Raum merken: nach Reload/Reconnect kommt der Ton (nach der ersten

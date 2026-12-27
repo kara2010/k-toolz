@@ -319,8 +319,8 @@
   // Der Player pausiert nie selbst; trotzdem meldete das Handy zweimal "pausiert" kurz nach dem Start
   // (Protokolle 25.12.2026). Festgehalten wird, WANN der Browser was meldet, jeweils mit Zehntelsekunden
   // seit der Stream-Zuweisung: m = Metadaten, P = play, g = playing (Bild laeuft), p = pause, w = waiting,
-  // s = stalled, e = emptied (neuer Ladevorgang), x = ended, A/W/F = Stream neu angehaengt (Anzeige-Waechter /
-  // Pausen-Reaktion / nach Fehler des <video>), R = play() abgelehnt (N = nicht erlaubt, A = durch Pause abgebrochen, L = durch neuen
+  // s = stalled, e = emptied (neuer Ladevorgang), x = ended, A/W/F/K = Stream neu angehaengt (Anzeige-Waechter /
+  // Pausen-Reaktion / nach Fehler des <video> / Ton-Waechter), R = play() abgelehnt (N = nicht erlaubt, A = durch Pause abgebrochen, L = durch neuen
   // Ladevorgang abgebrochen, O = anderes). Hinter "p" steht der Zustand in diesem Moment:
   // sichtbar, Fokus, Nutzeraktion erfolgt (je 1/0), readyState, Fehlercode des <video> (0 = keiner),
   // Herkunft der Seite (siehe evHerkunft) und Zahl der Spuren im Stream. v/h = Seite wird sichtbar/unsichtbar
@@ -381,6 +381,7 @@
     })
   }
   function enableSound() {   // Tipp auf die grosse Aufforderung mitten im Bild
+    _tw.vers = 0
     v.muted = false
     if (Number(volSlider.value) === 0) volSlider.value = 100
     abspielen()
@@ -392,6 +393,7 @@
     applyVol()
   }
   function toggleMute() {
+    _tw.vers = 0
     v.muted = !v.muted
     if (!v.muted) { if (Number(volSlider.value) === 0) volSlider.value = 100; abspielen() }
     applyVol()
@@ -1250,6 +1252,42 @@
     _fehler.push(t); neuAnhaengen('F')
   }
   v.addEventListener('error', function () { setTimeout(fehlerBeheben, 0) })
+  // --- Ton-Waechter: das Geraet holt keinen Ton mehr ab ------------------------------------------------
+  // Gemessen 27.12.2026 (Handy, erster Start nach laengerer Pause): Tonpakete kamen durchgehend an, die
+  // Tonausgabe nahm aber nur die ersten rund 20 ms ab und danach nichts mehr - ohne Fehler, ohne Pause, das
+  // Bild lief weiter. Chrome ueberwacht das nicht selbst. Der Zaehler totalSamplesCount (media-playout)
+  // steigt bei jeder Tonanforderung des Geraets, auch stumm und auch ohne ankommende Pakete; steht er, laeuft
+  // die Tonausgabe nicht. Dann den Stream neu anhaengen: das schliesst die Tonausgabe und oeffnet eine neue.
+  // Der Waechter laeuft ab der Stream-Zuweisung, greift also meist schon vor dem ersten Bild. Wartezeit je
+  // Versuch laenger (langsame Geraete, Bluetooth), nach 3 erfolglosen Versuchen Schluss bis zur naechsten
+  // Verbindung oder zum Tipp auf den Ton; hat das Geraet noch nie Ton abgenommen (PC ohne Tonausgabe), nur
+  // 1 Versuch. Browser ohne diesen Zaehler bleiben unberuehrt. Ereignis im Protokoll: K.
+  var _tw = { pc: null, n: -1, seit: 0, stand: 0, vers: 0, zuletzt: 0, prueft: false }
+  setInterval(function () {
+    var pc = window._pc, so = v.srcObject, t = Date.now()
+    if (pc !== _tw.pc) { _tw.pc = pc; _tw.n = -1; _tw.vers = 0; _tw.stand = t }
+    if (!pc || !so || !so.getAudioTracks().length || v.error || v.paused || document.visibilityState !== 'visible' || _halt || retrying) { _tw.n = -1; return }
+    if (_tw.prueft || (t - _tw.stand > 10000 && t - _tw.zuletzt < 1900)) return   // laeuft stabil: nur noch alle 2 s nachsehen
+    _tw.prueft = true; _tw.zuletzt = t
+    pc.getStats().then(function (s) {
+      _tw.prueft = false
+      if (window._pc !== pc || v.srcObject !== so || v.error || v.paused) return
+      var po = null, jetzt = Date.now()
+      s.forEach(function (r) { if (r.type === 'media-playout') po = r })
+      if (!po || po.totalSamplesCount == null) { _tw.n = -1; return }
+      if (po.totalSamplesCount !== _tw.n) {
+        _tw.n = po.totalSamplesCount; _tw.seit = jetzt
+        if (jetzt - _tw.stand > 10000) _tw.vers = 0
+        return
+      }
+      if (jetzt - _tw.seit < 900 + _tw.vers * 1000) return
+      _tw.stand = jetzt
+      if (_tw.vers >= (_tw.n > 0 ? 3 : 1)) return
+      _tw.vers++; _tw.seit = jetzt
+      console.warn('[ton] Geraet nimmt keinen Ton ab -> Stream neu anhaengen, Versuch ' + _tw.vers)
+      neuAnhaengen('K')
+    }).catch(function () { _tw.prueft = false })
+  }, 500)
   var _wdFrames = -1, _wdStall = 0
   window._wdStarted = Date.now()
   setInterval(function () {
