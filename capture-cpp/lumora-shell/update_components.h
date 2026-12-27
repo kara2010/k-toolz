@@ -42,17 +42,20 @@ struct Deps {   // Abhaengigkeiten aus main.cpp (kein Zugriff auf dessen Statics
     std::function<std::string(const std::string&)> httpGetBody;   // "" bei Fehler
     std::function<void(const std::string&)> log;
     std::function<void(const std::string&, const json&)> notify;  // sendToUi
-    std::string tools;   // eingeschaltete Werkzeuge fuer den Link der Programmdatei (s. withTools), z. B. "osd-stream"
+    // Erste Abfrage nach einem Update (sonst leer), z. B. "m=1&v=4.1.2&t=osd-stream&a=4.1.1&l=de&w=11" (s. updateAbfrage
+    // in main.cpp). Sie ERSETZT einmalig den Abruf des Manifests (update-datei.php liefert dasselbe);
+    // counted() wird gerufen, sobald das geklappt hat.
+    std::string firstQuery;
+    std::function<void()> counted;
 };
 
-// Eingeschaltete Werkzeuge an den Link der Programmdatei bzw. des Installers haengen (?t=osd-stream): alle Werkzeuge
-// stecken in EINER exe, der Server saehe sonst nicht, fuer welche ein Update geladen wird. Kein eigener Abruf, keine
-// Kennung. Webserver ohne Auswertung ignorieren die Angabe.
-inline std::string withTools(const std::string& url, const std::string& tools) {
-    if (url.empty() || tools.empty() || url.find('?') != std::string::npos || url.find('#') != std::string::npos) return url;
-    return url + "?t=" + tools;
+// Dreiteilige Version aus der Versionsressource einer Programmdatei, "" wenn keine da ist.
+inline std::string fileVersion3(const std::wstring& f) {
+    DWORD h = 0, sz = GetFileVersionInfoSizeW(f.c_str(), &h); if (!sz) return "";
+    std::string buf(sz, 0); VS_FIXEDFILEINFO* v = nullptr; UINT len = 0;
+    if (!GetFileVersionInfoW(f.c_str(), 0, sz, &buf[0]) || !VerQueryValueW(buf.data(), L"\\", (void**)&v, &len) || !v) return "";
+    return std::to_string(HIWORD(v->dwProductVersionMS)) + "." + std::to_string(LOWORD(v->dwProductVersionMS)) + "." + std::to_string(HIWORD(v->dwProductVersionLS));
 }
-
 // --- SHA-256 einer Datei (CNG) als lowercase-Hex ---
 inline std::string sha256File(const std::wstring& path) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -139,6 +142,22 @@ inline int cmpVer3(const std::string& a, const std::string& b) {
     return 0;
 }
 
+// Adresse der ersten Abfrage nach einem Update: neben dem Manifest liegt update-datei.php. Fremde Feeds -> "".
+inline std::string firstQueryUrl(const std::string& feed, const std::string& query) {
+    static const std::string ende = "/updates/k-toolz-components.json";
+    if (query.empty() || feed.size() <= ende.size() || feed.compare(feed.size() - ende.size(), ende.size(), ende) != 0) return "";
+    return feed.substr(0, feed.size() - ende.size()) + "/update-datei.php?" + query;
+}
+// Laeuft diese Programmdatei gerade zum ersten Mal nach einem Komponenten-Update? Beleg: die Sicherung k-toolz.exe.old des
+// Tauschs liegt noch da UND der gemerkte Komponentenstand ist genau diese Version. VOR cleanupOldFiles aufrufen. Rueckgabe:
+// Kennzeichen dieses Tauschs (Version@Schreibzeit der exe; blieb die Sicherung gesperrt liegen, zaehlt er so nicht doppelt) oder "".
+inline std::string freshSwap(const std::wstring& dir, const std::string& ver, const std::string& componentsVersion) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (ver.empty() || ver != componentsVersion || GetFileAttributesW((dir + L"\\k-toolz.exe.old").c_str()) == INVALID_FILE_ATTRIBUTES
+        || !GetFileAttributesExW((dir + L"\\k-toolz.exe").c_str(), GetFileExInfoStandard, &a)) return "";
+    return ver + "@" + std::to_string(((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime);
+}
+
 // Ein Update-Durchlauf. Rueckgabe: Manifest-Version, wenn Komponenten getauscht
 // wurden (Aufrufer merkt sie sich als componentsVersion), sonst "".
 // restartRequired (out): true, wenn lumora-shell.exe SELBST getauscht wurde - dann laeuft der
@@ -150,7 +169,15 @@ inline std::string runOnce(const Deps& d, const std::wstring& appDir, const std:
     json s = d.loadSettings();
     std::string feed = jv(s, "componentFeed", std::string("https://k-toolz.de/updates/k-toolz-components.json"));
 
-    std::string body = d.httpGetBody(feed);
+    std::string body;
+    if (!d.firstQuery.empty()) {
+        const std::string url = firstQueryUrl(feed, d.firstQuery);
+        if (!url.empty()) body = d.httpGetBody(url);
+        json p = json::parse(body, nullptr, false);
+        if (p.is_object() && p.contains("files")) { if (d.counted) d.counted(); }
+        else body.clear();   // Skript fehlt/antwortet anders -> wie immer das Manifest laden, Zaehlung beim naechsten Mal
+    }
+    if (body.empty()) body = d.httpGetBody(feed);
     if (body.empty()) return "";
     json m = json::parse(body, nullptr, false);
     if (!m.is_object() || !m.contains("files")) return "";
@@ -181,7 +208,6 @@ inline std::string runOnce(const Deps& d, const std::wstring& appDir, const std:
     for (auto& it : todo) {
         std::string url = baseUrl + it.path;
         for (auto& c : url) if (c == '\\') c = '/';
-        if (it.path == "k-toolz.exe") url = withTools(url, d.tools);   // nur diese Datei zaehlt der Server je Update
         std::string data = d.httpGetBody(url);
         if (data.empty()) { d.log("comp-update: Download fehlgeschlagen: " + it.path); return ""; }
         ufs::path dst = stage / it.path;

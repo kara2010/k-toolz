@@ -408,6 +408,26 @@ FunctionEnd
   CreateShortCut "$SMPROGRAMS\${name}.lnk" "$INSTDIR\k-toolz.exe" "--mode=${key}" "$INSTDIR\icons\${icofile}.ico" 0
 !macroend
 
+; Update aus der App (sie laedt den Installer als K-Toolz-Update.exe und startet ihn mit /S): vorherige Version fuer den
+; ersten Start der neuen hinterlegen. Die App zaehlt damit ein angekommenes Update genau einmal und loescht den Wert.
+Function noteUpdateFrom
+  ${If} ${Silent}
+  ${AndIf} $IsUpdate == "1"
+  ${AndIf} $EXEFILE == "K-Toolz-Update.exe"
+  ${AndIf} ${FileExists} "$INSTDIR\k-toolz.exe"
+    ClearErrors
+    GetDLLVersion "$INSTDIR\k-toolz.exe" $R0 $R1
+    ${IfNot} ${Errors}
+      IntOp $R2 $R0 >> 16
+      IntOp $R2 $R2 & 0xFFFF
+      IntOp $R3 $R0 & 0xFFFF
+      IntOp $R4 $R1 >> 16
+      IntOp $R4 $R4 & 0xFFFF
+      WriteRegStr HKCU "Software\K-Toolz" "UpdateVon" "$R2.$R3.$R4"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 Section "K-Toolz"
   ; Laufende App IMMER beenden (sonst sperrt die exe das Kopieren). Neue und alte Namen (Stand vor der Umbenennung).
   DetailPrint "Beende laufende K-Toolz-Prozesse..."
@@ -460,6 +480,7 @@ Section "K-Toolz"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "com.lumora.app"
   ${EndIf}
 
+  Call noteUpdateFrom   ; vor dem Ueberschreiben: vorherige Version festhalten
   SetOutPath "$INSTDIR"
   File /r "${SRCDIR}\*.*"
 

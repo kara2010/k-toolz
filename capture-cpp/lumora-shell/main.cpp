@@ -343,7 +343,7 @@ static std::vector<std::string> activeModules(const json& s) {
     return out;
 }
 static bool moduleActive(const json& s, const char* key) { for (auto& k : activeModules(s)) if (k == key) return true; return false; }
-// Eingeschaltete Werkzeuge fuer den Update-Link ("osd-stream"), Reihenfolge wie kModules.
+// Eingeschaltete Werkzeuge fuer die Update-Zaehlung ("osd-stream"), Reihenfolge wie kModules.
 static std::string updateTools(const json& s) { std::string t; for (auto& k : activeModules(s)) t += (t.empty() ? "" : "-") + k; return t; }
 // Das einzige aktive Modul - oder nullptr, wenn die Suite gemeint ist.
 static const ModuleDef* soleModule(const json& s) { auto a = activeModules(s); return a.size() == 1 ? moduleDef(a[0]) : nullptr; }
@@ -7216,6 +7216,49 @@ static std::wstring exeDir() {
     std::wstring s = p; size_t sl = s.find_last_of(L'\\');
     return sl == std::wstring::npos ? s : s.substr(0, sl);
 }
+// ---- Angekommene Updates zaehlen ---------------------------------------------------
+// Der erste Start nach einem Update haengt an die ohnehin faellige Update-Abfrage: neue Version, eingeschaltete Werkzeuge,
+// vorherige Version, Oberflaechensprache, Windows 10/11 und ob es ueber den Installer kam. Keine Kennung, genau einmal.
+// Merker in app-settings.json: updateCountPending = "<version>@<kennzeichen>|<zusatz>", updateCounted = "<version>@<kennzeichen>".
+static std::string g_updOffen;   // wie updateCountPending; gilt auch, wenn das Speichern scheiterte. Nur Update-Thread
+// Speichern mit Nachpruefung: ist die Datei beim Start kurz gesperrt (beobachtet: Fehler 32), waere der Merker sonst weg.
+template<class F, class P> static bool settingsSicher(F&& aendern, P&& steht) {
+    for (int i = 0; i < 20; ++i) { if (i) Sleep(250); settingsAendern(aendern); if (steht(loadSettings())) return true; }
+    return false;
+}
+static int windowsGeneration() {   // 10 oder 11, 0 = unbekannt
+    RTL_OSVERSIONINFOW vi{ sizeof(vi) };
+    auto f = (LONG(WINAPI*)(RTL_OSVERSIONINFOW*))GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    return f && f(&vi) == 0 && vi.dwMajorVersion == 10 ? (vi.dwBuildNumber >= 22000 ? 11 : 10) : 0;
+}
+static std::string updateAbfrage(const json& s, const std::string& offen) {
+    const size_t p = offen.find('|');
+    if (p == std::string::npos || offen.compare(0, shellVersion().size() + 1, shellVersion() + "@") != 0) return "";
+    const int win = windowsGeneration();
+    return "m=1&v=" + shellVersion() + "&t=" + updateTools(s) + offen.substr(p + 1) + "&l=" + narrow(uiLang()) + (win ? "&w=" + std::to_string(win) : "");
+}
+static void updateGezaehlt() {
+    const std::string k = g_updOffen.substr(0, g_updOffen.find('|')); g_updOffen.clear();
+    settingsSicher([&](json& x) { x["updateCounted"] = k; x.erase("updateCountPending"); },
+                   [&](const json& x) { return jv(x, "updateCounted", "") == k && !x.contains("updateCountPending"); });
+}
+// Beim Start, VOR cleanupOldFiles: kam diese Version gerade durch ein Update? Zwei Belege: der Installer hinterlegt beim
+// Update aus der App die vorherige Version (HKCU\Software\K-Toolz\UpdateVon), der Komponenten-Tausch die Datei k-toolz.exe.old.
+static void updateErkennen(const std::wstring& dir) {
+    json s = loadSettings();
+    g_updOffen = jv(s, "updateCountPending", "");
+    wchar_t von[64] = {}; DWORD cb = sizeof(von); std::string neu;
+    const bool inst = RegGetValueW(HKEY_CURRENT_USER, L"Software\\K-Toolz", L"UpdateVon", RRF_RT_REG_SZ, nullptr, von, &cb) == ERROR_SUCCESS;
+    if (inst) neu = shellVersion() + "@i" + std::to_string(GetTickCount64()) + "-" + std::to_string(time(nullptr)) + "|&i=1&a=" + narrow(von);
+    else {
+        const std::string k = luupd::freshSwap(dir, shellVersion(), jv(s, "componentsVersion", ""));
+        if (!k.empty() && jv(s, "updateCounted", "") != k) neu = k + "|&a=" + luupd::fileVersion3(dir + L"\\k-toolz.exe.old");
+    }
+    if (neu.empty()) return;
+    g_updOffen = neu;
+    settingsSicher([&](json& x) { x["updateCountPending"] = neu; }, [&](const json& x) { return jv(x, "updateCountPending", "") == neu; });
+    if (inst) RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\K-Toolz", L"UpdateVon");
+}
 // Ein Komponenten-Durchlauf (blockierend, im Update-Thread aufrufen)
 static void componentUpdateOnce() {
     luupd::Deps d;
@@ -7226,7 +7269,8 @@ static void componentUpdateOnce() {
     };
     d.log = [](const std::string& m) { lulaunch::playLog(dataDir(), m); };
     d.notify = [](const std::string& ch, const json& v) { sendToUi(ch, v); };
-    d.tools = updateTools(loadSettings());
+    d.firstQuery = updateAbfrage(loadSettings(), g_updOffen);   // leer, wenn nichts zu zaehlen ist
+    d.counted = []() { updateGezaehlt(); };
     bool restartRequired = false;
     std::string applied = luupd::runOnce(d, exeDir(), effectiveVersion(), &restartRequired);
     if (!applied.empty()) {
@@ -7254,6 +7298,7 @@ static void componentUpdateOnce() {
 }
 static void setupAutoUpdate() {
     fadenStart([]() {
+        updateErkennen(exeDir());
         luupd::cleanupOldFiles(exeDir());   // .old-Reste des letzten Swaps (jetzt entsperrbar)
         if (luupd::syncUninstallVersion(exeDir(), widen(shellVersion())))
             lulaunch::playLog(dataDir(), "comp-update: Version in Windows auf " + shellVersion() + " gesetzt");
@@ -7277,6 +7322,11 @@ static void setupAutoUpdate() {
             std::string ch = jv(loadSettings(), "updateChannel", "auto");
             if (ch == "store" || ch == "off") return;         // Store/abgeschaltet: kein Selbst-Update
             if (ch != "installer") componentUpdateOnce();      // 1) Komponenten (atomar)
+            else {   // ohne Komponenten-Abfrage: ein angekommenes Update einmal eigens melden
+                const std::string q = updateAbfrage(loadSettings(), g_updOffen);
+                const std::string url = q.empty() ? "" : luupd::firstQueryUrl(jv(loadSettings(), "componentFeed", "https://k-toolz.de/updates/k-toolz-components.json"), q);
+                if (!url.empty() && luart::httpGet(url, L"", 15000).status == 200) updateGezaehlt();
+            }
             checkForUpdates(false);                            // 2) voller Installer (Fallback/Sprung)
             Sleep(6 * 3600 * 1000);                            // alle 6h erneut (nicht nur beim Start)
         }
@@ -7347,7 +7397,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (g_updBusy.load() || g_updUrl.empty()) return false;
         g_updBusy = true;
         fadenStart([]() {
-            luart::HttpResp r = luart::httpGet(luupd::withTools(g_updUrl, updateTools(loadSettings())), L"", 180000);   // Installer ist klein (~13 MB)
+            luart::HttpResp r = luart::httpGet(g_updUrl, L"", 180000);   // Installer ist klein (~13 MB)
             if (r.status != 200 || r.body.empty()) { sendToUi("update-error", { {"message", "Download fehlgeschlagen"} }); g_updBusy = false; return; }
             wchar_t tmp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tmp);
             const std::wstring ziel = std::wstring(tmp) + L"K-Toolz-Update.exe";
@@ -9474,10 +9524,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         pruef("alte Auswahl eines weiteren Ausgangs findet die Karte", a && a->idx == 0);
         pruef("unbekannter Index findet nichts", luadl::cardOf(l, 99) == nullptr);
 
-        pruef("Update-Link nennt die eingeschalteten Werkzeuge in fester Reihenfolge",
-              luupd::withTools("https://x.test/k-toolz.exe", updateTools({ {"activeModules", {"stream", "osd"}} })) == "https://x.test/k-toolz.exe?t=osd-stream");
+        pruef("Werkzeuge fuer die Zaehlung in fester Reihenfolge", updateTools({ {"activeModules", {"stream", "osd"}} }) == "osd-stream");
+        {
+            const std::string q = updateAbfrage({ {"activeModules", {"stream", "osd"}}, {"language", "en"} }, shellVersion() + "@123|&i=1&a=4.1.1");
+            pruef("Abfrage nennt Version, Werkzeuge, Vorversion und Weg", q.rfind("m=1&v=" + shellVersion() + "&t=osd-stream&i=1&a=4.1.1&l=", 0) == 0);
+            pruef("Merker einer anderen Version wird nicht gemeldet", updateAbfrage(json::object(), "0.0.1@123|&a=0.0.0").empty() && updateAbfrage(json::object(), "").empty());
+        }
         pruef("ohne Auswahl gelten alle Werkzeuge", updateTools(json::object()) == "osd-stream-stutter-wheel-launcher");
-        pruef("Link mit eigener Abfrage bleibt unveraendert", luupd::withTools("https://x.test/a.exe?k=1", "osd") == "https://x.test/a.exe?k=1");
+        pruef("erste Abfrage nach dem Update liegt neben dem Manifest", luupd::firstQueryUrl("https://x.test/updates/k-toolz-components.json", "m=1") == "https://x.test/update-datei.php?m=1");
+        pruef("fremder Feed: keine erste Abfrage", luupd::firstQueryUrl("https://x.test/anderes.json", "m=1").empty() && luupd::firstQueryUrl("https://x.test/updates/k-toolz-components.json", "").empty());
+        {
+            const std::wstring td = std::wstring(tmp) + L"\\ktoolz-test-tausch"; CreateDirectoryW(td.c_str(), nullptr);
+            DeleteFileW((td + L"\\k-toolz.exe.old").c_str()); writeFile(td + L"\\k-toolz.exe", "x");
+            pruef("ohne Sicherung kein frischer Tausch", luupd::freshSwap(td, "4.1.2", "4.1.2").empty());
+            writeFile(td + L"\\k-toolz.exe.old", "x");
+            pruef("Tausch erkannt, Kennzeichen beginnt mit der Version", luupd::freshSwap(td, "4.1.2", "4.1.2").rfind("4.1.2@", 0) == 0);
+            pruef("anderer Komponentenstand (Installer/Downgrade) zaehlt nicht", luupd::freshSwap(td, "4.1.2", "4.1.1").empty() && luupd::freshSwap(td, "4.1.2", "").empty());
+        }
 
         const wchar_t* K = L"Software\\K-Toolz-Selbsttest-Eintrag";
         auto setz = [&](const wchar_t* n, const std::wstring& v) { RegSetKeyValueW(HKEY_CURRENT_USER, K, n, REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2)); };
