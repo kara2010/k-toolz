@@ -6,7 +6,9 @@
 //     einmal geladen; alle anderen Komponenten-Dateien liefert der Server weiter direkt aus)
 //   updates/<Installer>.exe -> ein Update ueber den vollen Installer
 // Das Skript liefert die Datei unveraendert aus (auch HEAD und einfache Range-Anfragen) und schreibt je Update eine
-// Zeile in data/updates-JJJJ-MM.csv: Zeit (UTC, auf 5 Minuten gerundet),Weg (komponenten|installer),Zielversion.
+// Zeile in data/updates-JJJJ-MM.csv: Zeit (UTC, auf 5 Minuten gerundet),Weg (komponenten|installer),Zielversion und,
+// sofern der Link sie nennt, die eingeschalteten Werkzeuge (?t=osd-stream; Versionen nach 4.1.1).
+// Mit den Downloads (download.php, data/log-*.csv und count-*.txt) hat das nichts zu tun: Updates zaehlen dort NIE mit.
 // Sonst wird NICHTS gespeichert (keine IP, kein User-Agent; Datenschutzerklaerung Punkt 4).
 // Nicht gezaehlt: HEAD, Folge-Teilstuecke (Range nicht ab Byte 0), Suchmaschinen/Bots/Link-Vorschauen und
 // Browser-Seitenaufrufe (Sec-Fetch-Mode: navigate = jemand oeffnet die Datei direkt im Browser).
@@ -36,10 +38,16 @@ function zaehlbar() {
     if (($_SERVER['HTTP_SEC_FETCH_MODE'] ?? '') === 'navigate') return false;
     return true;
 }
+// Werkzeuge aus dem ORIGINAL-Link lesen: die .htaccess-Regel reicht nur v und f weiter. Nur bekannte Namen, feste Reihenfolge.
+function werkzeuge() {
+    parse_str((string) parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_QUERY), $q);
+    $t = isset($q['t']) && is_string($q['t']) ? explode('-', substr($q['t'], 0, 80)) : [];
+    return implode('-', array_values(array_intersect(['osd', 'stream', 'stutter', 'wheel', 'launcher'], $t)));
+}
 // Die Statistik darf das Update nie aufhalten: schlaegt das Schreiben fehl, laeuft die Auslieferung weiter
 if ($weg !== '' && zaehlbar()) {
     $t = time(); $t -= $t % 300;
-    @file_put_contents(__DIR__ . '/data/updates-' . gmdate('Y-m', $t) . '.csv', gmdate('Y-m-d\TH:i\Z', $t) . ",$weg,$ver\n", FILE_APPEND | LOCK_EX);
+    @file_put_contents(__DIR__ . '/data/updates-' . gmdate('Y-m', $t) . '.csv', gmdate('Y-m-d\TH:i\Z', $t) . ",$weg,$ver" . (($w = werkzeuge()) !== '' ? ",$w" : '') . "\n", FILE_APPEND | LOCK_EX);
 }
 
 // --- Auslieferung (wie der Webserver: ganze Datei oder ein einfacher Byte-Bereich) ---

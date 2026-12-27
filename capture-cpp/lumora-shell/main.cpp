@@ -343,6 +343,8 @@ static std::vector<std::string> activeModules(const json& s) {
     return out;
 }
 static bool moduleActive(const json& s, const char* key) { for (auto& k : activeModules(s)) if (k == key) return true; return false; }
+// Eingeschaltete Werkzeuge fuer den Update-Link ("osd-stream"), Reihenfolge wie kModules.
+static std::string updateTools(const json& s) { std::string t; for (auto& k : activeModules(s)) t += (t.empty() ? "" : "-") + k; return t; }
 // Das einzige aktive Modul - oder nullptr, wenn die Suite gemeint ist.
 static const ModuleDef* soleModule(const json& s) { auto a = activeModules(s); return a.size() == 1 ? moduleDef(a[0]) : nullptr; }
 static std::wstring appDisplayName(const json& s) { const ModuleDef* d = soleModule(s); return d ? d->name : kSuiteName; }
@@ -7224,6 +7226,7 @@ static void componentUpdateOnce() {
     };
     d.log = [](const std::string& m) { lulaunch::playLog(dataDir(), m); };
     d.notify = [](const std::string& ch, const json& v) { sendToUi(ch, v); };
+    d.tools = updateTools(loadSettings());
     bool restartRequired = false;
     std::string applied = luupd::runOnce(d, exeDir(), effectiveVersion(), &restartRequired);
     if (!applied.empty()) {
@@ -7344,7 +7347,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (g_updBusy.load() || g_updUrl.empty()) return false;
         g_updBusy = true;
         fadenStart([]() {
-            luart::HttpResp r = luart::httpGet(g_updUrl, L"", 180000);   // Installer ist klein (~13 MB)
+            luart::HttpResp r = luart::httpGet(luupd::withTools(g_updUrl, updateTools(loadSettings())), L"", 180000);   // Installer ist klein (~13 MB)
             if (r.status != 200 || r.body.empty()) { sendToUi("update-error", { {"message", "Download fehlgeschlagen"} }); g_updBusy = false; return; }
             wchar_t tmp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tmp);
             const std::wstring ziel = std::wstring(tmp) + L"K-Toolz-Update.exe";
@@ -9470,6 +9473,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         const luadl::Adapter* a = luadl::cardOf(l, 3);
         pruef("alte Auswahl eines weiteren Ausgangs findet die Karte", a && a->idx == 0);
         pruef("unbekannter Index findet nichts", luadl::cardOf(l, 99) == nullptr);
+
+        pruef("Update-Link nennt die eingeschalteten Werkzeuge in fester Reihenfolge",
+              luupd::withTools("https://x.test/k-toolz.exe", updateTools({ {"activeModules", {"stream", "osd"}} })) == "https://x.test/k-toolz.exe?t=osd-stream");
+        pruef("ohne Auswahl gelten alle Werkzeuge", updateTools(json::object()) == "osd-stream-stutter-wheel-launcher");
+        pruef("Link mit eigener Abfrage bleibt unveraendert", luupd::withTools("https://x.test/a.exe?k=1", "osd") == "https://x.test/a.exe?k=1");
 
         const wchar_t* K = L"Software\\K-Toolz-Selbsttest-Eintrag";
         auto setz = [&](const wchar_t* n, const std::wstring& v) { RegSetKeyValueW(HKEY_CURRENT_USER, K, n, REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2)); };

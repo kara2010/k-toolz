@@ -42,7 +42,16 @@ struct Deps {   // Abhaengigkeiten aus main.cpp (kein Zugriff auf dessen Statics
     std::function<std::string(const std::string&)> httpGetBody;   // "" bei Fehler
     std::function<void(const std::string&)> log;
     std::function<void(const std::string&, const json&)> notify;  // sendToUi
+    std::string tools;   // eingeschaltete Werkzeuge fuer den Link der Programmdatei (s. withTools), z. B. "osd-stream"
 };
+
+// Eingeschaltete Werkzeuge an den Link der Programmdatei bzw. des Installers haengen (?t=osd-stream): alle Werkzeuge
+// stecken in EINER exe, der Server saehe sonst nicht, fuer welche ein Update geladen wird. Kein eigener Abruf, keine
+// Kennung. Webserver ohne Auswertung ignorieren die Angabe.
+inline std::string withTools(const std::string& url, const std::string& tools) {
+    if (url.empty() || tools.empty() || url.find('?') != std::string::npos || url.find('#') != std::string::npos) return url;
+    return url + "?t=" + tools;
+}
 
 // --- SHA-256 einer Datei (CNG) als lowercase-Hex ---
 inline std::string sha256File(const std::wstring& path) {
@@ -172,6 +181,7 @@ inline std::string runOnce(const Deps& d, const std::wstring& appDir, const std:
     for (auto& it : todo) {
         std::string url = baseUrl + it.path;
         for (auto& c : url) if (c == '\\') c = '/';
+        if (it.path == "k-toolz.exe") url = withTools(url, d.tools);   // nur diese Datei zaehlt der Server je Update
         std::string data = d.httpGetBody(url);
         if (data.empty()) { d.log("comp-update: Download fehlgeschlagen: " + it.path); return ""; }
         ufs::path dst = stage / it.path;
