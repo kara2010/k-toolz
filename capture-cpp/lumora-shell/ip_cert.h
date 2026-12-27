@@ -385,6 +385,25 @@ inline Info findCached(const std::string& ip, const std::string& kind, int64_t m
     return r;
 }
 
+// Noch gueltige Let's-Encrypt-Zertifikate der Ablage (ohne den Schluessel in den Windows-Speicher zu laden)
+struct Akte { std::wstring datei; std::string ip, der; };
+inline std::vector<Akte> leAkten() {
+    std::vector<Akte> out; const std::wstring dir = certDir();
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"\\LE_*.ktcert").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        Akte a; a.datei = dir + L"\\" + fd.cFileName;
+        std::string plain; if (!unprotect(readFile(a.datei), plain)) continue;
+        json j = json::parse(plain, nullptr, false); SecureZeroMemory(&plain[0], plain.size());
+        if (!j.is_object() || !j.contains("ip") || !j["ip"].is_string() || !j.contains("cert") || !j["cert"].is_string()) continue;
+        if (!j.contains("notAfter") || !j["notAfter"].is_number() || j["notAfter"].get<int64_t>() <= unixNow()) continue;
+        a.ip = j["ip"].get<std::string>(); auto v = unb64(j["cert"].get<std::string>()); a.der.assign(v.begin(), v.end());
+        out.push_back(a);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
 // Beim Start: Schluesselreste aus dem Windows-Schluesselspeicher entfernen (Absturz waehrend eines
 // verschluesselten Streams). Gibt die Anzahl zurueck.
 inline int cleanupKeystore() {
@@ -491,6 +510,29 @@ public:
         if (!install(cr.body, keyName, ip, out)) { deleteKey(keyName); return fail("Zertifikat übernehmen fehlgeschlagen"); }
         step("Let's Encrypt: Zertifikat gespeichert");
         return out;
+    }
+
+    // Zertifikat widerrufen, weil die Adresse nicht mehr zu diesem PC gehoert (Nutzungsvertrag 3.2/3.7).
+    // Grund 5 = cessationOfOperation, so gibt es Let's Encrypt fuer aufgegebene Namen/Adressen vor.
+    // false + endgueltig: abgelehnt, ein neuer Versuch aendert nichts; false ohne: spaeter erneut versuchen.
+    bool revoke(const std::string& der, std::string* err, bool* endgueltig) {
+        auto fail = [&](const HttpResp& r, const char* was) {
+            if (err) *err = std::string(was) + ": " + problem(r);
+            if (endgueltig) *endgueltig = r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429 && r.body.find("badNonce") == std::string::npos;
+            return false;
+        };
+        if (endgueltig) *endgueltig = false;
+        HttpResp d = httpRequest("GET", dirUrl_, "", {}, 15000, true);
+        json dir = json::parse(d.body, nullptr, false);
+        if (d.status != 200 || !dir.is_object()) { if (err) *err = "ACME-Verzeichnis nicht erreichbar"; return false; }
+        newNonce_ = dir.value("newNonce", "");
+        if (!loadAccountKey(err)) return false;
+        HttpResp acc = post(dir.value("newAccount", ""), json{ {"onlyReturnExisting", true} }.dump(), true);   // legt nie ein Konto an
+        if (acc.status != 200) return fail(acc, "ACME-Konto");
+        kid_ = acc.header("location");
+        HttpResp r = post(dir.value("revokeCert", ""), json{ {"certificate", b64(der, true)}, {"reason", 5} }.dump());
+        if (r.status == 200 || r.body.find("alreadyRevoked") != std::string::npos) return true;
+        return fail(r, "Widerruf");
     }
 
     // Der Auftrag kann schon "valid" sein, waehrend der Zertifikatsabruf noch 404 "Certificate not found"

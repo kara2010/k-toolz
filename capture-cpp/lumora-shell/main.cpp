@@ -2242,6 +2242,7 @@ static void bcMapV4(unsigned gen, bool& tcpOk, bool& udpOk) {
     { BC_LOCK; ok = g_bcGen.load() == gen && jv(g_bcState, "active", false); if (ok) { g_bcV4Mapped = true; g_bcV4MappedAt = GetTickCount64(); } }
     if (!ok) { luupnp::unmapPort(BROADCAST_PORT, "TCP"); luupnp::unmapPort(MTX_ICE_UDP, "UDP"); }
 }
+#define TIMER_ZERT 126      // Zertifikate frueherer IP-Adressen widerrufen: 1 min nach dem Start, dann stuendlich
 #define TIMER_IPWATCH 109   // IP-Wechsel-Watcher (5 min): Zwangstrennung/IP-Wechsel nachziehen + Lease-Erneuerung
 #define WM_SHELL_STREAMTIMER (WM_APP + 11)   // Worker -> UI-Thread: Stream-/Gruppen-Timer setzen (wParam=Timer-ID, lParam=ms, 0 = aus)
 // SetTimer/KillTimer auf g_hwnd nur im UI-Thread (Doku: das Fenster muss dem aufrufenden Thread
@@ -3139,6 +3140,49 @@ static std::string bcLinkSchema(const std::string& link, const std::string& host
     if (!https && link.rfind(hs, 0) == 0) return "http://" + link.substr(8);
     return link;
 }
+// ---- Zertifikate frueherer Adressen widerrufen (Nutzungsvertrag von Let's Encrypt, 3.2) ----
+// Gehoert die Adresse eines Zertifikats noch zu diesem PC? 0 = ja oder nicht feststellbar, 1 = nein,
+// 2 = wahrscheinlich nein (der Router nennt seine Adresse nicht; ein VPN saehe genauso aus).
+static int bcZertAdresseWeg(const std::string& ip, const std::string& routerIp, const std::string& stunIp, const std::vector<std::string>& v6Da) {
+    if (ip.find(':') != std::string::npos) {
+        if (v6Da.empty()) return 0;   // gerade kein IPv6 - sagt nichts aus
+        return std::find(v6Da.begin(), v6Da.end(), ip) == v6Da.end() ? 1 : 0;
+    }
+    if (ip == routerIp || ip == stunIp) return 0;
+    const bool routerOeffentlich = !routerIp.empty() && routerIp.rfind("0.", 0) != 0 && !bcIsCgnRange(routerIp) && !lusrv::istLokaleAdresse(routerIp);
+    if (routerOeffentlich) return 1;
+    return stunIp.empty() ? 0 : 2;
+}
+// Unsichere Faelle erst nach einer Stunde. dir leer = Let's Encrypt. Gibt die Zahl der Widerrufe zurueck.
+static int bcZertAufraeumen(const std::string& dir, const std::function<std::string()>& router, const std::string& stunIp, const std::vector<std::string>& v6Da, int64_t jetzt) {
+    static std::map<std::string, int64_t> unklarSeit;   // nur unter g_acmeMx
+    std::lock_guard<std::mutex> lk(g_acmeMx);
+    int n = 0; bool gefragt = false; std::string routerIp;
+    for (auto& a : lucert::leAkten()) {
+        { std::lock_guard<std::mutex> tl(g_tlsMx); if (g_tls4.info.ip == a.ip || g_tls6.info.ip == a.ip) continue; }   // in Benutzung
+        const bool v6 = a.ip.find(':') != std::string::npos;
+        if (!v6 && !gefragt) { gefragt = true; routerIp = router(); }
+        const int weg = bcZertAdresseWeg(a.ip, routerIp, stunIp, v6Da);
+        if (weg == 0) { unklarSeit.erase(a.ip); continue; }
+        if (weg == 2) { auto it = unklarSeit.emplace(a.ip, jetzt).first; if (jetzt - it->second < 3600) continue; }
+        std::string e; bool endgueltig = false, ok = false;
+        try { if (dir.empty()) { lucert::Acme acme; ok = acme.revoke(a.der, &e, &endgueltig); } else { lucert::Acme acme(dir); ok = acme.revoke(a.der, &e, &endgueltig); } }
+        catch (const std::exception& ex) { e = std::string("unerwartete Antwort (") + ex.what() + ")"; }
+        const char* art = v6 ? "IPv6" : "IPv4";
+        if (ok) { ++n; bcLogStream(std::string("tls: Zertifikat einer frueheren ") + art + "-Adresse widerrufen"); }
+        else bcLogStream(std::string("tls: Widerruf (") + art + ") " + (endgueltig ? "abgelehnt, Zertifikat und Schluessel geloescht: " : "gescheitert, naechster Versuch spaeter: ") + e);
+        if (ok || endgueltig) { DeleteFileW(a.datei.c_str()); unklarSeit.erase(a.ip); }
+        else break;   // kein Netz o. ae. - die uebrigen beim naechsten Mal
+    }
+    return n;
+}
+static void bcZertAufraeumenStart(const std::string& stunIp) {
+    fadenStart([stunIp]() {
+        if (lucert::leAkten().empty()) return;   // Verschluesselung nie benutzt: nichts tun, niemanden fragen
+        std::vector<std::string> v6 = luupnp::publicIPv6().empty() ? std::vector<std::string>() : luupnp::globalIPv6Zugewiesen();
+        bcZertAufraeumen("", []() { return luupnp::getExternalIp(); }, stunIp, v6, lucert::unixNow());
+    }).detach();
+}
 // Nach Router-Phase, IP-Wechsel oder Umschalten: je erreichbarer Familie Zertifikat besorgen, Server
 // umstellen, Links umschreiben, Raum aktualisieren. Laeuft im Hintergrund (Let's Encrypt braucht Sekunden).
 static void bcTlsAnwenden(unsigned gen, const std::string& ip4, bool r4, const std::string& ip6, bool r6) {
@@ -3192,6 +3236,7 @@ static void bcTlsAnwenden(unsigned gen, const std::string& ip4, bool r4, const s
     if (bcHasWatchCode()) bcRoomSyncSelf();   // Raum bekommt die https-Adressen (bzw. wieder http)
     bcPushState();
     if (an) bcLogStream(std::string("tls: IPv4 ") + (c4 ? "verschluesselt" : "unverschluesselt") + ", IPv6 " + (c6 ? "verschluesselt" : "unverschluesselt"));
+    bcZertAufraeumenStart(ip4);   // Adresse gewechselt? Dann das alte Zertifikat sofort widerrufen
 }
 
 static void bcRouterPhase(std::vector<std::string> hosts, unsigned gen) {
@@ -8685,6 +8730,11 @@ static LRESULT CALLBACK wndProcKern(HWND h, UINT m, WPARAM w, LPARAM l) {
         }   // WebView2 + PDH-Sensoren vorwaermen (Fenster bleibt versteckt) -> erster OSD-Show ist sofort
         if (w == TIMER_OSDHIDE) { KillTimer(h, TIMER_OSDHIDE); if (g_osdHwnd) ShowWindow(g_osdHwnd, SW_HIDE); return 0; }   // nach dem DComp-Ausblenden verstecken
         if (w == TIMER_SRCWATCH) { srcWatchTick(); return 0; }
+        if (w == TIMER_ZERT) {
+            SetTimer(h, TIMER_ZERT, 3600000, nullptr);
+            std::string v4; if (bcActive()) { BC_LOCK; v4 = g_bcLastRawV4; }
+            bcZertAufraeumenStart(v4); return 0;
+        }
         if (w == TIMER_ANALYZE) { analyzeTick(); return 0; }   // Ruckler-Blackbox: Heartbeat/Tail/Status
         if (w == TIMER_BCAPPLY) {   // Einstellungen live uebernehmen - im Worker (Helfer-Neustart blockierte sonst das Fenster)
             KillTimer(h, TIMER_BCAPPLY);
@@ -9792,6 +9842,57 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
             pruef("Ablage: andere IP findet nichts", lucert::findCached("127.0.0.2", "letsencrypt", 3600).ctx == nullptr);
             pruef("Ablage: zu kurze Restlaufzeit findet nichts", lucert::findCached("127.0.0.1", "letsencrypt", 2LL * 366 * 86400).ctx == nullptr);
         }
+        // Widerruf: Wann gehoert eine Adresse nicht mehr zum PC?
+        {
+            const std::vector<std::string> v6 = { "2001:db8::1", "2001:db8::2" };
+            pruef("Adresse: Router meldet dieselbe -> behalten", bcZertAdresseWeg("198.51.100.7", "198.51.100.7", "203.0.113.9", v6) == 0);   // auch mit VPN
+            pruef("Adresse: Internet sieht dieselbe -> behalten", bcZertAdresseWeg("198.51.100.7", "", "198.51.100.7", v6) == 0);
+            pruef("Adresse: Router meldet eine andere -> widerrufen", bcZertAdresseWeg("198.51.100.7", "203.0.113.9", "", v6) == 1);
+            pruef("Adresse: Router ohne Antwort, Internet sieht eine andere -> abwarten", bcZertAdresseWeg("198.51.100.7", "", "203.0.113.9", v6) == 2);
+            pruef("Adresse: Router offline (0.0.0.0) -> behalten", bcZertAdresseWeg("198.51.100.7", "0.0.0.0", "", v6) == 0);
+            pruef("Adresse: Router hinter Router oder Carrier-NAT ist kein Beleg", bcZertAdresseWeg("198.51.100.7", "192.168.178.2", "", v6) == 0 && bcZertAdresseWeg("198.51.100.7", "100.64.1.1", "", v6) == 0);
+            pruef("Adresse: IPv6 noch am PC -> behalten", bcZertAdresseWeg("2001:db8::2", "", "", v6) == 0);
+            pruef("Adresse: IPv6 nicht mehr am PC -> widerrufen", bcZertAdresseWeg("2001:db8::3", "", "", v6) == 1);
+            pruef("Adresse: gerade kein IPv6 -> behalten", bcZertAdresseWeg("2001:db8::3", "", "", {}) == 0);
+        }
+        // Widerruf gegen einen nachgebauten Let's-Encrypt-Server (nur 127.0.0.1)
+        if (cert && key) {
+            const int ap = 48788; const std::string b = "http://127.0.0.1:" + std::to_string(ap);
+            lusrv::HttpServer le; std::mutex mx; int modus = 0, routerFragen = 0; json konto, wid, kopf; std::string nonceIn; int zaehl = 0;
+            auto teil = [](const std::string& body, const char* k) { json j = json::parse(body, nullptr, false); auto v = lucert::unb64(j.is_object() ? j.value(k, "") : ""); return json::parse(std::string(v.begin(), v.end()), nullptr, false); };
+            bool auf = le.start(ap, [&](const lusrv::Request& rq) {
+                std::lock_guard<std::mutex> g(mx); lusrv::Response r; r.headers["Replay-Nonce"] = "n" + std::to_string(++zaehl);
+                if (rq.path == "/dir") { r.status = modus == 1 ? 503 : 200; r.body = json{ {"newNonce", b + "/nonce"}, {"newAccount", b + "/konto"}, {"revokeCert", b + "/weg"} }.dump(); }
+                else if (rq.path == "/nonce") r.status = 200;
+                else if (rq.path == "/konto") { konto = teil(rq.body, "payload"); r.status = 200; r.headers["Location"] = b + "/konto/1"; r.body = "{}"; }
+                else if (rq.path == "/weg") {
+                    wid = teil(rq.body, "payload"); kopf = teil(rq.body, "protected"); r.status = modus == 0 ? 200 : 400;
+                    if (modus == 2) { r.status = 403; r.body = "{\"type\":\"urn:ietf:params:acme:error:unauthorized\",\"detail\":\"nein\"}"; }
+                    if (modus == 3) r.body = "{\"type\":\"urn:ietf:params:acme:error:alreadyRevoked\",\"detail\":\"schon\"}";
+                }
+                return r; }, true);
+            pruef("Widerruf: nachgebauter Dienst gestartet", auf);
+            auto lauf = [&](int m, const std::string& router, const std::string& stun, const std::vector<std::string>& v6, int64_t t) { { std::lock_guard<std::mutex> g(mx); modus = m; wid = json(); }
+                return bcZertAufraeumen(b + "/dir", [&]() { ++routerFragen; return router; }, stun, v6, t); };
+            auto ablage = [&]() { return lucert::leAkten().size(); };
+            auto neu = [&](const std::string& ip) { std::string se; return lucert::save("letsencrypt", ip, key, cert, {}, &se); };
+            const std::string der((const char*)cert->pbCertEncoded, cert->cbCertEncoded); const int64_t t0 = lucert::unixNow();
+            if (auf) {
+                neu("198.51.100.7"); neu("2001:db8::9"); const size_t alle = ablage();   // dazu das Zertifikat fuer 127.0.0.1
+                pruef("Widerruf: Ablage gelesen", alle == 3);
+                pruef("Widerruf: Adressen noch da -> kein Aufruf", lauf(0, "198.51.100.7", "127.0.0.1", { "2001:db8::9" }, t0) == 0 && wid.is_null() && ablage() == 3);
+                neu("127.0.0.1");
+                pruef("Widerruf: Dienst nicht erreichbar -> Zertifikat bleibt fuer den naechsten Versuch", lauf(1, "", "127.0.0.1", { "2001:db8::1" }, t0) == 0 && ablage() == 3);
+                pruef("Widerruf: alte IPv6-Adresse widerrufen und geloescht", lauf(0, "", "127.0.0.1", { "2001:db8::1" }, t0) == 1 && ablage() == 2);
+                pruef("Widerruf: richtiges Zertifikat, Grund 5", wid.is_object() && wid.value("reason", 0) == 5 && wid.value("certificate", "") == lucert::b64(der, true));
+                pruef("Widerruf: mit bestehendem Konto unterschrieben, keins angelegt", konto.is_object() && konto.value("onlyReturnExisting", false) && kopf.is_object() && kopf.value("kid", "") == b + "/konto/1" && kopf.value("url", "") == b + "/weg");
+                pruef("Widerruf: ohne Router erst abwarten", lauf(0, "", "127.0.0.1", {}, t0 + 600) == 0 && ablage() == 2);
+                pruef("Widerruf: nach einer Stunde doch", lauf(0, "", "127.0.0.1", {}, t0 + 4300) == 1 && ablage() == 1);
+                neu("198.51.100.8"); pruef("Widerruf: schon widerrufen gilt als erledigt", lauf(3, "", "127.0.0.1", {}, t0) == 0 && lauf(3, "", "127.0.0.1", {}, t0 + 3700) == 1 && ablage() == 1);
+                neu("2001:db8::8"); pruef("Widerruf: endgueltig abgelehnt -> Schluessel trotzdem geloescht", lauf(2, "", "127.0.0.1", { "2001:db8::1" }, t0) == 0 && ablage() == 1);
+                le.stop();
+            }
+        }
         if (key) NCryptFreeObject(key);
         auto cred = std::make_shared<lutls::TlsCred>();
         bool credOk = geladen.ctx && cred->init(geladen.ctx, &err);
@@ -10682,6 +10783,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     lulan::listenStart();                            // LAN-Beacon-Empfang ab Start (fremde Gruppen sehen)
     groupCheckLastCodeAsync();                       // einmal: lebt der gemerkte Gruppencode noch? (lastCodeAlive fuer die UI)
     SetTimer(hwnd, TIMER_LANPUSH, 5000, nullptr);    // im LAN sichtbare Gruppen an die UI
+    SetTimer(hwnd, TIMER_ZERT, 60000, nullptr);
     SetTimer(hwnd, TIMER_SRCWATCH, 3000, nullptr);   // Quellen-Watcher (sources-updated bei Fensteraenderungen)
     syncOsdVisibility();   // OSD-Overlay gemaess Einstellung anzeigen
 

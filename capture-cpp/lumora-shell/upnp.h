@@ -281,6 +281,23 @@ inline std::vector<std::string> globalIPv6All() {
     }
     return out;
 }
+// Alle globalen IPv6-Adressen, die diesem PC noch gehoeren - auch abgeloeste temporaere (deprecated):
+// Sie bleiben tagelang zugewiesen und erreichbar.
+inline std::vector<std::string> globalIPv6Zugewiesen() {
+    std::vector<std::string> out;
+    ULONG sz = 16384; std::vector<unsigned char> buf(sz);
+    ULONG fl = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_INET6, fl, nullptr, (IP_ADAPTER_ADDRESSES*)buf.data(), &sz);
+    if (rc == ERROR_BUFFER_OVERFLOW) { buf.resize(sz); rc = GetAdaptersAddresses(AF_INET6, fl, nullptr, (IP_ADAPTER_ADDRESSES*)buf.data(), &sz); }
+    if (rc != NO_ERROR) return out;
+    for (auto* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next)
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (u->Address.lpSockaddr->sa_family != AF_INET6) continue;
+            char b[64] = {}; inet_ntop(AF_INET6, &((sockaddr_in6*)u->Address.lpSockaddr)->sin6_addr, b, sizeof(b));
+            if (b[0] == '2' || b[0] == '3') out.push_back(b);
+        }
+    return out;
+}
 inline thread_local std::string lastPinholeError;   // letzter Fehlergrund von addPinhole je Thread (fuer das Stream-Log)
 inline std::string addPinhole(const std::string& v6, int port, const char* proto, int leaseSec = 86400) {
     Ctrl cc; if (v6.empty() || !resolveV6Firewall(cc)) return ""; const Ctrl* c = &cc;
