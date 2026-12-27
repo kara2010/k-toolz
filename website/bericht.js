@@ -41,17 +41,33 @@
     'Treiber': 'Driver', 'Programm': 'Program', 'GPU-Drosselung': 'GPU throttling',
     'Grafikspeicher': 'Video memory', 'Datenträger': 'Disk', 'Programmstart': 'Program start',
     'Spielintern': 'In-game', 'Streaming aktiv': 'streaming active', 'Treiber ': 'driver ',
+    // Belege und Sammelnamen (Vorlagen aus analyze-report.js)
+    '{0}% Kernlast im Ruckler-Fenster (Basis {1}%)': '{0}% core load in the stutter window (baseline {1}%)',
+    'DPC/ISR max {0} µs, Summe {1} µs im Fenster (Basis max {2} µs)': 'DPC/ISR max {0} µs, total {1} µs in the window (baseline max {2} µs)',
+    'GPU-Takt {0} MHz (Basis {1} MHz)': 'GPU clock {0} MHz (baseline {1} MHz)',
+    'GPU drosselt: {0} (Maske {1})': 'GPU throttling: {0} (mask {1})',
+    'VRAM-Sprung auf {0} MB (+{1})': 'VRAM jump to {0} MB (+{1})',
+    '{0} MB Datenträger-Zugriffe, max. Latenz {1} ms': '{0} MB disk access, max. latency {1} ms',
+    'Prozess startete {0} s vor dem Ruckler': 'Process started {0} s before the stutter',
+    'Kein Systemstörer im Fenster gefunden – vermutlich spielintern (z. B. Shader/Streaming)': 'No system-level offender in the window – probably inside the game (e.g. shaders/streaming)',
+    'GPU-Takteinbruch': 'GPU clock drop',
+    'VRAM-Anstieg': 'VRAM increase',
+    'Datenträger-Last': 'Disk load',
+    'Power-Limit': 'Power limit',
+    'Temperatur-Limit': 'Temperature limit',
+    'Treiber-Limit': 'Driver limit',
+    'Hardware-Limit': 'Hardware limit',
     // Seitentexte
     'Ruckler-Analyse': 'Stutter analysis', 'Verdächtige': 'Suspects',
     'Frametime-Verlauf': 'Frame time', 'Messung': 'Measurement',
     'Frametime': 'Frame time', 'Erkannter Ruckler': 'Detected stutter',
-    'Gemessen mit Lumora': 'Measured with Lumora',
-    'Lumora findet heraus, warum dein Spiel ruckelt – kostenlos und quelloffen.':
-      'Lumora finds out why your game stutters – free and open source.',
-    'Lumora herunterladen': 'Download Lumora',
-    'Dieser Bericht wurde freiwillig geteilt. Lumora sammelt keine Daten von sich aus.':
-      'This report was shared voluntarily. Lumora does not collect any data on its own.',
-    'Spiele-Launcher mit Ruckler-Analyse': 'Game launcher with stutter analysis'
+    'Gemessen mit StutterHunter': 'Measured with StutterHunter',
+    'StutterHunter findet heraus, warum dein Spiel ruckelt – kostenlos und quelloffen.':
+      'StutterHunter finds out why your game stutters – free and open source.',
+    'StutterHunter laden': 'Get StutterHunter',
+    'Dieser Bericht wurde freiwillig geteilt. StutterHunter sammelt keine Daten von sich aus.':
+      'This report was shared voluntarily. StutterHunter does not collect any data on its own.',
+    'Warum ruckelt mein Spiel?': 'Why does my game stutter?'
   };
   function tr(s) { return lang === 'en' ? (EN[s] !== undefined ? EN[s] : s) : s; }
   LumoraReport.setTranslator(tr);
@@ -76,9 +92,9 @@
 
   app.innerHTML =
     '<div class="kopf">'
-    + '<a class="marke" href="https://lumora-streaming.de/' + (lang === 'en' ? 'en/' : '') + '">'
-    + '<img src="/icon.png" alt="" width="30" height="30">'
-    + '<span><b>Lumora</b><span>' + tr('Spiele-Launcher mit Ruckler-Analyse') + '</span></span></a>'
+    + '<a class="marke" href="https://k-toolz.de/' + (lang === 'en' ? 'en/' : '') + 'stutterhunter/">'
+    + '<img src="/icon-stutterhunter.png" alt="" width="30" height="30">'
+    + '<span><b>StutterHunter</b><span>' + tr('Warum ruckelt mein Spiel?') + '</span></span></a>'
     + (zeit ? '<div class="kopf-zeit">' + esc(zeit) + '</div>' : '')
     + '</div>'
 
@@ -102,11 +118,11 @@
     + (limit ? '<section class="block">' + limit + '</section>' : '')
 
     + '<div class="fuss"><div class="fuss-txt">'
-    + '<b>' + tr('Gemessen mit Lumora') + '</b>'
-    + '<span>' + tr('Lumora findet heraus, warum dein Spiel ruckelt – kostenlos und quelloffen.') + '</span>'
-    + '</div><a class="cta" href="https://lumora-streaming.de/' + (lang === 'en' ? 'en/' : '') + '">'
-    + tr('Lumora herunterladen') + '</a></div>'
-    + '<p class="klein">' + tr('Dieser Bericht wurde freiwillig geteilt. Lumora sammelt keine Daten von sich aus.') + '</p>';
+    + '<b>' + tr('Gemessen mit StutterHunter') + '</b>'
+    + '<span>' + tr('StutterHunter findet heraus, warum dein Spiel ruckelt – kostenlos und quelloffen.') + '</span>'
+    + '</div><a class="cta" href="https://k-toolz.de/' + (lang === 'en' ? 'en/' : '') + 'stutterhunter/">'
+    + tr('StutterHunter laden') + '</a></div>'
+    + '<p class="klein">' + tr('Dieser Bericht wurde freiwillig geteilt. StutterHunter sammelt keine Daten von sich aus.') + '</p>';
 
   // Kurve zeichnen - grösser als in der App, deshalb scaleFactor.
   function zeichnen() {
