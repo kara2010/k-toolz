@@ -788,6 +788,7 @@
                   <li>K-Toolz läuft, gern auch nur im Infobereich. Als Quelle ist „OBS Studio“ gewählt.</li>
                   <li>Klicke in OBS auf „Stream starten“. Den Rest erledigt K-Toolz.</li>
                   <li>Der Link für deine Freunde wird automatisch kopiert. Füge ihn mit Strg+V in einen Chat ein.</li>
+                  <li>Wollt ihr gemeinsam streamen? Klicke bei laufendem Stream auf „Zur Gruppe machen“.</li>
                   <li>Zum Beenden klickst du in OBS auf „Stream beenden“.</li>
                 </ol>
                 <div class="obs-kopf">Wenn etwas nicht klappt</div>
@@ -2603,6 +2604,7 @@ const I18N_EN = {
   "K-Toolz läuft, gern auch nur im Infobereich. Als Quelle ist „OBS Studio“ gewählt.": "K-Toolz is running, the notification area is fine. “OBS Studio” is selected as the source.",
   "Klicke in OBS auf „Stream starten“. Den Rest erledigt K-Toolz.": "Click “Start Streaming” in OBS. K-Toolz does the rest.",
   "Der Link für deine Freunde wird automatisch kopiert. Füge ihn mit Strg+V in einen Chat ein.": "The link for your friends is copied automatically. Paste it into a chat with Ctrl+V.",
+  "Wollt ihr gemeinsam streamen? Klicke bei laufendem Stream auf „Zur Gruppe machen“.": "Want to stream together? While your stream is running, click “Turn into a group”.",
   "Zum Beenden klickst du in OBS auf „Stream beenden“.": "To stop, click “Stop Streaming” in OBS.",
   "Wenn etwas nicht klappt": "If something does not work",
   "Kein Ton": "No sound",
@@ -6280,13 +6282,15 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     }
     // Ein Zustand -> genau die passenden Bedienelemente:
     //   nichts laeuft          "Stream starten" + "Gruppe starten"
+    //                          (OBS als Quelle: keiner von beiden, gestartet wird in OBS - die Gruppe
+    //                          entstuende sonst ohne Bild; danach "Zur Gruppe machen")
     //   Stream ohne Gruppe     "Stream stoppen", Link, "Zur Gruppe machen"
     //   Gruppe, Stream laeuft  "Stream stoppen", Einladungslink oben beim Stream
     //   Gruppe, Stream aus     "Stream starten", Einladungslink in der Gruppen-Sektion
     function updateGroupButtons() {
       const zeig = (id, an, art) => { document.getElementById(id).style.display = an ? art : 'none' }
       const gruendet = _groupBusy && !_groupJoinMode
-      zeig('groupStartCol', !_groupActive && !_streamActive, 'block')
+      zeig('groupStartCol', !_groupActive && !_streamActive && !obsGewaehlt(), 'block')
       renderMic()   // Hinweis "Freunde koennten sich selbst hoeren" haengt an der Gruppe
       zeig('streamStartHint', !_groupActive && !_streamActive, 'block')
       zeig('streamGroupInvite', _streamActive && !_groupActive && !gruendet, 'flex')
@@ -6800,7 +6804,7 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
       })
       document.getElementById('setStreamScreen').value = selValue || ''
       updateSourceTrigger(selValue)
-      renderObs(); renderMic(); obsHolen()
+      renderObs(); updateGroupButtons(); obsHolen()
     }
     // Trigger-Anzeige (Icon/Emoji + Text) auf den gewählten Eintrag setzen.
     function updateSourceTrigger(value) {
@@ -6859,11 +6863,11 @@ ipcRenderer.on('external-running', (event, paths) => { externalRunning = new Set
     function onSourceChange() {
       ipcRenderer.invoke('set-app-settings', { streamSource: document.getElementById('setStreamScreen').value || '' })
       if (!obsGewaehlt()) _obs.live = { phase: 'wartet' }
-      renderObs(); renderMic(); refreshStreamPreview()
+      renderObs(); updateGroupButtons(); refreshStreamPreview()
     }
     // ---- OBS als Quelle ------------------------------------------------------------
     // Start und Ende loest OBS aus; diese Seite zeigt nur Zustand und Anleitung. Einen Stopp-Knopf gibt es
-    // nur, wenn OBS gerade NICHT sendet (z. B. Gruppe gestartet, OBS noch nicht) - sonst bliebe OBS auf "live".
+    // nur, wenn OBS gerade NICHT sendet (z. B. Gruppe beigetreten, OBS noch nicht) - sonst bliebe OBS auf "live".
     let _obs = { lauscht: false, belegt: false, fehler: '', url: '', token: '', live: { phase: 'wartet' } }, _obsWarnArt = null, _obsLauf = ''
     const obsGewaehlt = () => document.getElementById('setStreamScreen').value === 'obs'
     function onObsStatus(o) { if (o && o.live) { _obs = o; renderObs() } }
