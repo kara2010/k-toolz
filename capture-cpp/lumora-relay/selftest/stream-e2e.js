@@ -72,6 +72,8 @@ async function lauf(name, relayArgs, dauer, bewerte, ton) {
     const erg = await Promise.race([ergebnis, new Promise((_, rej) => setTimeout(() => rej(new Error('Sonde meldete nach ' + (dauer + 30) + 's nichts')), (dauer + 30) * 1000))]);
     const letzte = erg.proben[erg.proben.length - 1] || {};
     log('Sonde: ' + JSON.stringify(letzte));
+    // Bildrate je Messschritt aus der echten Zeit: ein Schritt dauert 1 s PLUS Auswertung, die blosse Bildzahl sagt daher nichts
+    log('Bilder/s je Schritt: ' + erg.proben.slice(1).map((p, i) => Math.round(((p.framesDekodiert || 0) - (erg.proben[i].framesDekodiert || 0)) * 1000 / (p.ms - erg.proben[i].ms))).join(' ') + '  (Messzeit ' + ((letzte.ms - (erg.proben[0] || letzte).ms) / 1000).toFixed(1) + ' s)');
     if (erg.fehler) throw new Error('Sonde: ' + erg.fehler);
     const befund = bewerte(erg, relayLog.join(''));
     if (befund.length) { log('FEHLGESCHLAGEN: ' + name); befund.forEach(b => log('   - ' + b)); return false; }

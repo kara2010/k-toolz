@@ -37,7 +37,7 @@ const melde = () => fetch('/result', { method: 'POST', headers: { 'Content-Type'
       ctx.drawImage(v, 0, 0, 192, 108);
       const d = ctx.getImageData(0, 0, 192, 108).data; let s = 0, mx = 0;
       for (let p = 0; p < d.length; p += 4) { const l = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]; s += l; if (l > mx) mx = l; }
-      const probe = { t: i + 1, lumaAvg: Math.round(s / (d.length / 4)), lumaMax: Math.round(mx), w: v.videoWidth, h: v.videoHeight, ice: pc.iceConnectionState };
+      const probe = { t: i + 1, ms: Math.round(performance.now()), lumaAvg: Math.round(s / (d.length / 4)), lumaMax: Math.round(mx), w: v.videoWidth, h: v.videoHeight, ice: pc.iceConnectionState };
       if (TON) { probe.a440 = ton440(); if (i === 4) await fetch('/stumm?1', { method: 'POST' }); if (i === 9) await fetch('/stumm?0', { method: 'POST' }); }
       const st = await pc.getStats(); const codecs = {};
       st.forEach(r => { if (r.type === 'codec') codecs[r.id] = r.mimeType; });
@@ -45,7 +45,7 @@ const melde = () => fetch('/result', { method: 'POST', headers: { 'Content-Type'
         if (r.type === 'inbound-rtp' && r.kind === 'audio') probe.tonVerdeckt = r.totalSamplesReceived ? (r.concealedSamples || 0) / r.totalSamplesReceived : 0;
         if (r.type === 'inbound-rtp' && r.kind === 'video') {
           probe.framesEmpfangen = r.framesReceived; probe.framesDekodiert = r.framesDecoded; probe.keyframes = r.keyFramesDecoded;
-          probe.pli = r.pliCount; probe.pakete = r.packetsReceived; probe.codec = codecs[r.codecId] || null; probe.decoder = r.decoderImplementation || null;
+          probe.pli = r.pliCount; probe.pakete = r.packetsReceived; probe.verloren = r.packetsLost; probe.verworfen = r.framesDropped; probe.standbilder = r.freezeCount; probe.codec = codecs[r.codecId] || null; probe.decoder = r.decoderImplementation || null;
         }
       });
       erg.proben.push(probe); out(erg);
