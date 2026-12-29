@@ -118,7 +118,7 @@ public:
         bases_ = b; ends_ = e; names_.assign(b.size(), std::string("test.sys"));
     }
     size_t mitGroesse() const { size_t n = 0; for (auto e : ends_) if (e) ++n; return n; }
-    const std::string& name(int idx) const { static std::string leer = "(unbekannt)"; return (idx >= 0 && idx < (int)names_.size()) ? names_[idx] : leer; }
+    const std::string& name(int idx) const { static const std::string leer = zs("(unbekannt)", "(unknown)"); return (idx >= 0 && idx < (int)names_.size()) ? names_[idx] : leer; }
     size_t size() const { return names_.size(); }
 private:
     std::vector<uint64_t> bases_;

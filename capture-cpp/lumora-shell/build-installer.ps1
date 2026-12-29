@@ -183,6 +183,9 @@ if ($LASTEXITCODE -ne 0) { throw "Uebersetzungs-Check (Werkbank) fehlgeschlagen 
 # Analyse-OSD (StutterHunter-Mess-OSD) hat seit dem K-Toolz-Umbau ebenfalls ein eigenes I18N_EN
 & $node "$root\_testlab\i18n-check.js" "$root\analyze-osd.html" "$root\_testlab\i18n-ignore.txt" 5
 if ($LASTEXITCODE -ne 0) { throw "Uebersetzungs-Check (Analyse-OSD) fehlgeschlagen - Bau abgebrochen" }
+# Meldungen, Tray und Dialoge aus dem Programmkern (C++): fehlten bis 4.1.2 im Abgleich
+& $node "$root\_testlab\i18n-kern-check.js"
+if ($LASTEXITCODE -ne 0) { throw "Uebersetzungs-Check (Programmkern) fehlgeschlagen - Bau abgebrochen" }
 
 # 0b) OSD-Rauchtest: baut jedes der sechs Designs mit allen Wertegruppen in einer
 # Sandbox WIRKLICH auf. Ein Syntax-Check reicht hier nicht - er ist auch dann

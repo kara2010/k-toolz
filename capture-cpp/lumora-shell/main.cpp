@@ -40,6 +40,7 @@
 #include "WebView2.h"
 #include "json.hpp"
 #include "json_safe.h"
+#include "sprache.h"
 #include "scan_games.h"
 #include "artwork.h"
 #include "launch_game.h"
@@ -364,6 +365,7 @@ static std::wstring uiLang() {
     if (l == "de" || l == "en") return widen(l);
     return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN ? L"de" : L"en";
 }
+static bool spracheEn() { return uiLang() == L"en"; }
 // Startmodus (--mode=<modul>, Startmenue-Verknuepfung je Werkzeug): die UI oeffnet beim
 // Laden direkt den passenden Reiter. Nur gueltige Modul-Schluessel, sonst leer.
 static std::string g_startMode;
@@ -476,7 +478,7 @@ static json pickPathDialog(const wchar_t* title, bool folder, const wchar_t* fil
     dlg->SetTitle(title);
     DWORD opts = 0; dlg->GetOptions(&opts);
     if (folder) dlg->SetOptions(opts | FOS_PICKFOLDERS);
-    else if (filterSpec) { COMDLG_FILTERSPEC fs[2] = { { filterName, filterSpec }, { L"Alle Dateien", L"*.*" } }; dlg->SetFileTypes(2, fs); }
+    else if (filterSpec) { COMDLG_FILTERSPEC fs[2] = { { filterName, filterSpec }, { zs(L"Alle Dateien", L"All files"), L"*.*" } }; dlg->SetFileTypes(2, fs); }
     if (FAILED(dlg->Show(g_hwnd))) return nullptr;             // abgebrochen
     ComPtr<IShellItem> item; if (FAILED(dlg->GetResult(&item))) return nullptr;
     LPWSTR p = nullptr; if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) || !p) return nullptr;
@@ -492,7 +494,7 @@ static std::wstring saveFileDialog(const wchar_t* title, const wchar_t* filterNa
     ComPtr<IFileSaveDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return L"";
     dlg->SetTitle(title);
-    COMDLG_FILTERSPEC fs[2] = { { filterName, filterSpec }, { L"Alle Dateien", L"*.*" } };
+    COMDLG_FILTERSPEC fs[2] = { { filterName, filterSpec }, { zs(L"Alle Dateien", L"All files"), L"*.*" } };
     dlg->SetFileTypes(2, fs);
     // Vorschlagsname ohne Pfadtrenner (der Profilname kommt aus einer Datei, die
     // jemand anders geschrieben haben kann - er darf kein Verzeichnis erzwingen)
@@ -1603,12 +1605,12 @@ static std::string bcSdpCandidateSummary(const std::string& sdp, bool& hasV4, bo
 static std::string bcUaShort(const std::string& ua);
 static json bcReachInfo();   // gemessene Erreichbarkeit (Definition beim Broadcast-Zustand weiter unten)
 static bool bcIsDead(const std::string& ip);   // tote Kandidaten (Definition bei den Pinhole-Globalen)
-// Kompletter Verbindungstest (Texte 1:1 aus main.js - die UI zeigt sie unveraendert).
+// Kompletter Verbindungstest (die UI zeigt die Texte unveraendert).
 static json runConnectivityTest() {
     json steps = json::array();
     json nat = detectNat();
     if (!jv(nat, "ok", false)) {
-        steps.push_back({ {"key","ip"},{"state","error"},{"label","\xC3\x96""ffentliche Adresse"},{"detail","Keine Antwort vom STUN-Server \xE2\x80\x93 ausgehendes UDP scheint blockiert (Firewall/Netzwerk). Streaming ist so nicht m\xC3\xB6glich."} });
+        steps.push_back({ {"key","ip"},{"state","error"},{"label",zs("Öffentliche Adresse", "Public address")},{"detail",zs("Keine Antwort vom STUN-Server – ausgehendes UDP scheint blockiert (Firewall/Netzwerk). Streaming ist so nicht möglich.", "No reply from the STUN server – outgoing UDP seems to be blocked (firewall/network). Streaming is not possible this way.")} });
         return { {"verdict","error"}, {"steps", steps} };
     }
     std::string ip = jv(nat, "ip", "");
@@ -1627,12 +1629,12 @@ static json runConnectivityTest() {
     if (streamLaeuft) v6Ok = !v6.empty() && streamV6;
     else if (!v6.empty()) { std::string id = luupnp::addPinhole(v6, MTX_ICE_UDP, "UDP"); if (!id.empty()) { v6Ok = true; luupnp::deletePinhole(id); } }
     if (cgn) {
-        if (v6Ok) steps.push_back({ {"key","ip"},{"state","warn"},{"label","\xC3\x96""ffentliche IPv4"},{"detail","Kein eigenes \xC3\xB6""ffentliches IPv4 (DS-Lite / Carrier-NAT: Router " + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + "). Das ist aber ok \xE2\x80\x93 \xC3\xBC""ber IPv6 (siehe unten) bist du trotzdem direkt erreichbar."} });
-        else steps.push_back({ {"key","ip"},{"state","error"},{"label","\xC3\x96""ffentliche IPv4"},{"detail","Dein Anschluss hat keine eigene \xC3\xB6""ffentliche IPv4 (DS-Lite / Carrier-NAT: Router " + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + ") und auch kein nutzbares IPv6. Direktes Streaming ist so nicht m\xC3\xB6glich \xE2\x80\x93 ein Relay-Server w\xC3\xA4re n\xC3\xB6tig, oder beim Provider echtes IPv4 anfragen (oft kostenlos)."} });
-    } else steps.push_back({ {"key","ip"},{"state","ok"},{"label","\xC3\x96""ffentliche IPv4"},{"detail", ip} });
+        if (v6Ok) steps.push_back({ {"key","ip"},{"state","warn"},{"label",zs("Öffentliche IPv4", "Public IPv4")},{"detail",zs("Kein eigenes öffentliches IPv4 (DS-Lite / Carrier-NAT: Router ", "No public IPv4 of your own (DS-Lite / carrier-grade NAT: router ") + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + zs("). Das ist aber ok – über IPv6 (siehe unten) bist du trotzdem direkt erreichbar.", "). That is fine – you can still be reached directly over IPv6 (see below).")} });
+        else steps.push_back({ {"key","ip"},{"state","error"},{"label",zs("Öffentliche IPv4", "Public IPv4")},{"detail",zs("Dein Anschluss hat keine eigene öffentliche IPv4 (DS-Lite / Carrier-NAT: Router ", "Your connection has no public IPv4 of its own (DS-Lite / carrier-grade NAT: router ") + (routerIp.empty() ? "?" : routerIp) + ", Internet " + ip + zs(") und auch kein nutzbares IPv6. Direktes Streaming ist so nicht möglich – ein Relay-Server wäre nötig, oder beim Provider echtes IPv4 anfragen (oft kostenlos).", ") and no usable IPv6 either. Direct streaming is not possible this way – you would need a relay server, or ask your provider for a real IPv4 address (often free).")} });
+    } else steps.push_back({ {"key","ip"},{"state","ok"},{"label",zs("Öffentliche IPv4", "Public IPv4")},{"detail", ip} });
     if (jv(nat, "symmetric", false))
-        steps.push_back({ {"key","nat"},{"state","warn"},{"label","NAT-Typ"},{"detail","Symmetrisches NAT \xE2\x80\x93 manche Zuschauer erreichen dich evtl. nur \xC3\xBC""ber eine feste Portfreigabe oder einen Relay."} });
-    else steps.push_back({ {"key","nat"},{"state","ok"},{"label","NAT-Typ"},{"detail","Cone-NAT \xE2\x80\x93 direkte Verbindung m\xC3\xB6glich."} });
+        steps.push_back({ {"key","nat"},{"state","warn"},{"label",zs("NAT-Typ", "NAT type")},{"detail",zs("Symmetrisches NAT – manche Zuschauer erreichen dich evtl. nur über eine feste Portfreigabe oder einen Relay.", "Symmetric NAT – some viewers may only reach you through a fixed port forwarding or a relay.")} });
+    else steps.push_back({ {"key","nat"},{"state","ok"},{"label",zs("NAT-Typ", "NAT type")},{"detail",zs("Cone-NAT – direkte Verbindung möglich.", "Cone NAT – direct connection possible.")} });
     bool tcpOk = false, udpOk = false;
     if (streamLaeuft) tcpOk = udpOk = streamV4;   // Ergebnis des laufenden Streams (s.o.)
     else {
@@ -1640,17 +1642,17 @@ static json runConnectivityTest() {
         udpOk = luupnp::mapPort(MTX_ICE_UDP, "UDP", "StreamToFriend Verbindungstest", 120); if (udpOk) luupnp::unmapPort(MTX_ICE_UDP, "UDP");
     }
     if (tcpOk && udpOk)
-        steps.push_back({ {"key","upnp"},{"state","ok"},{"label","Router-Portfreigabe (UPnP)"},{"detail","StreamToFriend kann die n\xC3\xB6tigen IPv4-Ports beim Streamstart automatisch \xC3\xB6""ffnen."} });
+        steps.push_back({ {"key","upnp"},{"state","ok"},{"label",zs("Router-Portfreigabe (UPnP)", "Router port forwarding (UPnP)")},{"detail",zs("StreamToFriend kann die nötigen IPv4-Ports beim Streamstart automatisch öffnen.", "StreamToFriend can open the required IPv4 ports automatically when a stream starts.")} });
     else {
-        std::string found = luupnp::routerName().empty() ? "" : ("Erkannter Router: " + luupnp::routerName() + ". ");
-        std::string alt = v6Ok ? " (Zur Not l\xC3\xA4uft es aber \xC3\xBC""ber den IPv6-Direktweg \xE2\x80\x93 siehe unten.)" : "";
-        steps.push_back({ {"key","upnp"},{"state","warn"},{"label","Router-Portfreigabe (UPnP)"},{"detail","Der Router \xC3\xB6""ffnet die IPv4-Ports nicht selbst. " + found + "Die genaue Schritt-f\xC3\xBCr-Schritt-Anleitung f\xC3\xBCr deinen Router bekommst du beim Streamstart im Stream-Tab." + alt} });
+        std::string found = luupnp::routerName().empty() ? "" : (zs("Erkannter Router: ", "Detected router: ") + luupnp::routerName() + ". ");
+        std::string alt = v6Ok ? zs(" (Zur Not läuft es aber über den IPv6-Direktweg – siehe unten.)", " (If need be, it still works over the direct IPv6 path – see below.)") : "";
+        steps.push_back({ {"key","upnp"},{"state","warn"},{"label",zs("Router-Portfreigabe (UPnP)", "Router port forwarding (UPnP)")},{"detail",zs("Der Router öffnet die IPv4-Ports nicht selbst. ", "The router does not open the IPv4 ports by itself. ") + found + zs("Die genaue Schritt-für-Schritt-Anleitung für deinen Router bekommst du beim Streamstart im Stream-Tab.", "You will get step-by-step instructions for your router in the Stream tab when you start a stream.") + alt} });
     }
     if (!v6.empty() && v6Ok)
-        steps.push_back({ {"key","ipv6"},{"state","ok"},{"label","IPv6-Direktweg"},{"detail","Globales IPv6 vorhanden und die Firewall l\xC3\xA4sst sich automatisch \xC3\xB6""ffnen. Zuschauer mit IPv6 (Mobilfunk, moderne Anschl\xC3\xBCsse) erreichen dich direkt \xE2\x80\x93 auch ohne IPv4-Portfreigabe."} });
+        steps.push_back({ {"key","ipv6"},{"state","ok"},{"label",zs("IPv6-Direktweg", "Direct IPv6 path")},{"detail",zs("Globales IPv6 vorhanden und die Firewall lässt sich automatisch öffnen. Zuschauer mit IPv6 (Mobilfunk, moderne Anschlüsse) erreichen dich direkt – auch ohne IPv4-Portfreigabe.", "Global IPv6 is available and the firewall can be opened automatically. Viewers with IPv6 (mobile networks, modern connections) reach you directly – even without IPv4 port forwarding.")} });
     else if (!v6.empty())
-        steps.push_back({ {"key","ipv6"},{"state","warn"},{"label","IPv6-Direktweg"},{"detail","Globales IPv6 ist da, aber die Firewall l\xC3\xA4sst sich nicht automatisch \xC3\xB6""ffnen. " + (luupnp::routerName().empty() ? "" : ("Router: " + luupnp::routerName() + ". ")) + "Erlaube im Router die selbstst\xC3\xA4ndigen (IPv6-)Freigaben f\xC3\xBCr diesen PC."} });
-    else steps.push_back({ {"key","ipv6"},{"state","warn"},{"label","IPv6-Direktweg"},{"detail","Kein globales IPv6 an diesem Anschluss \xE2\x80\x93 dieser Weg steht nicht zur Verf\xC3\xBC""gung."} });
+        steps.push_back({ {"key","ipv6"},{"state","warn"},{"label",zs("IPv6-Direktweg", "Direct IPv6 path")},{"detail",zs("Globales IPv6 ist da, aber die Firewall lässt sich nicht automatisch öffnen. ", "Global IPv6 is available, but the firewall cannot be opened automatically. ") + (luupnp::routerName().empty() ? "" : ("Router: " + luupnp::routerName() + ". ")) + zs("Erlaube im Router die selbstständigen (IPv6-)Freigaben für diesen PC.", "In your router, allow this PC to open (IPv6) ports by itself.")} });
+    else steps.push_back({ {"key","ipv6"},{"state","warn"},{"label",zs("IPv6-Direktweg", "Direct IPv6 path")},{"detail",zs("Kein globales IPv6 an diesem Anschluss – dieser Weg steht nicht zur Verfügung.", "No global IPv6 on this connection – this path is not available.")} });
     bool hasError = false, hasWarn = false;
     for (auto& st : steps) { if (jv(st, "state", "") == "error") hasError = true; if (jv(st, "state", "") == "warn") hasWarn = true; }
     return { {"verdict", hasError ? "error" : hasWarn ? "warn" : "ok"}, {"publicIp", ip}, {"steps", steps} };
@@ -2012,7 +2014,7 @@ static lusrv::Response handleStreamHttp(const lusrv::Request& rq) {
         std::string html;
         { BC_LOCK; html = g_playerHtmlCache; }
         if (html.empty()) { html = readFile(g_appDir + L"\\player.html"); if (!html.empty()) { BC_LOCK; g_playerHtmlCache = html; } }
-        rs.status = 200; rs.body = html.empty() ? "<!doctype html><meta charset=utf-8>Player nicht gefunden." : html;
+        rs.status = 200; rs.body = html.empty() ? zs("<!doctype html><meta charset=utf-8>Player nicht gefunden.", "<!doctype html><meta charset=utf-8>Player not found.") : html;
         rs.headers["Content-Type"] = "text/html; charset=utf-8"; rs.headers["Cache-Control"] = "no-store";
         return rs;
     }
@@ -2551,7 +2553,7 @@ static void bcPushIceConfig(const std::vector<std::string>& hosts) {
         json e = json::parse(r.body, nullptr, false);
         std::string rej = (e.is_object() && e.contains("rejected")) ? jdump(e["rejected"]) : r.body.substr(0, 200);
         bcLogStream("ice-push: vom Relay verworfen: " + rej);
-        sendToUi("stream-error", "Der Relay hat einen ICE/TURN-Eintrag verworfen (TURN: nur DNS-Name oder IPv4) – Stream läuft ohne diesen Eintrag.");
+        sendToUi("stream-error", zs("Der Relay hat einen ICE/TURN-Eintrag verworfen (TURN: nur DNS-Name oder IPv4) – Stream läuft ohne diesen Eintrag.", "The relay rejected an ICE/TURN entry (TURN: DNS name or IPv4 only) – the stream runs without it."));
     }
 }
 // Codec-Modus (auto|av1|h264) an den Relay pushen - bestimmt die Codec-Wahl pro Zuschauer.
@@ -2613,12 +2615,12 @@ static void bcMtxExitWatch(HANDLE dup, unsigned serial, unsigned gen, ULONGLONG 
         // Gewolltes Ende (Stopp, App-Ende, Neustart) zaehlt nie als Fehlschlag.
         if (!mine || g_bcStopping || g_bcGen.load() != gen || !bcActive()) return;
         if (GetTickCount64() - startedAt < 15000) g_mtxFastFails++; else g_mtxFastFails = 0;
-        if (g_mtxFastFails >= 5) { bcStopFromWorker("Der Stream-Relay stuerzt wiederholt ab. Stream beendet."); return; }
+        if (g_mtxFastFails >= 5) { bcStopFromWorker(zs("Der Stream-Relay stuerzt wiederholt ab. Stream beendet.", "The stream relay keeps crashing. Stream ended.")); return; }
         bcLogStream("mtx: unerwartet beendet -> Neustart in 800ms");
         Sleep(800);
         if (!bcActive() || g_bcStopping || g_bcGen.load() != gen) return;
         std::wstring cfg; { std::lock_guard<std::mutex> lk(g_mtxStartMx); cfg = g_mtxCfgPath; }
-        if (!bcStartMtx(cfg, gen)) bcStopFromWorker("Der Stream-Relay startet nicht mehr. Stream beendet.");
+        if (!bcStartMtx(cfg, gen)) bcStopFromWorker(zs("Der Stream-Relay startet nicht mehr. Stream beendet.", "The stream relay no longer starts. Stream ended."));
     }).detach();
 }
 static bool bcStartMtx(const std::wstring& cfgPath, unsigned gen) {
@@ -2735,14 +2737,14 @@ static void bcNativeExitWatch(HANDLE dup, unsigned serial, ULONGLONG startedAt, 
         if (GetTickCount64() - startedAt < 15000) g_capFastFails++; else g_capFastFails = 0;
         if (g_capFastFails >= 5) {
             bcLogStream("nat beendet (" + std::to_string(code) + ") - 5 schnelle Fehlschlaege -> kein weiterer Neustart");
-            bcStopFromWorker("Die Bildaufnahme bricht wiederholt ab (Grafiktreiber/Encoder). Stream beendet.");
+            bcStopFromWorker(zs("Die Bildaufnahme bricht wiederholt ab (Grafiktreiber/Encoder). Stream beendet.", "Screen capture keeps failing (graphics driver/encoder). Stream ended."));
             return;
         }
         int delay = g_capFastFails >= 3 ? 4000 : 500;
         bcLogStream("nat beendet (" + std::to_string(code) + ") -> Neustart in " + std::to_string(delay) + "ms");
         Sleep(delay);
         if (bcActive() && !g_bcStopping && g_bcGen.load() == gen)
-            if (!bcStartNative(bcStreamCfg(bcStr("encoder")), gen)) bcStopFromWorker("Die Bildaufnahme startet nicht mehr. Stream beendet.");
+            if (!bcStartNative(bcStreamCfg(bcStr("encoder")), gen)) bcStopFromWorker(zs("Die Bildaufnahme startet nicht mehr. Stream beendet.", "Screen capture no longer starts. Stream ended."));
     }).detach();
 }
 static bool bcStartNative(const json& cfg, unsigned gen) {
@@ -2928,7 +2930,7 @@ static void bcApplyCfg(const json& cfg) {
     sendToUi("switch-freeze", { {"kind", "full"} });   // EIGENE Vorschau friert das letzte Bild ein (wie externe Zuschauer per SSE)
     bcBroadcastSwitch("full", jv(cfg, "kbit", 8000));
     { std::lock_guard<std::mutex> lk(g_childMx); killChild(g_cap); }
-    if (!bcStartNative(cfg, gen)) { bcStopFromWorker("Die Bildaufnahme startet mit den neuen Einstellungen nicht. Stream beendet."); return; }
+    if (!bcStartNative(cfg, gen)) { bcStopFromWorker(zs("Die Bildaufnahme startet mit den neuen Einstellungen nicht. Stream beendet.", "Screen capture does not start with the new settings. Stream ended.")); return; }
     bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
     bcPushState();
 }
@@ -3070,18 +3072,18 @@ static json startBroadcast() {
     for (auto& h : jv(s, "streamLastHosts", json::array())) if (h.is_string()) hosts.push_back(h.get<std::string>());
     std::wstring cfgPath = bcWriteMtxConfig(hosts);
     if (!bcStartMtx(cfgPath, gen))
-        return fehlstart("Stream-Start fehlgeschlagen: Relay startet nicht. Läuft die App doppelt oder streamt noch eine ältere Version?",
+        return fehlstart(zs("Stream-Start fehlgeschlagen: Relay startet nicht. Läuft die App doppelt oder streamt noch eine ältere Version?", "The stream could not start: the relay does not start. Is the app running twice, or is an older version still streaming?"),
                          "start: FEHLGESCHLAGEN (Relay startet nicht - Port belegt? Aeltere Version aktiv?)");
     if (!g_streamSrvUp) g_streamSrvUp = g_streamSrv.start(BROADCAST_PORT, handleStreamHttp);
     if (!g_streamSrvUp)
-        return fehlstart("Stream-Start fehlgeschlagen: Port 8787 wird von einem anderen Programm belegt.", "start: FEHLGESCHLAGEN (Port 8787 belegt)");
+        return fehlstart(zs("Stream-Start fehlgeschlagen: Port 8787 wird von einem anderen Programm belegt.", "The stream could not start: another program is using port 8787."), "start: FEHLGESCHLAGEN (Port 8787 belegt)");
     if (merkKbit) { bcSet("adaptKbit", merkKbit); if (obs) obsBitrate(merkKbit); }
     json cfg = bcStreamCfg(enc);
     const bool mitMic = !obs && jv(s, "streamMic", false);
     g_micStartHinweis = mitMic;   // Hinweis erst, wenn der Helfer meldet, ob das Mikrofon wirklich offen ist
     if (!obs && !bcStartNative(cfg, gen)) {   // vorher blieb der Stream "aktiv" ohne Bild
         if (g_streamSrvUp) { g_streamSrv.stop(); g_streamSrvUp = false; }
-        return fehlstart("Stream-Start fehlgeschlagen: Die Bildaufnahme (k-toolz-capture) startet nicht.", "start: FEHLGESCHLAGEN (Capture-Helfer startet nicht)");
+        return fehlstart(zs("Stream-Start fehlgeschlagen: Die Bildaufnahme (k-toolz-capture) startet nicht.", "The stream could not start: screen capture (k-toolz-capture) does not start."), "start: FEHLGESCHLAGEN (Capture-Helfer startet nicht)");
     }
     if (!mitMic && !obs) hinweis(HW_LIVE, L"Stream läuft", L"Stream is live", L"Mikrofon aus", L"Microphone off");
     bcSetIfGen(gen, { {"quality", bcQualityLabel(cfg)} });
@@ -3090,7 +3092,7 @@ static json startBroadcast() {
     uiTimer(TIMER_ADAPT, 2000);
     uiTimer(TIMER_IPWATCH, 300000);   // 5min: IP-Wechsel, Lease- und Pinhole-Erneuerung
     if (jv(s, "streamTurnEnabled", false) && !jv(s, "streamTurnUrl", "").empty() && bcTurnUrl(s).empty())
-        sendToUi("stream-error", "TURN-Adresse ungültig (nur DNS-Name oder IPv4, kein IPv6) – Stream läuft ohne TURN.");
+        sendToUi("stream-error", zs("TURN-Adresse ungültig (nur DNS-Name oder IPv4, kein IPv6) – Stream läuft ohne TURN.", "Invalid TURN address (DNS name or IPv4 only, no IPv6) – the stream runs without TURN."));
     bcLogStream(std::string("start: ") + (obs ? "" : "nativ ") + enc + " " + bcQualityLabel(cfg) + " " + lanLink);
     // PHASE 2 - ROUTER, PARALLEL (1:1 aus main.js): oeffentliche IPs + Portfreigaben +
     // IPv6-Pinholes; erst danach steht der oeffentliche Link fest -> opening=false.
@@ -3168,7 +3170,7 @@ static lucert::Info bcTlsZertifikat(const std::string& ip, bool v6, std::string&
     };
     std::string e;
     try { ci = acme.issue(ip, &e); }
-    catch (const std::exception& ex) { acme.cleanupHttp01(); ci = lucert::Info(); e = std::string("unerwartete Antwort (") + ex.what() + ")"; }
+    catch (const std::exception& ex) { acme.cleanupHttp01(); ci = lucert::Info(); e = std::string(zs("unerwartete Antwort (", "unexpected response (")) + ex.what() + ")"; }
     const int treffer = chs.hits();
     settingsAendern([&](json& st) {
         json lf = (st.contains("streamLeFail") && st["streamLeFail"].is_object()) ? st["streamLeFail"] : json::object();
@@ -3177,7 +3179,7 @@ static lucert::Info bcTlsZertifikat(const std::string& ip, bool v6, std::string&
         st["streamLeFail"] = lf;
     });
     if (!ci.ctx) {
-        code = "le"; grund = e.empty() ? std::string("unbekannter Fehler") : e;
+        code = "le"; grund = e.empty() ? std::string(zs("unbekannter Fehler", "unknown error")) : e;
         bcLogStream(std::string("tls: ") + (v6 ? "IPv6" : "IPv4") + " ohne Zertifikat: " + grund + " (Pruefanfragen am PC angekommen: " + std::to_string(treffer) + ")");
     } else bcLogStream(std::string("tls: Let's-Encrypt-Zertifikat ") + (v6 ? "IPv6" : "IPv4") + " ausgestellt");
     return ci;
@@ -3229,7 +3231,7 @@ static int bcZertAufraeumen(const std::string& dir, const std::function<std::str
         if (weg == 2) { auto it = unklarSeit.emplace(a.ip, jetzt).first; if (jetzt - it->second < 3600) continue; }
         std::string e; bool endgueltig = false, ok = false;
         try { if (dir.empty()) { lucert::Acme acme; ok = acme.revoke(a.der, &e, &endgueltig); } else { lucert::Acme acme(dir); ok = acme.revoke(a.der, &e, &endgueltig); } }
-        catch (const std::exception& ex) { e = std::string("unerwartete Antwort (") + ex.what() + ")"; }
+        catch (const std::exception& ex) { e = std::string(zs("unerwartete Antwort (", "unexpected response (")) + ex.what() + ")"; }
         const char* art = v6 ? "IPv6" : "IPv4";
         if (ok) { ++n; bcLogStream(std::string("tls: Zertifikat einer frueheren ") + art + "-Adresse widerrufen"); }
         else bcLogStream(std::string("tls: Widerruf (") + art + ") " + (endgueltig ? "abgelehnt, Zertifikat und Schluessel geloescht: " : "gescheitert, naechster Versuch spaeter: ") + e);
@@ -3529,9 +3531,9 @@ static json enumSources() {
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
         auto* c = (MonCtx*)lp;
         MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(hm, &mi);
-        std::string label = "Bildschirm " + std::to_string(c->i + 1) + " \xE2\x80\x93 " +
+        std::string label = zs("Bildschirm ", "Screen ") + std::to_string(c->i + 1) + " \xE2\x80\x93 " +
             std::to_string(mi.rcMonitor.right - mi.rcMonitor.left) + "\xC3\x97" + std::to_string(mi.rcMonitor.bottom - mi.rcMonitor.top);
-        if (mi.dwFlags & MONITORINFOF_PRIMARY) label += " \xC2\xB7 Haupt";
+        if (mi.dwFlags & MONITORINFOF_PRIMARY) label += zs(" · Haupt", " · Primary");
         c->out->push_back({ {"value", "screen:" + std::to_string(c->i)}, {"label", label}, {"icon", ""}, {"kind", "screen"} });
         c->i++;
         return TRUE;
@@ -3686,7 +3688,7 @@ static std::string groupMemberKey() { return groupDauerWert("groupMemberKey", 16
 static std::string groupDisplayName() {
     wchar_t name[257] = {}; DWORD n = 257;
     if (GetUserNameW(name, &n) && name[0]) { std::string s = utf8Kuerzen(narrow(name), 24); if (!s.empty()) return s; }
-    return "Spieler";
+    return zs("Spieler", "Player");
 }
 // HTTP an die Vermittlung (GET ohne / POST mit Body). Lernt aus der Date-Antwortzeile den Versatz
 // PC-Uhr <-> Server (WINHTTP_QUERY_DATE | WINHTTP_QUERY_FLAG_SYSTEMTIME, Microsoft-Doku zu
@@ -4586,8 +4588,8 @@ static void notifyForwardIssue() {
     if (g_bcForwardNotified || !g_trayOn) return;
     g_bcForwardNotified = true;
     NOTIFYICONDATAW n{}; n.cbSize = sizeof(n); n.hWnd = g_hwnd; n.uID = 1; n.uFlags = NIF_INFO;
-    wcscpy_s(n.szInfoTitle, L"Stream nur im lokalen Netz erreichbar");
-    wcscpy_s(n.szInfo, L"Dein Router öffnet die Ports nicht automatisch. Klick hier für die Anleitung.");
+    wcscpy_s(n.szInfoTitle, zs(L"Stream nur im lokalen Netz erreichbar", L"Stream only reachable on your local network"));
+    wcscpy_s(n.szInfo, zs(L"Dein Router öffnet die Ports nicht automatisch. Klick hier für die Anleitung.", L"Your router does not open the ports automatically. Click here for instructions."));
     n.dwInfoFlags = NIIF_WARNING;
     Shell_NotifyIconW(NIM_MODIFY, &n);
 }
@@ -4606,11 +4608,11 @@ static void notifyUpdateAvailable() {
     g_updateBalloonPending = true;
     NOTIFYICONDATAW n{}; n.cbSize = sizeof(n); n.hWnd = g_hwnd; n.uID = 1; n.uFlags = NIF_INFO;
     if (g_updBalloonRestart) {
-        wcscpy_s(n.szInfoTitle, (appDisplayName() + L" " + g_updBalloonVer + L" installiert").c_str());
-        wcscpy_s(n.szInfo, L"Ein Neustart aktiviert das Update. Hier klicken für das Neustart-Angebot.");
+        wcscpy_s(n.szInfoTitle, (appDisplayName() + L" " + g_updBalloonVer + zs(L" installiert", L" installed")).c_str());
+        wcscpy_s(n.szInfo, zs(L"Ein Neustart aktiviert das Update. Hier klicken für das Neustart-Angebot.", L"A restart activates the update. Click here to restart."));
     } else {
-        wcscpy_s(n.szInfoTitle, (appDisplayName() + L" " + g_updBalloonVer + L" verfügbar").c_str());
-        wcscpy_s(n.szInfo, L"Ein Update steht bereit. Hier klicken, um es anzuzeigen.");
+        wcscpy_s(n.szInfoTitle, (appDisplayName() + L" " + g_updBalloonVer + zs(L" verfügbar", L" available")).c_str());
+        wcscpy_s(n.szInfo, zs(L"Ein Update steht bereit. Hier klicken, um es anzuzeigen.", L"An update is ready. Click here to view it."));
     }
     n.dwInfoFlags = NIIF_INFO;
     Shell_NotifyIconW(NIM_MODIFY, &n);
@@ -5441,11 +5443,11 @@ static void ensureOsdSetup() {
             setupExe = bundledSetup(L"PawnIO_setup.exe");
             std::wstring dl;
             if (!setupExe.empty()) {
-                status("OSD-Einrichtung: Prüfe die Signatur des mitgelieferten PawnIO-Installers ...");
+                status(zs("OSD-Einrichtung: Prüfe die Signatur des mitgelieferten PawnIO-Installers ...", "OSD setup: checking the signature of the included PawnIO installer ..."));
                 dl = L"(Get-AuthenticodeSignature '" + q(setupExe) + L"').Status";
                 bcLogStream("osd-setup: PawnIO aus dem Paket: " + narrow(setupExe));
             } else {
-                status("OSD-Einrichtung: Lade PawnIO-Treiber herunter und prüfe die Signatur ...");
+                status(zs("OSD-Einrichtung: Lade PawnIO-Treiber herunter und prüfe die Signatur ...", "OSD setup: downloading the PawnIO driver and checking its signature ..."));
                 wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
                 setupExe = std::wstring(tmp) + L"PawnIO_setup.exe";
                 dl = L"Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe' -OutFile '"
@@ -5495,7 +5497,7 @@ static void ensureOsdSetup() {
         std::wstring outer = (GetFileAttributesW(elevExe.c_str()) != INVALID_FILE_ATTRIBUTES)
             ? L"Start-Process -FilePath '" + q(elevExe) + L"' -Verb RunAs -WindowStyle Hidden -ArgumentList '--ps-encoded','" + b64w + L"'"
             : L"Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -EncodedCommand " + b64w + L"'";
-        status("OSD-Einrichtung: Warte auf deine Bestaetigung (Windows-Sicherheitsabfrage) ...");
+        status(zs("OSD-Einrichtung: Warte auf deine Bestaetigung (Windows-Sicherheitsabfrage) ...", "OSD setup: waiting for your confirmation (Windows security prompt) ..."));
         // Ablehnung der Windows-Abfrage direkt erkennen (Start-Process wirft dann) - wie bei StutterHunter.
         // Frueher lief danach die Warteschleife bis zu 90 Durchlaeufe weiter (Pruefbericht 09.12., P5).
         std::string elevOut = runCaptureOutput(L"powershell -NoProfile -Command \"try { " + outer + L" -ErrorAction Stop; 'ELEV-OK' } catch { 'ELEV-ABGELEHNT' }\"", 20000);
@@ -5508,12 +5510,12 @@ static void ensureOsdSetup() {
             bool pioOk = !needPawnio || pawnioInstalled();
             bool senseOk = (!needSense && !needPawnio) || senseTaskPresent();
             bool progressed = (needPawnio && pawnioInstalled()) || (needFps && fpsTaskPresent()) || ((needSense || needPawnio) && senseTaskPresent());
-            if (!working && progressed) { working = true; status("OSD-Einrichtung: Installiere und richte Hintergrunddienste ein ..."); }
+            if (!working && progressed) { working = true; status(zs("OSD-Einrichtung: Installiere und richte Hintergrunddienste ein ...", "OSD setup: installing and setting up background services ...")); }
             if (fpsOk && pioOk && senseOk) { ok = true; break; }
             Sleep(1000);
         }
-        statusDone(ok ? "OSD-Einrichtung abgeschlossen - alle Werte kommen gleich rein. ✓"
-                      : "OSD-Einrichtung nicht abgeschlossen - erneut ueber Einstellungen → Overlay.");
+        statusDone(ok ? zs("OSD-Einrichtung abgeschlossen - alle Werte kommen gleich rein. ✓", "OSD setup complete - all values will appear in a moment. ✓")
+                      : zs("OSD-Einrichtung nicht abgeschlossen - erneut ueber Einstellungen → Overlay.", "OSD setup not completed - try again under Settings → Overlay."));
         brokerSpawnReset(); brokersEnsure();   // Broker sofort anwerfen (Spawn-Sperre/Backoff zuruecksetzen)
         if (ok) { g_osdSetupChecked = true; sendToUi("osd-setup-ok", nullptr); }   // Sitzung gilt als geprueft; Hinweis im Reiter ausblenden
         else {
@@ -5915,10 +5917,13 @@ static void ensureVigemSetup() {
         auto statusDone = [](const std::string& m) { sendToUiMulti("input-bridge-setup-status", json::array({ m, true })); };
         auto statusOff  = []()                      { sendToUiMulti("input-bridge-setup-status", json::array({ nullptr, false })); };
         if (MessageBoxW(g_hwnd,
-            (L"Für WheelToPad (Joystick/Lenkrad als virtuelles Xbox-Gamepad) richtet " + appDisplayName() + L" einmalig ein:\n\n"
+            (zs(L"Für WheelToPad (Joystick/Lenkrad als virtuelles Xbox-Gamepad) richtet ", L"For WheelToPad (joystick/wheel as a virtual Xbox gamepad), ") + appDisplayName() + zs(L" einmalig ein:\n\n"
             L"• Virtueller-Gamepad-Treiber ViGEmBus (signierter Open-Source-Treiber, liegt dem Paket bei, Signatur wird geprüft)\n\n"
-            L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte). Der Treiber lässt sich jederzeit über Apps & Features wieder deinstallieren.").c_str(),
-            L"WheelToPad einrichten", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
+            L"Gleich fragt Windows EINMAL nach deiner Bestätigung (Administratorrechte). Der Treiber lässt sich jederzeit über Apps & Features wieder deinstallieren.",
+            L" sets up once:\n\n"
+            L"• Virtual gamepad driver ViGEmBus (signed open-source driver, included in the package, signature is checked)\n\n"
+            L"Windows will ask for your confirmation ONCE (administrator rights). You can uninstall the driver at any time via Apps & Features.")).c_str(),
+            zs(L"WheelToPad einrichten", L"Set up WheelToPad"), MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK) {
             settingsAendern([&](json& s) { s["inputBridgeSetupDeclined"] = true; });
             statusOff();   // Schalter zurueck, nicht staendig neu fragen
             g_vigemSetupRunning = false; return;
@@ -5935,11 +5940,11 @@ static void ensureVigemSetup() {
         };
         std::wstring setupExe = bundledSetup(L"ViGEmBus_1.22.0_x64_x86_arm64.exe"), dl;
         if (!setupExe.empty()) {
-            status("WheelToPad: Prüfe die Signatur des mitgelieferten ViGEmBus-Installers ...");
+            status(zs("WheelToPad: Prüfe die Signatur des mitgelieferten ViGEmBus-Installers ...", "WheelToPad: checking the signature of the included ViGEmBus installer ..."));
             dl = pruefPs(setupExe);
             bcLogStream("vigem-setup: ViGEmBus aus dem Paket: " + narrow(setupExe));
         } else {
-            status("WheelToPad: Lade ViGEmBus-Treiber herunter und prüfe die Signatur ...");
+            status(zs("WheelToPad: Lade ViGEmBus-Treiber herunter und prüfe die Signatur ...", "WheelToPad: downloading the ViGEmBus driver and checking its signature ..."));
             wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
             setupExe = std::wstring(tmp) + L"ViGEmBus_1.22.0_x64_x86_arm64.exe";
             dl = L"Invoke-WebRequest -Uri 'https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe' -OutFile '"
@@ -5948,8 +5953,8 @@ static void ensureVigemSetup() {
         std::string out = runCaptureOutput(L"powershell -NoProfile -Command \"" + dl + L"\"", 180000);
         if (out.find("PRUEFUNG-OK") == std::string::npos) {
             statusOff();
-            MessageBoxW(g_hwnd, L"Der ViGEmBus-Treiber konnte nicht geladen oder verifiziert werden.\nBitte Internetverbindung prüfen - die Einrichtung wird beim nächsten Aktivieren erneut angeboten.",
-                L"ViGEmBus-Download fehlgeschlagen", MB_OK | MB_ICONERROR);
+            MessageBoxW(g_hwnd, zs(L"Der ViGEmBus-Treiber konnte nicht geladen oder verifiziert werden.\nBitte Internetverbindung prüfen - die Einrichtung wird beim nächsten Aktivieren erneut angeboten.", L"The ViGEmBus driver could not be downloaded or verified.\nPlease check your internet connection - setup will be offered again the next time you turn it on."),
+                zs(L"ViGEmBus-Download fehlgeschlagen", L"ViGEmBus download failed"), MB_OK | MB_ICONERROR);
             g_vigemSetupRunning = false; return;
         }
         // 2) EIN elevated Aufruf: Silent-Install (Advanced-Installer-Bundle: /exenoui /qn /norestart).
@@ -5970,7 +5975,7 @@ static void ensureVigemSetup() {
         std::wstring outer = (GetFileAttributesW(elevExe.c_str()) != INVALID_FILE_ATTRIBUTES)
             ? L"Start-Process -FilePath '" + q(elevExe) + L"' -Verb RunAs -WindowStyle Hidden -ArgumentList '--ps-encoded','" + b64w + L"'"
             : L"Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -EncodedCommand " + b64w + L"'";
-        status("WheelToPad: Warte auf deine Bestätigung (Windows-Sicherheitsabfrage) ...");
+        status(zs("WheelToPad: Warte auf deine Bestätigung (Windows-Sicherheitsabfrage) ...", "WheelToPad: waiting for your confirmation (Windows security prompt) ..."));
         runCaptureOutput(L"powershell -NoProfile -Command \"" + outer + L"\"", 20000);
         // 3) Warten bis der Bus-Dienst da ist, dann Vollzug melden.
         bool ok = false;
@@ -5987,9 +5992,9 @@ static void ensureVigemSetup() {
         g_bridgeStartAfterSetup = false;
         // Meldung nach dem TATSAECHLICHEN Ergebnis: frueher hiess es "aktiviert", auch wenn das
         // Aktivieren direkt nach der Installation scheiterte (Pruefbericht 09.12., W6).
-        statusDone(!ok ? "Einrichtung nicht abgeschlossen - erneut über Einstellungen → WheelToPad."
-                 : aktiviert ? "WheelToPad eingerichtet und aktiviert - das virtuelle Gamepad ist an. ✓"
-                             : "WheelToPad eingerichtet. ✓ Das virtuelle Gamepad kannst du jetzt mit „Aktivieren“ einschalten.");
+        statusDone(!ok ? zs("Einrichtung nicht abgeschlossen - erneut über Einstellungen → WheelToPad.", "Setup not completed - try again under Settings → WheelToPad.")
+                 : aktiviert ? zs("WheelToPad eingerichtet und aktiviert - das virtuelle Gamepad ist an. ✓", "WheelToPad is set up and enabled - the virtual gamepad is on. ✓")
+                             : zs("WheelToPad eingerichtet. ✓ Das virtuelle Gamepad kannst du jetzt mit „Aktivieren“ einschalten.", "WheelToPad is set up. ✓ You can now turn on the virtual gamepad with “Enable”."));
         g_vigemSetupRunning = false;
     }).detach();
 }
@@ -7051,7 +7056,7 @@ static void createWerkbankWindow(const std::string& file) {
       MONITORINFO mi{ sizeof(mi) }; if (GetMonitorInfoW(mon, &mi)) wa = mi.rcWork; }
     UINT wbDpi = g_hwnd ? GetDpiForWindow(g_hwnd) : 0; if (!wbDpi) wbDpi = 96;
     int w = (int)(std::min)((LONG)MulDiv(1280, wbDpi, 96), wa.right - wa.left), h = (int)(std::min)((LONG)MulDiv(800, wbDpi, 96), wa.bottom - wa.top);
-    g_wbHwnd = CreateWindowExW(0, L"KToolzWerkbank", L"StutterHunter Analyse-Werkbank",
+    g_wbHwnd = CreateWindowExW(0, L"KToolzWerkbank", zs(L"StutterHunter Analyse-Werkbank", L"StutterHunter Analysis Workbench"),
         WS_OVERLAPPEDWINDOW,
         wa.left + (wa.right - wa.left - w) / 2, wa.top + (wa.bottom - wa.top - h) / 2, w, h,
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -7349,7 +7354,7 @@ static void checkForUpdates(bool manual) {
     fadenStart([manual]() {
         std::string feed = jv(loadSettings(), "updateFeed", std::string(UPDATE_FEED_DEFAULT));
         luart::HttpResp r = luart::httpGet(feed);
-        if (r.status != 200) { if (manual) sendToUi("update-error", { {"message", "Update-Server nicht erreichbar"} }); return; }
+        if (r.status != 200) { if (manual) sendToUi("update-error", { {"message", zs("Update-Server nicht erreichbar", "Update server not reachable")} }); return; }
         json j = json::parse(r.body, nullptr, false);
         std::string ver = j.is_object() ? jv(j, "version", "") : "";
         if (ver.empty()) { if (manual) sendToUi("update-none", nullptr); return; }
@@ -7556,7 +7561,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         g_updBusy = true;
         fadenStart([]() {
             luart::HttpResp r = luart::httpGet(g_updUrl, L"", 180000);   // Installer ist klein (~13 MB)
-            if (r.status != 200 || r.body.empty()) { sendToUi("update-error", { {"message", "Download fehlgeschlagen"} }); g_updBusy = false; return; }
+            if (r.status != 200 || r.body.empty()) { sendToUi("update-error", { {"message", zs("Download fehlgeschlagen", "Download failed")} }); g_updBusy = false; return; }
             wchar_t tmp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tmp);
             const std::wstring ziel = std::wstring(tmp) + L"K-Toolz-Update.exe";
             HANDLE f = CreateFileW(ziel.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -7565,7 +7570,7 @@ static json handleChannel(const std::string& channel, const json& args) {
             // Abgebrochener Download oder gesperrte Datei: die Signatur passt dann nicht -> nicht anbieten
             if (!ok || !luupd::verifySignature(ziel)) {
                 bcLogStream("update: Installer unvollstaendig oder Signatur ungueltig - nicht angeboten");
-                sendToUi("update-error", { {"message", "Download fehlgeschlagen"} }); g_updBusy = false; return;
+                sendToUi("update-error", { {"message", zs("Download fehlgeschlagen", "Download failed")} }); g_updBusy = false; return;
             }
             g_updFile = narrow(ziel);
             sendToUi("update-progress", { {"percent", 100} });
@@ -7579,7 +7584,7 @@ static json handleChannel(const std::string& channel, const json& args) {
         // /S = Silent-Update: Installer erkennt die Installation selbst (.onInit-UPDATE-Pfad),
         // installiert ohne Fragen drueber und startet die App danach wieder (installer.nsi).
         if ((INT_PTR)ShellExecuteW(nullptr, L"open", widen(g_updFile).c_str(), L"/S", nullptr, SW_SHOWNORMAL) <= 32) {
-            sendToUi("update-error", { {"message", "Installer konnte nicht gestartet werden"} }); return false;   // App laeuft weiter
+            sendToUi("update-error", { {"message", zs("Installer konnte nicht gestartet werden", "The installer could not be started")} }); return false;   // App laeuft weiter
         }
         g_quitting = true; PostMessageW(g_hwnd, WM_CLOSE, 0, 0);   // App beenden, Installer laeuft
         return true;
@@ -8070,17 +8075,17 @@ static json handleChannel(const std::string& channel, const json& args) {
         if (h != INVALID_HANDLE_VALUE) { do { DeleteFileW((mdir + L"\\" + fd.cFileName).c_str()); } while (FindNextFileW(h, &fd)); FindClose(h); }
         return true;
     }
-    if (channel == "browse-game")        return pickPathDialog(L"Spiel auswählen", false, L"Spiele", L"*.exe;*.lnk");
+    if (channel == "browse-game")        return pickPathDialog(zs(L"Spiel auswählen", L"Choose a game"), false, zs(L"Spiele", L"Games"), L"*.exe;*.lnk");
     if (channel == "browse-icon") {
         // Liefert das BILD (data:image/png), nicht den Pfad: die WebView kann Pfade ausserhalb
         // des Medienordners nicht anzeigen (mediaSrc -> ''), und g.icon = Pfad liess das Symbol
         // dauerhaft leer. Gleicher Weg wie das automatische Exe-Symbol (get-file-icon, Schritt 3).
-        json p = pickPathDialog(L"Icon auswählen (.exe oder .ico)", false, L"Icon-Dateien", L"*.ico;*.exe");
+        json p = pickPathDialog(zs(L"Icon auswählen (.exe oder .ico)", L"Choose an icon (.exe or .ico)"), false, zs(L"Icon-Dateien", L"Icon files"), L"*.ico;*.exe");
         if (!p.is_string() || p.get<std::string>().empty()) return nullptr;
         json d = fileIconDataUrl(widen(p.get<std::string>()));
         return d.is_string() ? d : json(nullptr);
     }
-    if (channel == "browse-scan-folder") return pickPathDialog(L"Ordner scannen", true, nullptr, nullptr);
+    if (channel == "browse-scan-folder") return pickPathDialog(zs(L"Ordner scannen", L"Scan folder"), true, nullptr, nullptr);
     if (channel == "get-file-icon" && args.size() >= 1 && args[0].is_string()) {
         std::wstring p = widen(args[0].get<std::string>());
         std::wstring plow = p; for (auto& c : plow) c = towlower(c);
@@ -8407,20 +8412,20 @@ static json handleChannel(const std::string& channel, const json& args) {
         bool mCpu = !m.is_null() && m.contains("cpuTemp");
         json s = loadSettings();
         bool declined = jv(s, "osdSetupDeclined", false);
-        std::string gpu = g_nvml.ok ? "NVIDIA-Treiber (NVML)"
-            : luadl::available() ? "AMD-Treiber (ADL)"
-            : mGpu ? "MSI Afterburner" : "keine erkannt";
+        std::string gpu = g_nvml.ok ? zs("NVIDIA-Treiber (NVML)", "NVIDIA driver (NVML)")
+            : luadl::available() ? zs("AMD-Treiber (ADL)", "AMD driver (ADL)")
+            : mGpu ? "MSI Afterburner" : zs("keine erkannt", "none detected");
         std::string cpu = mCpu ? "MSI Afterburner"
-            : senseBrokerAlive() ? "PawnIO-Treiber"
-            : (lubroker::cpuSensorModule() && pawnioInstalled() && schtaskPresentUi(L"K-Toolz-Sensors")) ? "PawnIO-Treiber (startet mit dem OSD)"
-            : declined ? "nicht eingerichtet (nur Last/RAM/Takt)"
-            : "Einrichtung folgt beim OSD-Start (bis dahin Last/RAM/Takt)";
+            : senseBrokerAlive() ? zs("PawnIO-Treiber", "PawnIO driver")
+            : (lubroker::cpuSensorModule() && pawnioInstalled() && schtaskPresentUi(L"K-Toolz-Sensors")) ? zs("PawnIO-Treiber (startet mit dem OSD)", "PawnIO driver (starts with the OSD)")
+            : declined ? zs("nicht eingerichtet (nur Last/RAM/Takt)", "not set up (load/RAM/clock only)")
+            : zs("Einrichtung folgt beim OSD-Start (bis dahin Last/RAM/Takt)", "will be set up when the OSD starts (load/RAM/clock until then)");
         std::string src = jv(s, "osdFpsSource", std::string("auto"));
         bool useRtss = (src == "rtss") ? true : (src == "presentmon") ? false : lurtss::readFps().ok;   // wie readFps: "auto" nur bei echten RTSS-Daten
         std::string fps = useRtss ? "RTSS/Afterburner"
-            : schtaskPresentUi(L"K-Toolz-FPS") ? "K-Toolz FPS-Dienst (ETW)"
-            : declined ? "nicht eingerichtet"
-            : "K-Toolz FPS-Dienst (Einrichtung folgt beim OSD-Start)";
+            : schtaskPresentUi(L"K-Toolz-FPS") ? zs("K-Toolz FPS-Dienst (ETW)", "K-Toolz FPS service (ETW)")
+            : declined ? zs("nicht eingerichtet", "not set up")
+            : zs("K-Toolz FPS-Dienst (Einrichtung folgt beim OSD-Start)", "K-Toolz FPS service (will be set up when the OSD starts)");
         return { {"gpu", gpu}, {"cpu", cpu}, {"fps", fps} };
     }
     // ---- Eingabe-Bruecke (HID -> virtuelles Xbox-Pad; input_bridge.h) ----
@@ -8882,9 +8887,9 @@ static LRESULT CALLBACK wndProcKern(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == WM_LBUTTONUP) { toggleMainWindow(); return 0; }
         if (LOWORD(l) == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, 1, L"Öffnen");
+            AppendMenuW(menu, MF_STRING, 1, zs(L"Öffnen", L"Open"));
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, 2, L"Beenden");
+            AppendMenuW(menu, MF_STRING, 2, zs(L"Beenden", L"Quit"));
             POINT pt; GetCursorPos(&pt);
             SetForegroundWindow(h);   // Pflicht, sonst schliesst das Menue nicht (MS-Doku)
             int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, nullptr);
@@ -10760,7 +10765,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
         }
     }
     if (g_appDir.empty() || !hasIndex(g_appDir)) {
-        MessageBoxW(nullptr, L"index.html nicht gefunden.\nMit --appdir <Ordner> starten.", L"K-Toolz", MB_ICONERROR); return 1;
+        MessageBoxW(nullptr, zs(L"index.html nicht gefunden.\nMit --appdir <Ordner> starten.", L"index.html not found.\nStart with --appdir <folder>."), L"K-Toolz", MB_ICONERROR); return 1;
     }
     // Datenordner JETZT anlegen, nicht erst beim ersten Schrieb: die WebView2-
     // Ordnerzuordnung (data.lumora -> dataDir) und das erste Lesen von games.json/
@@ -10918,7 +10923,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, userData.c_str(), nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [hwnd](HRESULT res, ICoreWebView2Environment* env) -> HRESULT {
-                if (FAILED(res) || !env) { MessageBoxW(hwnd, L"WebView2-Runtime nicht verfügbar.\n(Installer bringt den Bootstrapper mit.)", L"K-Toolz", MB_ICONERROR); PostQuitMessage(2); return res; }
+                if (FAILED(res) || !env) { MessageBoxW(hwnd, zs(L"WebView2-Runtime nicht verfügbar.\n(Installer bringt den Bootstrapper mit.)", L"WebView2 runtime not available.\n(The installer includes it.)"), L"K-Toolz", MB_ICONERROR); PostQuitMessage(2); return res; }
                 env->CreateCoreWebView2Controller(hwnd,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                         [hwnd](HRESULT res2, ICoreWebView2Controller* ctrl) -> HRESULT {
@@ -10987,7 +10992,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nShow) {
                         }).Get());
                 return S_OK;
             }).Get());
-    if (FAILED(hr)) { MessageBoxW(hwnd, L"WebView2-Init fehlgeschlagen.", L"K-Toolz", MB_ICONERROR); return 2; }
+    if (FAILED(hr)) { MessageBoxW(hwnd, zs(L"WebView2-Init fehlgeschlagen.", L"WebView2 could not be started."), L"K-Toolz", MB_ICONERROR); return 2; }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }

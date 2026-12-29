@@ -142,13 +142,13 @@ inline HttpResp httpRequest(const std::string& method, const std::string& url, c
     wchar_t host[256] = {}, path[4096] = {};
     uc.lpszHostName = host; uc.dwHostNameLength = 255; uc.lpszUrlPath = path; uc.dwUrlPathLength = 4095;
     wchar_t extra[2048] = {}; uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2047;
-    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) { r.error = "URL ungültig"; return r; }
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) { r.error = zs("URL ungültig", "invalid URL"); return r; }
     std::wstring fullPath = std::wstring(path) + extra;
     if (fullPath.empty()) fullPath = L"/";
     DWORD access = proxy ? 4 /*WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY*/ : WINHTTP_ACCESS_TYPE_NO_PROXY;
     HINTERNET ses = WinHttpOpen(L"K-Toolz/1.0", access, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses && proxy) ses = WinHttpOpen(L"K-Toolz/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) { r.error = "WinHttpOpen fehlgeschlagen"; return r; }
+    if (!ses) { r.error = zs("WinHttpOpen fehlgeschlagen", "WinHttpOpen failed"); return r; }
     WinHttpSetTimeouts(ses, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     HINTERNET req = con ? WinHttpOpenRequest(con, widen(method).c_str(), fullPath.c_str(), nullptr, WINHTTP_NO_REFERER,
@@ -184,9 +184,9 @@ inline HttpResp httpRequest(const std::string& method, const std::string& url, c
                 if (r.body.size() > (16u << 20)) break;
             }
         } else {
-            r.error = "Keine Antwort (Fehler " + std::to_string(GetLastError()) + ")";
+            r.error = zs("Keine Antwort (Fehler ", "No reply (error ") + std::to_string(GetLastError()) + ")";
         }
-    } else r.error = "Verbindung nicht möglich";
+    } else r.error = zs("Verbindung nicht möglich", "Connection not possible");
     if (req) WinHttpCloseHandle(req);
     if (con) WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
@@ -238,13 +238,13 @@ inline void allowExport(NCRYPT_KEY_HANDLE key, bool persisted) {   // nötig, um
 // name leer = flüchtiger Schlüssel (nur im Arbeitsspeicher)
 inline NCRYPT_KEY_HANDLE createKey(const std::wstring& name, LPCWSTR alg, std::string* err) {
     NCRYPT_PROV_HANDLE prov = 0; NCRYPT_KEY_HANDLE key = 0;
-    if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) != 0) { if (err) *err = "Schlüsselspeicher nicht verfügbar"; return 0; }
+    if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) != 0) { if (err) *err = zs("Schlüsselspeicher nicht verfügbar", "Key storage not available"); return 0; }
     SECURITY_STATUS ss = NCryptCreatePersistedKey(prov, &key, alg, name.empty() ? nullptr : name.c_str(), 0, NCRYPT_OVERWRITE_KEY_FLAG);
     if (ss == 0 && wcscmp(alg, NCRYPT_RSA_ALGORITHM) == 0) { DWORD len = 2048; NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&len, sizeof(len), 0); }
     if (ss == 0) allowExport(key, !name.empty());
     if (ss == 0) ss = NCryptFinalizeKey(key, 0);
     NCryptFreeObject(prov);
-    if (ss != 0) { if (key) NCryptFreeObject(key); if (err) *err = "Schlüssel erzeugen fehlgeschlagen " + hexErr(ss); return 0; }
+    if (ss != 0) { if (key) NCryptFreeObject(key); if (err) *err = zs("Schlüssel erzeugen fehlgeschlagen ", "Creating the key failed ") + hexErr(ss); return 0; }
     return key;
 }
 inline NCRYPT_KEY_HANDLE openKey(const std::wstring& name) {
@@ -263,14 +263,14 @@ inline std::string exportKey(NCRYPT_KEY_HANDLE key, LPCWSTR type) {
 // name leer = flüchtig; sonst unter diesem Namen im Schlüsselspeicher (für SChannel)
 inline NCRYPT_KEY_HANDLE importKey(const std::wstring& name, LPCWSTR type, const std::string& blob, std::string* err) {
     NCRYPT_PROV_HANDLE prov = 0; NCRYPT_KEY_HANDLE key = 0;
-    if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) != 0) { if (err) *err = "Schlüsselspeicher nicht verfügbar"; return 0; }
+    if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) != 0) { if (err) *err = zs("Schlüsselspeicher nicht verfügbar", "Key storage not available"); return 0; }
     NCryptBuffer nb{ (ULONG)((name.size() + 1) * sizeof(wchar_t)), NCRYPTBUFFER_PKCS_KEY_NAME, (PVOID)name.c_str() };
     NCryptBufferDesc desc{ NCRYPTBUFFER_VERSION, 1, &nb };
     SECURITY_STATUS ss = NCryptImportKey(prov, 0, type, name.empty() ? nullptr : &desc, &key, (PBYTE)blob.data(), (DWORD)blob.size(),
                                          NCRYPT_OVERWRITE_KEY_FLAG | NCRYPT_DO_NOT_FINALIZE_FLAG);
     if (ss == 0) { allowExport(key, !name.empty()); ss = NCryptFinalizeKey(key, 0); }
     NCryptFreeObject(prov);
-    if (ss != 0) { if (key) NCryptFreeObject(key); if (err) *err = "Schlüssel laden fehlgeschlagen " + hexErr(ss); return 0; }
+    if (ss != 0) { if (key) NCryptFreeObject(key); if (err) *err = zs("Schlüssel laden fehlgeschlagen ", "Loading the key failed ") + hexErr(ss); return 0; }
     return key;
 }
 
@@ -323,7 +323,7 @@ inline void release(Info& i) {
 // Zertifikat + Kette + privaten Schlüssel als .ktcert-Datei sichern (ältere Datei derselben IP/Art wird ersetzt)
 inline bool save(const std::string& kind, const std::string& ip, NCRYPT_KEY_HANDLE key, PCCERT_CONTEXT c, const std::vector<std::string>& chain, std::string* err) {
     std::string kb = exportKey(key, BCRYPT_RSAFULLPRIVATE_BLOB);
-    if (kb.empty()) { if (err) *err = "Schlüssel nicht exportierbar"; return false; }
+    if (kb.empty()) { if (err) *err = zs("Schlüssel nicht exportierbar", "Key cannot be exported"); return false; }
     json ch = json::array(); for (auto& d : chain) ch.push_back(b64(d, false));
     int64_t na = fileTimeToUnix(c->pCertInfo->NotAfter);
     json j = { {"v", 1}, {"kind", kind}, {"ip", ip}, {"notAfter", na}, {"key", b64(kb, false)},
@@ -332,20 +332,20 @@ inline bool save(const std::string& kind, const std::string& ip, NCRYPT_KEY_HAND
     SecureZeroMemory(&kb[0], kb.size());
     bool ok = protect(plain, enc);
     SecureZeroMemory(&plain[0], plain.size());
-    if (!ok) { if (err) *err = "Verschlüsseln (DPAPI) fehlgeschlagen"; return false; }
+    if (!ok) { if (err) *err = zs("Verschlüsseln (DPAPI) fehlgeschlagen", "Encrypting (DPAPI) failed"); return false; }
     std::wstring dir = certDir(), pre = widen(kindTag(kind) + "_" + ipTag(ip) + "_");
     WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"\\" + pre + L"*.ktcert").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) { do DeleteFileW((dir + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(h, &fd)); FindClose(h); }
-    if (!writeFile(dir + L"\\" + pre + std::to_wstring(na) + L".ktcert", enc)) { if (err) *err = "Zertifikatsdatei nicht schreibbar"; return false; }
+    if (!writeFile(dir + L"\\" + pre + std::to_wstring(na) + L".ktcert", enc)) { if (err) *err = zs("Zertifikatsdatei nicht schreibbar", "Certificate file cannot be written"); return false; }
     return true;
 }
 
 // .ktcert laden: Schlüssel für SChannel unter neuem Namen in den Schlüsselspeicher, Zertifikat daran binden
 inline Info load(const std::wstring& file, std::string* err) {
     Info r; std::string plain;
-    if (!unprotect(readFile(file), plain)) { if (err) *err = "Entschlüsseln fehlgeschlagen (anderes Windows-Konto?)"; return r; }
+    if (!unprotect(readFile(file), plain)) { if (err) *err = zs("Entschlüsseln fehlgeschlagen (anderes Windows-Konto?)", "Decrypting failed (different Windows account?)"); return r; }
     json j = json::parse(plain, nullptr, false); SecureZeroMemory(&plain[0], plain.size());
-    if (!j.is_object() || !j.contains("key") || !j.contains("cert")) { if (err) *err = "Zertifikatsdatei beschädigt"; return r; }
+    if (!j.is_object() || !j.contains("key") || !j.contains("cert")) { if (err) *err = zs("Zertifikatsdatei beschädigt", "Certificate file is damaged"); return r; }
     std::vector<unsigned char> kbv = unb64(j.value("key", "")), cv = unb64(j.value("cert", ""));
     std::string kb(kbv.begin(), kbv.end()); SecureZeroMemory(kbv.data(), kbv.size());
     std::wstring keyName = L"K-Toolz-TLS-" + widen(randomToken(9));
@@ -354,10 +354,10 @@ inline Info load(const std::wstring& file, std::string* err) {
     if (!key) return r;
     NCryptFreeObject(key);
     PCCERT_CONTEXT c = CertCreateCertificateContext(X509_ASN_ENCODING, cv.data(), (DWORD)cv.size());
-    if (!c) { deleteKey(keyName); if (err) *err = "Zertifikat unlesbar"; return r; }
+    if (!c) { deleteKey(keyName); if (err) *err = zs("Zertifikat unlesbar", "Certificate cannot be read"); return r; }
     CRYPT_KEY_PROV_INFO kpi{}; kpi.pwszContainerName = (LPWSTR)keyName.c_str(); kpi.pwszProvName = (LPWSTR)MS_KEY_STORAGE_PROVIDER;
     CertSetCertificateContextProperty(c, CERT_KEY_PROV_INFO_PROP_ID, 0, &kpi);
-    if (!hasPrivateKey(c)) { CertFreeCertificateContext(c); deleteKey(keyName); if (err) *err = "Schlüssel passt nicht"; return r; }
+    if (!hasPrivateKey(c)) { CertFreeCertificateContext(c); deleteKey(keyName); if (err) *err = zs("Schlüssel passt nicht", "Key does not match"); return r; }
     std::vector<std::string> chain; for (auto& d : j.value("chain", json::array())) if (d.is_string()) { auto v = unb64(d.get<std::string>()); chain.emplace_back(v.begin(), v.end()); }
     addIntermediates(chain);
     r.ctx = c; r.kind = j.value("kind", ""); r.ip = j.value("ip", "");
@@ -441,39 +441,39 @@ public:
         step("Let's Encrypt: Verzeichnis laden");
         HttpResp d = httpRequest("GET", dirUrl_, "", {}, 15000, true);
         json dir = json::parse(d.body, nullptr, false);
-        if (d.status != 200 || !dir.is_object()) return fail("ACME-Verzeichnis nicht erreichbar (" + (d.error.empty() ? "HTTP " + std::to_string(d.status) : d.error) + ")");
+        if (d.status != 200 || !dir.is_object()) return fail(zs("ACME-Verzeichnis nicht erreichbar (", "ACME directory not reachable (") + (d.error.empty() ? "HTTP " + std::to_string(d.status) : d.error) + ")");
         newNonce_ = dir.value("newNonce", ""); std::string newAccount = dir.value("newAccount", ""), newOrder = dir.value("newOrder", "");
         if (!loadAccountKey(err)) return out;
 
         step("Let's Encrypt: Konto");
         HttpResp acc = post(newAccount, json{ {"termsOfServiceAgreed", true} }.dump(), true);
-        if (acc.status != 200 && acc.status != 201) return fail("ACME-Konto: " + problem(acc));
+        if (acc.status != 200 && acc.status != 201) return fail(zs("ACME-Konto: ", "ACME account: ") + problem(acc));
         kid_ = acc.header("location");
 
         step("Let's Encrypt: Auftrag für " + ip);
         json orderReq = { {"identifiers", json::array({ { {"type", "ip"}, {"value", ip} } })}, {"profile", "shortlived"} };
         HttpResp ord = post(newOrder, orderReq.dump());
-        if (ord.status != 201) return fail("ACME-Auftrag: " + problem(ord));
+        if (ord.status != 201) return fail(zs("ACME-Auftrag: ", "ACME order: ") + problem(ord));
         std::string orderUrl = ord.header("location");
         json order = json::parse(ord.body, nullptr, false);
-        if (!order.is_object() || !order.contains("authorizations")) return fail("ACME-Auftrag: unerwartete Antwort");
+        if (!order.is_object() || !order.contains("authorizations")) return fail(zs("ACME-Auftrag: unerwartete Antwort", "ACME order: unexpected response"));
         std::string finalizeUrl = order.value("finalize", "");
 
         for (auto& az : order["authorizations"]) {
             std::string azUrl = az.get<std::string>();
             HttpResp a = post(azUrl, "");
             json auth = json::parse(a.body, nullptr, false);
-            if (!auth.is_object()) return fail("ACME-Autorisierung: " + problem(a));
+            if (!auth.is_object()) return fail(zs("ACME-Autorisierung: ", "ACME authorization: ") + problem(a));
             if (auth.value("status", "") == "valid") continue;
             std::string chUrl, token;
             for (auto& ch : auth["challenges"]) if (ch.value("type", "") == "http-01") { chUrl = ch.value("url", ""); token = ch.value("token", ""); }
-            if (chUrl.empty()) return fail("ACME: keine http-01-Prüfung angeboten");
+            if (chUrl.empty()) return fail(zs("ACME: keine http-01-Prüfung angeboten", "ACME: no http-01 check offered"));
             std::string keyAuth = token + "." + thumbprint();
             std::string perr;
             step("Let's Encrypt: Prüfung über Port 80 vorbereiten");
-            if (!prepareHttp01 || !prepareHttp01(token, keyAuth, &perr)) { if (cleanupHttp01) cleanupHttp01(); return fail("Port 80 für die Prüfung nicht verfügbar: " + perr); }
+            if (!prepareHttp01 || !prepareHttp01(token, keyAuth, &perr)) { if (cleanupHttp01) cleanupHttp01(); return fail(zs("Port 80 für die Prüfung nicht verfügbar: ", "Port 80 is not available for the check: ") + perr); }
             HttpResp c = post(chUrl, "{}");
-            if (c.status != 200) { if (cleanupHttp01) cleanupHttp01(); return fail("ACME-Prüfung starten: " + problem(c)); }
+            if (c.status != 200) { if (cleanupHttp01) cleanupHttp01(); return fail(zs("ACME-Prüfung starten: ", "Starting the ACME check: ") + problem(c)); }
             step("Let's Encrypt prüft die Erreichbarkeit …");
             std::string st = "pending", detail;
             for (int i = 0; i < 40 && (st == "pending" || st == "processing"); ++i) {
@@ -485,7 +485,7 @@ public:
                 for (auto& ch : pj["challenges"]) if (ch.value("type", "") == "http-01" && ch.contains("error")) detail = ch["error"].value("detail", "");
             }
             if (cleanupHttp01) cleanupHttp01();
-            if (st != "valid") return fail("Let's Encrypt konnte Port 80 nicht erreichen (" + st + (detail.empty() ? "" : ": " + detail) + ")");
+            if (st != "valid") return fail(zs("Let's Encrypt konnte Port 80 nicht erreichen (", "Let's Encrypt could not reach port 80 (") + st + (detail.empty() ? "" : ": " + detail) + ")");
         }
 
         step("Let's Encrypt: Zertifikat anfordern");
@@ -495,19 +495,19 @@ public:
         std::vector<BYTE> csr;
         bool csrOk = makeCsr(tlsKey, ip, csr);
         NCryptFreeObject(tlsKey);
-        if (!csrOk) { deleteKey(keyName); return fail("CSR erzeugen fehlgeschlagen (" + std::to_string(GetLastError()) + ")"); }
+        if (!csrOk) { deleteKey(keyName); return fail(zs("CSR erzeugen fehlgeschlagen (", "Creating the CSR failed (") + std::to_string(GetLastError()) + ")"); }
         HttpResp fin = post(finalizeUrl, json{ {"csr", b64(csr, true)} }.dump());
-        if (fin.status != 200) { deleteKey(keyName); return fail("ACME-Abschluss: " + problem(fin)); }
+        if (fin.status != 200) { deleteKey(keyName); return fail(zs("ACME-Abschluss: ", "ACME finalization: ") + problem(fin)); }
         json fo = json::parse(fin.body, nullptr, false);
         for (int i = 0; i < 30 && fo.is_object() && fo.value("status", "") != "valid" && fo.value("status", "") != "invalid"; ++i) {
             Sleep(1500); fo = json::parse(post(orderUrl, "").body, nullptr, false);
         }
-        if (!fo.is_object() || fo.value("status", "") != "valid") { deleteKey(keyName); return fail("ACME: Auftrag nicht gültig geworden"); }
+        if (!fo.is_object() || fo.value("status", "") != "valid") { deleteKey(keyName); return fail(zs("ACME: Auftrag nicht gültig geworden", "ACME: the order did not become valid")); }
         std::string certUrl = fo.value("certificate", "");
         HttpResp cr = zertifikatHolen([&]() { return post(certUrl, "", false, "application/pem-certificate-chain"); },
                                       [](int ms) { Sleep(ms); });
-        if (cr.status != 200) { deleteKey(keyName); return fail("Zertifikat herunterladen: " + problem(cr)); }
-        if (!install(cr.body, keyName, ip, out)) { deleteKey(keyName); return fail("Zertifikat übernehmen fehlgeschlagen"); }
+        if (cr.status != 200) { deleteKey(keyName); return fail(zs("Zertifikat herunterladen: ", "Downloading the certificate: ") + problem(cr)); }
+        if (!install(cr.body, keyName, ip, out)) { deleteKey(keyName); return fail(zs("Zertifikat übernehmen fehlgeschlagen", "Installing the certificate failed")); }
         step("Let's Encrypt: Zertifikat gespeichert");
         return out;
     }
@@ -567,7 +567,7 @@ private:
             if (!pk.empty()) SecureZeroMemory(&pk[0], pk.size());
         }
         BYTE buf[256]; DWORD len = 0;
-        if (NCryptExportKey(key_, 0, BCRYPT_ECCPUBLIC_BLOB, nullptr, buf, sizeof(buf), &len, 0) != 0) { if (err) *err = "ACME-Schlüssel nicht lesbar"; return false; }
+        if (NCryptExportKey(key_, 0, BCRYPT_ECCPUBLIC_BLOB, nullptr, buf, sizeof(buf), &len, 0) != 0) { if (err) *err = zs("ACME-Schlüssel nicht lesbar", "ACME key cannot be read"); return false; }
         auto* h = (BCRYPT_ECCKEY_BLOB*)buf;
         x_ = b64(buf + sizeof(BCRYPT_ECCKEY_BLOB), h->cbKey, true);
         y_ = b64(buf + sizeof(BCRYPT_ECCKEY_BLOB) + h->cbKey, h->cbKey, true);
@@ -592,7 +592,7 @@ private:
             std::string input = p64 + "." + pl64;
             std::vector<unsigned char> h = sha256(input);
             BYTE sig[64]; DWORD sl = 0;
-            if (NCryptSignHash(key_, nullptr, h.data(), 32, sig, sizeof(sig), &sl, 0) != 0) { r.error = "Signieren fehlgeschlagen"; return r; }
+            if (NCryptSignHash(key_, nullptr, h.data(), 32, sig, sizeof(sig), &sl, 0) != 0) { r.error = zs("Signieren fehlgeschlagen", "Signing failed"); return r; }
             std::string jws = "{\"protected\":\"" + p64 + "\",\"payload\":\"" + pl64 + "\",\"signature\":\"" + b64(sig, sl, true) + "\"}";
             std::vector<std::pair<std::string, std::string>> hd = { {"Content-Type", "application/jose+json"} };
             if (!accept.empty()) hd.push_back({ "Accept", accept });
@@ -676,7 +676,7 @@ public:
         sockaddr_in6 a{}; a.sin6_family = AF_INET6; a.sin6_port = htons(80); a.sin6_addr = in6addr_any;
         if (bind(ls_, (sockaddr*)&a, sizeof(a)) != 0 || listen(ls_, 16) != 0) {
             int e = WSAGetLastError();
-            if (err) *err = e == WSAEADDRINUSE ? "Port 80 wird bereits verwendet (z.B. IIS/Webserver)" : e == WSAEACCES ? "Port 80 gesperrt (Zugriff verweigert)" : "bind Port 80 fehlgeschlagen (" + std::to_string(e) + ")";
+            if (err) *err = e == WSAEADDRINUSE ? zs("Port 80 wird bereits verwendet (z.B. IIS/Webserver)", "Port 80 is already in use (e.g. IIS/web server)") : e == WSAEACCES ? zs("Port 80 gesperrt (Zugriff verweigert)", "Port 80 is blocked (access denied)") : zs("bind Port 80 fehlgeschlagen (", "binding port 80 failed (") + std::to_string(e) + ")";
             closesocket(ls_); ls_ = INVALID_SOCKET; return false;
         }
         run_ = true;
