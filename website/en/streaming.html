@@ -184,6 +184,8 @@
         <li><strong>Direct connection (P2P):</strong> video and audio go straight from your PC to the viewer. No vendor server that recompresses your stream.</li>
         <li><strong>Adaptive bitrate:</strong> if a viewer's connection weakens, Lumora steps the bitrate down – and back up once things stabilize. No constant stuttering, no manual tweaking.</li>
         <li><strong>Game-only audio:</strong> sharing a single window transmits only that game's sound – private music, calls and notifications stay out.</li>
+        <li><strong>Send your microphone:</strong> if you like, viewers hear your voice together with the game audio. Adjustable volume, mute with a button or hotkey – even mid-game. The microphone is off by default.</li>
+        <li><strong>OBS Studio as a source:</strong> scenes, overlays and several audio sources from OBS (version 30 or newer) go straight to your friends. Lumora sets up OBS with one click and leaves your existing scenes and settings untouched.</li>
         <li><strong>HDR games are converted properly</strong>, so viewers without HDR displays see correct colors.</li>
         <li><strong>No router fiddling:</strong> automatic port setup (UPnP), IPv6 direct path for DS-Lite/CGNAT connections, optional custom TURN server – all built in.</li>
       </ul>
@@ -203,6 +205,8 @@
     <p>Typically under a second, thanks to the direct connection (WebRTC). The receive buffer is adjustable: short for minimal delay, longer for maximum smoothness on shaky connections.</p>
     <h3>How many viewers can watch?</h3>
     <p>Honest answer: your internet upload is the limit, because every viewer receives the stream directly from you (bitrate × viewers). Ideal for your circle of friends – for hundreds of viewers, platforms with distribution servers are the right choice.</p>
+    <h3>Can I stream with OBS?</h3>
+    <p>Yes. Choose “OBS Studio” as the source and let Lumora do the setup, then click “Start Streaming” in OBS. Your friends see and hear exactly what OBS sends – at the resolution and bitrate you set there. Only when a viewer starts to stutter does Lumora lower the bitrate for a while.</p>
     <h3>What does it cost?</h3>
     <p>Nothing. No ads, no subscription, no quality paywall. Lumora is free and open source.</p>
 

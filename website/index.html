@@ -75,7 +75,7 @@
         "@type": "SoftwareApplication",
         "@id": "https://lumora-streaming.de/#app",
         "name": "Lumora",
-        "softwareVersion": "4.1.1",
+        "softwareVersion": "4.1.2",
         "operatingSystem": "Windows 10, Windows 11",
         "applicationCategory": "GameApplication",
         "license": "https://www.gnu.org/licenses/agpl-3.0.html",
@@ -1054,8 +1054,18 @@
     <div class="changelog">
       <div class="release">
         <div class="release-head">
-          <span class="release-ver">4.1.1</span>
+          <span class="release-ver">4.1.2</span>
           <span class="release-tag">aktuell</span>
+        </div>
+        <ul>
+          <li><strong>StreamToFriend</strong> – Neu: Du kannst dein Mikrofon mitsenden und es jederzeit per Taste stummschalten. Ebenfalls neu: OBS Studio als Quelle. K-Toolz richtet OBS mit einem Klick ein, danach sehen und hören deine Freunde genau das, was OBS sendet – auch mit mehreren Tonquellen. Dafür brauchst du OBS 30 oder neuer. Ist die Leitung eines Zuschauers zu langsam, kommt das Bild jetzt deutlich schneller zurück. Bekommst du eine neue IP-Adresse, widerruft K-Toolz das HTTPS-Zertifikat der alten.</li>
+          <li><strong>PlainOSD</strong> – AMD-Grafikkarten stehen nur noch einmal in der Auswahl.</li>
+          <li><strong>K-Toolz</strong> – Windows zeigt unter „Installierte Apps“ auch nach einem Update die richtige Version.</li>
+        </ul>
+      </div>
+      <div class="release">
+        <div class="release-head">
+          <span class="release-ver">4.1.1</span>
         </div>
         <ul>
           <li><strong>StreamToFriend</strong> – Neu: Die Verbindung zu deinem PC lässt sich per HTTPS verschlüsseln. Der Stream läuft bei schwankender Verbindung stabiler, und Tonaussetzer beim Zuschauer behebt der Player selbst. Gruppen lassen sich jetzt mit einem Klick starten. Gruppen funktionieren jetzt auch, wenn „Nur freigegebene Zuschauer“ an ist: Wer den Gruppencode hat, darf zusehen. Neue Codes sind länger und schwerer zu erraten. Um einer damit erstellten Gruppe in der App beizutreten, brauchen auch deine Freunde Version 4.1.1. Schließt du das gestreamte Fenster, sehen Zuschauer Schwarz statt deines Bildschirms.</li>
@@ -1091,6 +1101,7 @@
           <li><strong>Vorschau auf Englisch</strong> – läuft K-Toolz auf Englisch, nennt die Vorschau im PlainOSD-Reiter die Textarten und den Klick-Hinweis ebenfalls auf Englisch.</li>
         </ul>
       </div>
+      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.3</span>
@@ -1103,7 +1114,6 @@
           <li><strong>Live-Editor und Einstellungen im Gleichschritt</strong> – der Editor im Spiel kann alles, was der Reiter kann – Design, Position, Größe, Deckkraft, Werte, Reihenfolge, Form, Schrift, Darstellung, Palette und Farben – und beide bleiben immer auf demselben Stand. Der Reiter ist in sieben Karten gegliedert, Menüs zeigen beim Überfahren eine Vorschau im Overlay.</li>
         </ul>
       </div>
-      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.2</span>
@@ -1577,7 +1587,7 @@
       </div>
       </div><!-- /#changelogRest -->
     </div>
-    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Ältere Versionen anzeigen (44)</button>
+    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Ältere Versionen anzeigen (45)</button>
   </div>
 </section>
 
@@ -1735,7 +1745,7 @@
           <td><a href="https://github.com/intel/libvpl" target="_blank" rel="noopener">github.com/intel/libvpl</a><br>
               <small style="color:var(--muted)">© Intel Corporation</small></td>
         </tr>
-        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🖥️ Windows-Bestandteile &amp; optionale Treiber — nicht Teil des Lumora-Programms selbst</th></tr>
+        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🖥️ Windows-Bestandteile, optionale Treiber &amp; Dienste — nicht Teil des Lumora-Programms selbst</th></tr>
         <tr>
           <td><strong>WebView2</strong><br><small style="color:var(--muted)">Microsoft Edge WebView2</small></td>
           <td>Evergreen</td>
@@ -1766,6 +1776,14 @@
           <td><span class="badge badge-gpl">LGPL 2.1</span></td>
           <td><a href="https://github.com/namazso/PawnIO.Modules" target="_blank" rel="noopener">github.com/namazso/PawnIO.Modules</a><br>
               <small style="color:var(--muted)">© namazso</small></td>
+        </tr>
+        <tr>
+          <td><strong>Let's Encrypt™</strong></td>
+          <td>—</td>
+          <td>Kostenlose Zertifikate für verschlüsselte Stream-Verbindungen (StreamToFriend, optional) — eigenständiger Dienst, nicht mit K-Toolz verbunden</td>
+          <td>Dienst</td>
+          <td><a href="https://letsencrypt.org" target="_blank" rel="noopener">letsencrypt.org</a><br>
+              <small style="color:var(--muted)">Let's Encrypt is a trademark of Internet Security Research Group. All rights reserved.</small></td>
         </tr>
         <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🔧 Build-Werkzeuge — nur zum Bauen benutzt, nicht in der App enthalten</th></tr>
         <tr>
@@ -1994,7 +2012,7 @@
     if (!rest || !btn) return;
     var open = rest.classList.toggle('open');
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    btn.textContent = open ? 'Weniger anzeigen' : 'Ältere Versionen anzeigen (44)';
+    btn.textContent = open ? 'Weniger anzeigen' : 'Ältere Versionen anzeigen (45)';
   }
 
   function toggleFeatures() {

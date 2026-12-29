@@ -62,7 +62,7 @@
         "@type": "SoftwareApplication",
         "@id": "https://lumora-streaming.de/en/#app",
         "name": "Lumora",
-        "softwareVersion": "4.1.1",
+        "softwareVersion": "4.1.2",
         "operatingSystem": "Windows 10, Windows 11",
         "applicationCategory": "GameApplication",
         "license": "https://www.gnu.org/licenses/agpl-3.0.html",
@@ -1041,8 +1041,18 @@
     <div class="changelog">
       <div class="release">
         <div class="release-head">
-          <span class="release-ver">4.1.1</span>
+          <span class="release-ver">4.1.2</span>
           <span class="release-tag">current</span>
+        </div>
+        <ul>
+          <li><strong>StreamToFriend</strong> – New: you can send your microphone along and mute it with a hotkey at any time. Also new: OBS Studio as a source. K-Toolz sets up OBS with one click, then your friends see and hear exactly what OBS sends – including several audio sources. This needs OBS 30 or newer. If a viewer's connection is too slow, the picture now comes back much faster. When you get a new IP address, K-Toolz revokes the HTTPS certificate of the old one.</li>
+          <li><strong>PlainOSD</strong> – AMD graphics cards are listed only once.</li>
+          <li><strong>K-Toolz</strong> – Windows shows the correct version under “Installed apps” after an update, too.</li>
+        </ul>
+      </div>
+      <div class="release">
+        <div class="release-head">
+          <span class="release-ver">4.1.1</span>
         </div>
         <ul>
           <li><strong>StreamToFriend</strong> – New: the connection to your PC can be encrypted via HTTPS. Streams are more stable on an unsteady connection, and the player fixes sound dropouts for viewers on its own. Groups can now be started with one click. Groups now also work when “Approved viewers only” is on: anyone who has the group code can watch. New codes are longer and harder to guess. To join a group created with one in the app, your friends need version 4.1.1, too. If you close the streamed window, viewers see black instead of your screen.</li>
@@ -1078,6 +1088,7 @@
           <li><strong>Preview in English</strong> – when K-Toolz runs in English, the preview in the PlainOSD tab names the text kinds and the click hint in English as well.</li>
         </ul>
       </div>
+      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.3</span>
@@ -1090,7 +1101,6 @@
           <li><strong>Live editor and settings in lockstep</strong> – the in-game editor can do everything the settings tab can – design, position, size, opacity, values, order, shape, font, presentation, palette and colors – and both always stay in sync. The tab is organized into seven cards, and menus preview their entries in the overlay while you hover.</li>
         </ul>
       </div>
-      <div class="changelog-rest" id="changelogRest">
       <div class="release">
         <div class="release-head">
           <span class="release-ver">4.0.2</span>
@@ -1564,7 +1574,7 @@
       </div>
       </div><!-- /#changelogRest -->
     </div>
-    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Show older versions (44)</button>
+    <button class="more-toggle" id="changelogToggle" onclick="toggleChangelog()" aria-expanded="false">Show older versions (45)</button>
   </div>
 </section>
 
@@ -1721,7 +1731,7 @@
           <td><a href="https://github.com/intel/libvpl" target="_blank" rel="noopener">github.com/intel/libvpl</a><br>
               <small style="color:var(--muted)">© Intel Corporation</small></td>
         </tr>
-        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🖥️ Windows components &amp; optional drivers — not part of the Lumora program itself</th></tr>
+        <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🖥️ Windows components, optional drivers &amp; services — not part of the Lumora program itself</th></tr>
         <tr>
           <td><strong>WebView2</strong><br><small style="color:var(--muted)">Microsoft Edge WebView2</small></td>
           <td>Evergreen</td>
@@ -1752,6 +1762,14 @@
           <td><span class="badge badge-gpl">LGPL 2.1</span></td>
           <td><a href="https://github.com/namazso/PawnIO.Modules" target="_blank" rel="noopener">github.com/namazso/PawnIO.Modules</a><br>
               <small style="color:var(--muted)">© namazso</small></td>
+        </tr>
+        <tr>
+          <td><strong>Let's Encrypt™</strong></td>
+          <td>—</td>
+          <td>Free certificates for encrypted stream connections (StreamToFriend, optional) — independent service, not affiliated with K-Toolz</td>
+          <td>Service</td>
+          <td><a href="https://letsencrypt.org" target="_blank" rel="noopener">letsencrypt.org</a><br>
+              <small style="color:var(--muted)">Let's Encrypt is a trademark of Internet Security Research Group. All rights reserved.</small></td>
         </tr>
         <tr><th colspan="5" style="text-align:left;padding:14px 10px 6px;font-size:0.95em;color:var(--accent,#7ab7ff)">🔧 Build tools — used for building only, not included in the app</th></tr>
         <tr>
@@ -1978,7 +1996,7 @@
     if (!rest || !btn) return;
     var open = rest.classList.toggle('open');
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    btn.textContent = open ? 'Show less' : 'Show older versions (44)';
+    btn.textContent = open ? 'Show less' : 'Show older versions (45)';
   }
 
   function toggleFeatures() {
